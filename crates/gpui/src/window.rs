@@ -9,6 +9,7 @@ mod prompts;
 mod replay;
 mod style;
 mod tab_stop;
+mod text_atlas;
 
 pub use a11y::A11ySubtreeBuilder;
 use element_space::RasterLimits;
@@ -108,6 +109,7 @@ use frame_records::{
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 use native_view::NativeViewState;
 use tab_stop::TabStopMap;
+use text_atlas::{MAX_UNUSED_TEXT_ATLAS_BYTES, WindowTextAtlasCache};
 
 use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
@@ -1261,6 +1263,7 @@ impl WindowGlyphCache {
         mask: Bounds<ScaledPixels>,
         text_system: &WindowTextSystem,
         sprite_atlas: &dyn PlatformAtlas,
+        text_atlas_cache: &mut WindowTextAtlasCache,
     ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
         let entry = match self.entries.get_mut(&params) {
             Some(entry) => entry,
@@ -1290,13 +1293,18 @@ impl WindowGlyphCache {
         if !Bounds::new(origin, size).intersects(&mask) {
             return Ok(None);
         }
+        let mut rasterized = false;
         let tile = sprite_atlas
             .get_or_insert_with(params.clone().into(), &mut || {
                 let (size, bytes) =
                     text_system.rasterize_glyph_with_bounds(&params, raster_bounds)?;
+                rasterized = true;
                 Ok(Some((size, Cow::Owned(bytes))))
             })?
             .context("missing atlas tile for glyph")?;
+        if rasterized {
+            text_atlas_cache.record_rasterized(params.into(), &tile);
+        }
         entry.tile = Some(tile);
         Ok(Some((
             Bounds::new(origin, tile.bounds.size.map(Into::into)),
@@ -1317,6 +1325,7 @@ pub struct Window {
     is_minimizable: bool,
     sprite_atlas: Rc<dyn PlatformAtlas>,
     image_atlas_cache: WindowImageAtlasCache,
+    text_atlas_cache: WindowTextAtlasCache,
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
@@ -2502,6 +2511,7 @@ impl Window {
             is_minimizable,
             sprite_atlas,
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
+            text_atlas_cache: WindowTextAtlasCache::new(MAX_UNUSED_TEXT_ATLAS_BYTES),
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
@@ -4120,6 +4130,13 @@ impl Window {
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
         );
+        if self
+            .text_atlas_cache
+            .finish_frame(self.sprite_atlas.as_ref(), &self.rendered_frame.scene)
+        {
+            self.sprite_atlas.take_glyphs_invalidated();
+            self.glyph_cache.clear();
+        }
         let focus_before_listeners =
             self.dispatch_focus_events(previous_focus_path, previous_window_active, cx);
 
@@ -5758,6 +5775,7 @@ impl Window {
                 mask,
                 &self.text_system,
                 self.sprite_atlas.as_ref(),
+                &mut self.text_atlas_cache,
             ),
             Some(raster_scale) => {
                 let stretch = self.element_space.scale / raster_scale;
@@ -5774,6 +5792,7 @@ impl Window {
                     mask,
                     &self.text_system,
                     self.sprite_atlas.as_ref(),
+                    &mut self.text_atlas_cache,
                 )?;
                 Ok(
                     glyph
@@ -5889,14 +5908,22 @@ impl Window {
             size: mask_size,
         };
         let max_dimension = self.sprite_atlas.max_texture_dimension();
-        let Some(entry) = self.sprite_atlas.get_or_insert_svg_with(key, &mut || {
-            cx.svg_renderer.with_svg(&path, content, |svg| {
-                svg.render_alpha_mask(mask_size, max_dimension)
-            })
-        })?
+        let mut rasterized = false;
+        let Some(entry) = self
+            .sprite_atlas
+            .get_or_insert_svg_with(key.clone(), &mut || {
+                rasterized = true;
+                cx.svg_renderer.with_svg(&path, content, |svg| {
+                    svg.render_alpha_mask(mask_size, max_dimension)
+                })
+            })?
         else {
             return Ok(());
         };
+        if rasterized {
+            self.text_atlas_cache
+                .record_rasterized(key.into(), &entry.tile);
+        }
         let intrinsic = match entry.svg_size {
             Some(size) => size,
             None => {
@@ -10212,6 +10239,7 @@ mod tests {
             lookup_calls: Cell::new(0),
         };
         let mut cache = super::WindowGlyphCache::new();
+        let mut tiles = super::WindowTextAtlasCache::new(super::MAX_UNUSED_TEXT_ATLAS_BYTES);
 
         let visible_glyph = RenderGlyphParams {
             font_id: FontId(1),
@@ -10229,9 +10257,9 @@ mod tests {
         };
 
         let mask = Bounds::new(Point::default(), size(ScaledPixels(20.), ScaledPixels(20.)));
-        let resolve = |cache: &mut super::WindowGlyphCache, params, origin| {
+        let mut resolve = |cache: &mut super::WindowGlyphCache, params, origin| {
             cache
-                .resolve_glyph(params, origin, mask, &text_system, &atlas)
+                .resolve_glyph(params, origin, mask, &text_system, &atlas, &mut tiles)
                 .unwrap()
         };
         let outside = point(ScaledPixels(20.), ScaledPixels(0.));

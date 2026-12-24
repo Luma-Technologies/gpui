@@ -1,0 +1,268 @@
+use crate::{AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, PlatformAtlas, Scene};
+use gpui_util::collections::{FxHashMap, FxHashSet};
+
+/// As much as for images. Zooming a page of text far in and back out fits, so the sizes on the way
+/// back aren't rasterized twice.
+pub(super) const MAX_UNUSED_TEXT_ATLAS_BYTES: usize = 64 * 1024 * 1024;
+
+type TileKey = (AtlasTextureId, u32);
+
+struct RasterizedTile {
+    key: TileKey,
+    bytes: usize,
+    /// When the tile was rasterized or last found in use. Higher is later.
+    last_used: u64,
+}
+
+/// Tracks the glyphs and SVGs a window rasterized into its atlas, and removes the ones it no
+/// longer shows once enough have piled up.
+///
+/// Each size of a glyph or SVG is a tile of its own, so without this, zooming text or icons
+/// fills the atlas with sizes that may never be drawn again.
+pub(super) struct WindowTextAtlasCache {
+    tiles: FxHashMap<AtlasKey, RasterizedTile>,
+    bytes: usize,
+    max_unused_bytes: usize,
+    /// The number of bytes at which to look for unused tiles next.
+    sweep_at_bytes: usize,
+    clock: u64,
+}
+
+impl WindowTextAtlasCache {
+    pub(super) fn new(max_unused_bytes: usize) -> Self {
+        Self {
+            tiles: FxHashMap::default(),
+            bytes: 0,
+            max_unused_bytes,
+            sweep_at_bytes: max_unused_bytes,
+            clock: 0,
+        }
+    }
+
+    /// Records a tile that was just added to the atlas.
+    ///
+    /// Entries aren't removed when the atlas drops tiles on its own, such as after device loss.
+    /// They are replaced if the key is rasterized again, and otherwise go with the next sweep.
+    pub(super) fn record_rasterized(&mut self, key: AtlasKey, tile: &AtlasTile) {
+        let bytes_per_pixel = match tile.texture_id.kind {
+            AtlasTextureKind::Monochrome => 1,
+            AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
+        };
+        let size = tile.bounds.size;
+        let bytes = size.width.0.max(0) as usize * size.height.0.max(0) as usize * bytes_per_pixel;
+        self.clock += 1;
+        let replaced = self.tiles.insert(
+            key,
+            RasterizedTile {
+                key: tile_key(tile),
+                bytes,
+                last_used: self.clock,
+            },
+        );
+        self.bytes = self.bytes + bytes - replaced.map_or(0, |tile| tile.bytes);
+    }
+
+    /// Removes the older tiles `rendered_scene` doesn't use if too many bytes were added since the
+    /// last time. Returns whether any were removed.
+    ///
+    /// The newer half stays because it is the likeliest to be needed again, such as when zooming
+    /// back out.
+    ///
+    /// The scene is the only complete record of what is in use, because cached views replay their
+    /// primitives from it without painting their text again.
+    pub(super) fn finish_frame(
+        &mut self,
+        sprite_atlas: &dyn PlatformAtlas,
+        rendered_scene: &Scene,
+    ) -> bool {
+        if self.bytes <= self.sweep_at_bytes {
+            return false;
+        }
+
+        let monochrome = rendered_scene.monochrome_sprites.iter().map(|s| &s.tile);
+        let subpixel = rendered_scene.subpixel_sprites.iter().map(|s| &s.tile);
+        let polychrome = rendered_scene.polychrome_sprites.iter().map(|s| &s.tile);
+        let used = monochrome
+            .chain(subpixel)
+            .chain(polychrome)
+            .map(tile_key)
+            .collect::<FxHashSet<_>>();
+
+        self.clock += 1;
+        let mut unused = Vec::new();
+        let mut unused_bytes = 0;
+        for (key, tile) in &mut self.tiles {
+            if used.contains(&tile.key) {
+                tile.last_used = self.clock;
+            } else {
+                unused_bytes += tile.bytes;
+                unused.push((tile.last_used, key.clone()));
+            }
+        }
+        unused.sort_unstable_by_key(|(last_used, _)| *last_used);
+
+        let used_bytes = self.bytes - unused_bytes;
+        let mut removed_any = false;
+        for (_, key) in unused {
+            if unused_bytes <= self.max_unused_bytes / 2 {
+                break;
+            }
+            if let Some(tile) = self.tiles.remove(&key) {
+                sprite_atlas.remove(&key);
+                unused_bytes -= tile.bytes;
+                removed_any = true;
+            }
+        }
+        self.bytes = used_bytes + unused_bytes;
+        // Counting from what is in use keeps a scene that needs more than the limit from being
+        // swept on every frame.
+        self.sweep_at_bytes = used_bytes + self.max_unused_bytes;
+        removed_any
+    }
+}
+
+fn tile_key(tile: &AtlasTile) -> TileKey {
+    (tile.texture_id, tile.tile_id.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AppContext as _, Context, Entity, IntoElement, ParentElement as _, Pixels, Render,
+        StyleRefinement, Styled as _, TestAppContext, VisualTestContext, Window, black, div, px,
+        svg, text_system::font_resolution_tests::CountingTextSystem,
+    };
+    use std::{cell::Cell, rc::Rc, sync::Arc};
+
+    const LABEL_SIZE: Pixels = px(10.);
+    /// `CountingTextSystem` draws every glyph into 80 bytes.
+    const GLYPH_BYTES: usize = 80;
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path d="M0 0h8v8H0z"/></svg>"#;
+
+    struct Canvas {
+        zoom: f32,
+        label: Entity<Label>,
+    }
+
+    impl Render for Canvas {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .child(
+                    self.label
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(100.))),
+                )
+                .child(div().text_size(px(20. * self.zoom)).child("mmmm"))
+                .child(svg().data(SVG).text_color(black()).size(px(2. * self.zoom)))
+        }
+    }
+
+    struct Label {
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for Label {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().text_size(LABEL_SIZE).child("mm")
+        }
+    }
+
+    fn draw_at(zoom: f32, canvas: &Entity<Canvas>, cx: &mut VisualTestContext) {
+        canvas.update(cx, |canvas, cx| {
+            canvas.zoom = zoom;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    /// The font sizes of the glyphs in the atlas, and how many SVGs are.
+    fn atlas_contents(cx: &mut VisualTestContext) -> (Vec<Pixels>, usize) {
+        let (mut sizes, mut svgs) = (Vec::new(), 0);
+        cx.update(|window, _| {
+            window.sprite_atlas.remove_where(&mut |key| {
+                match key {
+                    AtlasKey::Glyph(params) => sizes.push(params.font_size),
+                    AtlasKey::Svg(_) => svgs += 1,
+                    AtlasKey::Image(_) => {}
+                }
+                false
+            })
+        });
+        (sizes, svgs)
+    }
+
+    #[test]
+    fn zooming_removes_sizes_that_are_no_longer_shown() {
+        let text_system = Arc::new(CountingTextSystem::new(1));
+        let mut cx = TestAppContext::builder()
+            .with_text_system(text_system)
+            .build();
+        let renders = Rc::new(Cell::new(0));
+        let (canvas, mut cx) = cx.add_window_view(|window, cx| {
+            window.text_atlas_cache = WindowTextAtlasCache::new(200 * GLYPH_BYTES);
+            let renders = renders.clone();
+            Canvas {
+                zoom: 1.,
+                label: cx.new(|_| Label { renders }),
+            }
+        });
+        let cx = &mut cx;
+
+        let zooms = (0..500).map(|step| 1. + step as f32 / 100.);
+        let mut most_glyphs = 0;
+        for zoom in zooms {
+            draw_at(zoom, &canvas, cx);
+            let (sizes, svgs) = atlas_contents(cx);
+            most_glyphs = most_glyphs.max(sizes.len());
+            assert!(
+                sizes.len() <= 210 && svgs <= 210,
+                "{} glyphs and {svgs} SVGs are in the atlas at zoom {zoom}",
+                sizes.len()
+            );
+            // The label's view is cached, so its glyphs are used without being painted again.
+            assert!(sizes.contains(&LABEL_SIZE), "lost the label at zoom {zoom}");
+            assert!(sizes.contains(&px(20. * zoom)), "nothing drawn at {zoom}");
+            assert!(svgs > 0, "no SVG drawn at {zoom}");
+        }
+        assert!(most_glyphs > 20, "sizes were removed too eagerly");
+        assert_eq!(renders.get(), 1);
+
+        // A removed size is rasterized again rather than drawn from its old place in the atlas.
+        assert!(!atlas_contents(cx).0.contains(&px(20.)));
+        draw_at(1., &canvas, cx);
+        assert!(atlas_contents(cx).0.contains(&px(20.)));
+    }
+
+    #[test]
+    fn a_scene_over_the_limit_is_kept() {
+        let text_system = Arc::new(CountingTextSystem::new(1));
+        let counts = text_system.clone();
+        let mut cx = TestAppContext::builder()
+            .with_text_system(text_system)
+            .build();
+        let (canvas, mut cx) = cx.add_window_view(|window, cx| {
+            window.text_atlas_cache = WindowTextAtlasCache::new(0);
+            Canvas {
+                zoom: 1.,
+                label: cx.new(|_| Label {
+                    renders: Rc::default(),
+                }),
+            }
+        });
+        let cx = &mut cx;
+        let rasterized = || {
+            counts
+                .rasterize_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+
+        draw_at(2., &canvas, cx);
+        let once = rasterized();
+        for _ in 0..5 {
+            draw_at(2., &canvas, cx);
+        }
+        assert_eq!(rasterized(), once);
+    }
+}
