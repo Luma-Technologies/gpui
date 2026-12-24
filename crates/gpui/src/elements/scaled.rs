@@ -1,6 +1,6 @@
 use crate::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, Pixels, Point, ScaleQuality, Task, Window,
+    LayoutId, Pixels, Task, Window, window::ScaleQuality,
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
 
@@ -12,8 +12,25 @@ const SETTLE_DELAY: Duration = Duration::from_millis(150);
 ///
 /// The child is laid out as if it weren't scaled, and takes up that much space in its parent.
 /// Zooming therefore never moves its contents relative to each other, and the child doesn't
-/// need to know about the scale. It handles input in its own coordinates, which start at its
-/// top left corner. See [`Window::with_scale`].
+/// need to know about the scale. Nested scales multiply.
+///
+/// # Coordinates
+///
+/// Positions inside the child start at its top left corner and aren't scaled. That goes for
+/// layout, bounds, content masks, hitboxes and events, and for [`Window::mouse_position`] while
+/// elements are drawn and while their listeners run. It also goes for what is documented to be
+/// relative to the window, such as the position of an [`anchored`](crate::anchored) element and
+/// the bounds that scroll handles return. Convert positions that leave the child, such as to
+/// place a menu elsewhere in the window, with [`Window::element_to_window`].
+///
+/// Elements don't have a position yet while they request their layout. That includes
+/// [`Render::render`](crate::Render::render), unless the view is cached, so don't rely on
+/// [`Window::mouse_position`] there.
+///
+/// Deferred elements are scaled too. Tooltips and drag previews aren't, and neither are the
+/// contents of native views, though their frames are.
+///
+/// # Text and SVGs
 ///
 /// While the scale is changing, text and SVGs are stretched from a few sizes. They are drawn
 /// sharply once the scale has stopped changing. The `id` identifies the element between frames
@@ -120,12 +137,8 @@ impl Element for Scaled {
         cx: &mut App,
     ) -> ScaleQuality {
         let quality = self.update_quality(id.expect("the element has an id"), window, cx);
-        window.with_scale_from_zero(self.scale, bounds.origin, quality, |window| {
-            window.with_layout_root(Some(*layout_id), |window| {
-                window.with_absolute_element_offset(Point::default(), |window| {
-                    self.child.prepaint(window, cx);
-                });
-            });
+        window.prepaint_with_scale(self.scale, bounds.origin, quality, *layout_id, |window| {
+            self.child.prepaint(window, cx);
         });
         quality
     }
@@ -140,7 +153,7 @@ impl Element for Scaled {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.with_scale_from_zero(self.scale, bounds.origin, *quality, |window| {
+        window.with_scale(self.scale, bounds.origin, *quality, |window| {
             self.child.paint(window, cx);
         });
     }
@@ -153,8 +166,8 @@ mod tests {
         AppContext, ClickEvent, Context, DispatchPhase, Div, DragMoveEvent, Empty, Entity,
         HitboxBehavior, InputEvent, InputHandler, InteractiveElement, KeyBinding, ListAlignment,
         ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
-        PathBuilder, Render, ScaledPixels, ScrollAnchor, ScrollDelta, ScrollEvent, ScrollHandle,
-        Size, StatefulInteractiveElement, StyleRefinement, Styled, TestAppContext,
+        PathBuilder, Point, Render, ScaledPixels, ScrollAnchor, ScrollDelta, ScrollEvent,
+        ScrollHandle, Size, StatefulInteractiveElement, StyleRefinement, Styled, TestAppContext,
         TimedTransformation, TouchPhase, Transformation, UTF16Selection, UniformListScrollHandle,
         VisualTestContext, anchored, canvas, deferred, div, list, pattern_slash, point, px,
         relative, rgb, size, svg, text_system::font_resolution_tests::CountingTextSystem, turns,
@@ -931,6 +944,56 @@ mod tests {
         cx.update(|window, cx| anchor.scroll_to(window, cx));
         cx.platform_window().simulate_scheduled_frame();
         assert_eq!(inner.offset(), point(px(0.), px(-260.)));
+    }
+
+    #[crate::test]
+    fn scroll_anchors_ignore_the_rounding_of_scrollers_in_between(cx: &mut TestAppContext) {
+        for is_deferred in [false, true] {
+            let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+            let anchor = ScrollAnchor::for_handle(outer.clone());
+            let (_stage, mut cx) = stage(cx, 1., {
+                let (outer, inner, anchor) = (outer.clone(), inner.clone(), anchor.clone());
+                move |_, _| {
+                    let target = div()
+                        .id("target")
+                        .h(px(10.))
+                        .anchor_scroll(Some(anchor.clone()));
+                    let target = if is_deferred {
+                        deferred(target).into_any_element()
+                    } else {
+                        target.into_any_element()
+                    };
+                    let content =
+                        scaled("content", 2., div().h(px(1000.)).pt(px(30.)).child(target));
+                    div()
+                        .id("outer")
+                        .size(px(100.))
+                        .overflow_y_scroll()
+                        .track_scroll(&outer)
+                        .child(div().h(px(200.)))
+                        .child(
+                            div()
+                                .id("inner")
+                                .h(px(500.))
+                                .overflow_y_scroll()
+                                .track_scroll(&inner)
+                                .child(content),
+                        )
+                }
+            });
+            // Each rounds to nothing by itself, but not together.
+            let offset = point(
+                px(0.),
+                px(-0.4) / cx.update(|window, _| window.scale_factor()),
+            );
+            outer.set_offset(offset);
+            inner.set_offset(offset);
+            cx.update(|window, _| window.refresh());
+            draw(&mut cx);
+            cx.update(|window, cx| anchor.scroll_to(window, cx));
+            cx.platform_window().simulate_scheduled_frame();
+            assert_eq!(outer.offset(), point(px(0.), px(-260.)), "{is_deferred}");
+        }
     }
 
     #[crate::test]

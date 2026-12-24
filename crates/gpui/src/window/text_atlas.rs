@@ -131,9 +131,9 @@ mod tests {
     use crate::{
         AppContext as _, Context, Entity, IntoElement, ParentElement as _, Pixels, Render,
         StyleRefinement, Styled as _, TestAppContext, VisualTestContext, Window, black, div, px,
-        svg, text_system::font_resolution_tests::CountingTextSystem,
+        scaled, svg, text_system::font_resolution_tests::CountingTextSystem,
     };
-    use std::{cell::Cell, rc::Rc, sync::Arc};
+    use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
     const LABEL_SIZE: Pixels = px(10.);
     /// `CountingTextSystem` draws every glyph into 80 bytes.
@@ -233,6 +233,48 @@ mod tests {
         assert!(!atlas_contents(cx).0.contains(&px(20.)));
         draw_at(1., &canvas, cx);
         assert!(atlas_contents(cx).0.contains(&px(20.)));
+    }
+
+    #[test]
+    fn zooming_scaled_elements_removes_sizes_that_are_no_longer_shown() {
+        struct Scaled(f32);
+        impl Render for Scaled {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let content = div()
+                    .text_size(px(20.))
+                    .child("mmmm")
+                    .child(svg().data(SVG).text_color(black()).size(px(8.)));
+                scaled("content", self.0, content)
+            }
+        }
+        let mut cx = TestAppContext::builder()
+            .with_text_system(Arc::new(CountingTextSystem::new(1)))
+            .build();
+        let (view, mut cx) = cx.add_window_view(|window, _| {
+            window.text_atlas_cache = WindowTextAtlasCache::new(50 * GLYPH_BYTES);
+            Scaled(1.)
+        });
+        let cx = &mut cx;
+        for step in 1..=300 {
+            view.update(cx, |view, cx| {
+                view.0 = 1. + step as f32 / 100.;
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            // Pausing at every step draws each of them sharply.
+            cx.advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let (sizes, svgs) = atlas_contents(cx);
+            assert!(
+                (1..=60).contains(&sizes.len()) && (1..=60).contains(&svgs),
+                "{} glyphs and {svgs} SVGs are in the atlas at step {step}",
+                sizes.len()
+            );
+            // Stretched glyphs have few sizes, but have to be removable too.
+            let tracked = cx.update(|window, _| window.text_atlas_cache.tiles.len());
+            assert_eq!(tracked, sizes.len() + svgs);
+        }
     }
 
     #[test]

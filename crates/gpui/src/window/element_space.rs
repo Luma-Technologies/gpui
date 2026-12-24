@@ -1,6 +1,6 @@
 //! The coordinates elements use while they are drawn at a scale.
 //!
-//! Elements inside [`Window::with_scale`] are laid out, and handle input, as if they weren't
+//! Elements inside [`scaled`](crate::scaled) are laid out, and handle input, as if they weren't
 //! scaled. Everything that crosses into the rest of the window is converted here or by the
 //! `Window` method it crosses in: painting, hit testing, events, input handlers, tooltips,
 //! autoscroll requests and accessibility bounds.
@@ -16,7 +16,7 @@ use crate::{
 /// converted back.
 const SCALE_RANGE: std::ops::RangeInclusive<f32> = 1e-4..=1e4;
 
-/// How text and SVGs are rasterized inside [`Window::with_scale`].
+/// How text and SVGs are rasterized inside [`scaled`](crate::scaled).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScaleQuality {
     /// Rasterize at the size they are drawn at, up to a limit so that a large scale doesn't
@@ -59,7 +59,7 @@ impl Default for ElementSpace {
 }
 
 impl ElementSpace {
-    /// The space of elements drawn at `scale` within this one, where `origin` stays in place.
+    /// The space of elements drawn at `scale` within this one, with their zero point at `origin`.
     fn scaled(self, scale: f32, origin: Point<Pixels>, quality: ScaleQuality) -> Self {
         // `max` comes first because it turns NaN into a number.
         let scale = scale.max(*SCALE_RANGE.start()).min(*SCALE_RANGE.end());
@@ -68,19 +68,11 @@ impl ElementSpace {
             .min(*SCALE_RANGE.end());
         Self {
             scale: total,
-            offset: self.point_to_window(origin) - origin * total,
+            offset: self.point_to_window(origin),
             quality: match (self.quality, quality) {
                 (ScaleQuality::Sharp, ScaleQuality::Sharp) => ScaleQuality::Sharp,
                 (ScaleQuality::Fast, _) | (_, ScaleQuality::Fast) => ScaleQuality::Fast,
             },
-        }
-    }
-
-    /// This space, moved so that its zero point is at `origin`.
-    fn starting_at(self, origin: Point<Pixels>) -> Self {
-        Self {
-            offset: self.point_to_window(origin),
-            ..self
         }
     }
 
@@ -159,6 +151,13 @@ impl ElementSpace {
             }
         }
     }
+}
+
+/// What a scaled element that is being prepainted is in.
+#[derive(Clone, Copy)]
+pub(crate) struct OuterSpace {
+    pub(crate) space: ElementSpace,
+    pub(crate) element_offset: Point<Pixels>,
 }
 
 /// An event with a position, which elements receive in their own coordinates.
@@ -256,27 +255,8 @@ impl ElementInputHandler {
 }
 
 impl Window {
-    /// Draws the elements in `f` at `scale`, with `origin` staying in place.
-    ///
-    /// Inside `f` nothing appears to be scaled. Layout, bounds, content masks, hitboxes and the
-    /// positions of events are all in the coordinates the elements would have at a scale of 1,
-    /// so scaling elements doesn't lay them out differently. That includes
-    /// [`Self::mouse_position`] while elements are drawn and while their listeners run. Convert
-    /// positions that leave the scaled elements, such as to place a menu elsewhere in the
-    /// window, with [`Self::element_to_window`]. The same goes for what is documented to be
-    /// relative to the window, such as the position of an [`anchored`](crate::anchored) element
-    /// and the bounds that scroll handles return.
-    ///
-    /// Elements don't have a position yet while they request their layout. That includes
-    /// [`Render::render`](crate::Render::render), unless the view is cached, so don't rely on
-    /// [`Self::mouse_position`] there.
-    ///
-    /// Nested scales multiply. Elements deferred inside `f` are scaled too. Tooltips and drag
-    /// previews aren't, and neither are the contents of native views, though their frames are.
-    ///
-    /// Call this with the same arguments in both the prepaint and the paint phase. The
-    /// [`scaled`](crate::scaled) element does that, and chooses the `quality`.
-    pub fn with_scale<R>(
+    /// Draws the elements in `f` at `scale`, with their zero point at `origin`.
+    pub(crate) fn with_scale<R>(
         &mut self,
         scale: f32,
         origin: Point<Pixels>,
@@ -288,26 +268,30 @@ impl Window {
         self.with_element_space(space, f)
     }
 
-    /// Like [`Self::with_scale`], but moves the zero point to `origin`. An element that was laid
-    /// out by its parent also has to be prepainted in [`Self::with_layout_root`].
-    pub(crate) fn with_scale_from_zero<R>(
+    /// Like [`Self::with_scale`], for prepainting the element laid out as `root`. Layout in `f`
+    /// is relative to `root` instead of to where its parent placed it.
+    pub(crate) fn prepaint_with_scale<R>(
         &mut self,
         scale: f32,
         origin: Point<Pixels>,
         quality: ScaleQuality,
+        root: LayoutId,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.invalidator.debug_assert_paint_or_prepaint();
-        let space = self
-            .element_space
-            .starting_at(origin)
-            .scaled(scale, Point::default(), quality);
-        self.with_element_space(space, f)
+        self.outer_spaces.push(OuterSpace {
+            space: self.element_space,
+            element_offset: self.element_offset(),
+        });
+        let result = self.with_scale(scale, origin, quality, |window| {
+            window.with_layout_root(Some(root), |window| {
+                window.with_absolute_element_offset(Point::default(), f)
+            })
+        });
+        self.outer_spaces.pop();
+        result
     }
 
-    /// Lays out what is prepainted in `f` relative to the node `root` instead of to where the
-    /// parent of `root` placed it.
-    pub(crate) fn with_layout_root<R>(
+    pub(super) fn with_layout_root<R>(
         &mut self,
         root: Option<LayoutId>,
         f: impl FnOnce(&mut Self) -> R,
@@ -332,13 +316,14 @@ impl Window {
     }
 
     /// The scale that the elements being drawn, or the listener being run, are drawn at. See
-    /// [`Self::with_scale`].
+    /// [`scaled`](crate::scaled).
     pub fn element_scale(&self) -> f32 {
         self.element_space.scale
     }
 
     /// Converts a position from the coordinates of the elements being drawn, or whose listener
-    /// is running, to those of the window. They only differ inside [`Self::with_scale`].
+    /// is running, to those of the window. They only differ inside
+    /// [`scaled`](crate::scaled).
     pub fn element_to_window(&self, position: Point<Pixels>) -> Point<Pixels> {
         self.element_space.point_to_window(position)
     }
@@ -410,17 +395,16 @@ mod tests {
     }
 
     #[test]
-    fn origins_stay_in_place() {
+    fn positions_start_at_the_origin() {
         let origin = point(px(30.), px(70.));
         let outer = space(4., ScaleQuality::Sharp);
-        assert_eq!(outer.point_to_window(origin), origin);
+        assert_eq!(outer.point_to_window(Point::default()), origin);
 
-        let inner_origin = point(px(50.), px(90.));
-        let inner = outer.scaled(0.5, inner_origin, ScaleQuality::Sharp);
+        let inner = outer.scaled(0.5, point(px(50.), px(90.)), ScaleQuality::Sharp);
         assert_eq!(inner.scale, 2.);
         assert_eq!(
-            inner.point_to_window(inner_origin),
-            outer.point_to_window(inner_origin)
+            inner.point_to_window(point(px(1.), px(2.))),
+            point(px(232.), px(434.))
         );
         assert_eq!(
             inner.point_from_window(inner.point_to_window(origin)),

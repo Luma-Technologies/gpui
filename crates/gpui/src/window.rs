@@ -13,8 +13,9 @@ mod text_atlas;
 
 pub use a11y::A11ySubtreeBuilder;
 use element_space::RasterLimits;
-pub use element_space::ScaleQuality;
-pub(crate) use element_space::{ElementInputHandler, ElementSpace, ElementSpaceEvent};
+pub(crate) use element_space::{
+    ElementInputHandler, ElementSpace, ElementSpaceEvent, OuterSpace, ScaleQuality,
+};
 pub(crate) use focus::FocusGeneration;
 pub use focus::{FocusOutEvent, Focusable};
 pub use native_view::NativeView;
@@ -662,7 +663,7 @@ pub struct Hitbox {
     /// A unique identifier for the hitbox.
     pub id: HitboxId,
     /// The bounds of the hitbox, in the coordinates of the element that inserted it. See
-    /// [`Window::with_scale`].
+    /// [`scaled`](crate::scaled).
     #[deref]
     pub bounds: Bounds<Pixels>,
     /// The content mask when the hitbox was inserted, in the same coordinates.
@@ -866,6 +867,7 @@ pub(crate) struct DeferredDraw {
     text_style_stack: Vec<TextStyleRefinement>,
     content_mask: Option<ContentMask<Pixels>>,
     space: ElementSpace,
+    outer_spaces: Vec<OuterSpace>,
     layout_root: Option<LayoutId>,
     rem_size: Pixels,
     element: Option<AnyElement>,
@@ -1349,6 +1351,8 @@ pub struct Window {
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
     pub(crate) element_space: ElementSpace,
+    /// The spaces around the scaled elements being prepainted, outermost first.
+    pub(crate) outer_spaces: Vec<OuterSpace>,
     /// The scaled element being prepainted, which layouts are relative to.
     layout_root: Option<LayoutId>,
     pub(crate) prepaint_group_hover: SmallVec<[(SharedString, u32, bool); 2]>,
@@ -2530,6 +2534,7 @@ impl Window {
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             element_space: ElementSpace::default(),
+            outer_spaces: Vec::new(),
             layout_root: None,
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
@@ -3912,7 +3917,7 @@ impl Window {
     }
 
     /// The position of the mouse relative to the window. While elements inside
-    /// [`Self::with_scale`] are drawn or handle events, it is in their coordinates instead.
+    /// [`scaled`](crate::scaled) are drawn or handle events, it is in their coordinates instead.
     pub fn mouse_position(&self) -> Point<Pixels> {
         self.window_to_element(self.mouse_position)
     }
@@ -4498,6 +4503,7 @@ impl Window {
 
     fn prepaint_deferred_draws(&mut self, start_ix: usize, cx: &mut App) {
         assert_eq!(self.element_id_stack.len(), 0);
+        assert_eq!(self.outer_spaces.len(), 0);
 
         // Process deferred draws in multiple rounds to support nesting.
         // Each round processes all newly discovered active deferred draws, which
@@ -4537,6 +4543,7 @@ impl Window {
                             .clone_from(&deferred_draw.element_id_stack);
                         self.text_style_stack
                             .clone_from(&deferred_draw.text_style_stack);
+                        self.outer_spaces.clone_from(&deferred_draw.outer_spaces);
                         (
                             deferred_draw.parent_node,
                             deferred_draw.current_view,
@@ -4579,6 +4586,7 @@ impl Window {
                     deferred_draw.element = Some(element);
                     self.element_id_stack.clear();
                     self.text_style_stack.clear();
+                    self.outer_spaces.clear();
                 } else {
                     let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                     let record_id = deferred_draw
@@ -5260,6 +5268,7 @@ impl Window {
             text_style_stack: self.text_style_stack.clone(),
             content_mask,
             space: self.element_space,
+            outer_spaces: self.outer_spaces.clone(),
             layout_root: self.layout_root,
             rem_size: self.rem_size(),
             priority,

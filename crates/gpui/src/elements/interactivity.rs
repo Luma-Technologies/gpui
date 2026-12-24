@@ -9,11 +9,8 @@ use crate::{
     ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
     PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Style,
-    StyleRefinement, Styled, TooltipId, Visibility, Window, WindowControlArea,
-    element::ElementBox,
-    geometry::PrecisePixels,
-    point, size,
-    window::{ElementMouseListener, ElementSpace},
+    StyleRefinement, Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
+    geometry::PrecisePixels, point, size, window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -2265,22 +2262,21 @@ impl Interactivity {
         let Some(anchor) = &self.scroll_anchor else {
             return;
         };
-        let (container, container_offset) = {
-            let state = anchor.handle.0.borrow();
-            (state.space, state.element_offset)
+        let depth = anchor.handle.0.borrow().scale_depth;
+        // An element that is scaled within the container moves with the offset around the scale.
+        let (container, origin, offset) = match window.outer_spaces.get(depth) {
+            Some(outer) => (
+                outer.space,
+                outer
+                    .space
+                    .point_from_window(window.element_to_window(origin)),
+                outer.element_offset,
+            ),
+            None => (window.element_space, origin, window.element_offset()),
         };
-        let scale_factor = window.scale_factor();
-        let snap = |offset| container.snap_offset(offset, scale_factor);
-        *anchor.last_origin.borrow_mut() = if container == window.element_space {
-            let offset = window.element_offset();
-            let ancestor_offset = offset - anchor.handle.offset();
-            origin - snap(offset) + snap(ancestor_offset)
-        } else {
-            // Scaled within the container, so the offset here isn't relative to it.
-            container.point_from_window(window.element_to_window(origin))
-                - snap(container_offset + anchor.handle.offset())
-                + snap(container_offset)
-        };
+        let snap = |offset| container.snap_offset(offset, window.scale_factor());
+        let ancestor_offset = offset - anchor.handle.offset();
+        *anchor.last_origin.borrow_mut() = origin - snap(offset) + snap(ancestor_offset);
     }
 
     fn clamp_scroll_position(
@@ -2306,8 +2302,7 @@ impl Interactivity {
                     // What the handle remembers is from the last frame, and is
                     // empty the first time the element is drawn.
                     scroll_handle_state.bounds = bounds;
-                    scroll_handle_state.space = window.element_space;
-                    scroll_handle_state.element_offset = window.element_offset();
+                    scroll_handle_state.scale_depth = window.outer_spaces.len();
                     scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
                 }
                 scroll_handle.scroll_to_active_item();
@@ -3731,10 +3726,8 @@ struct ScrollHandleState {
     offset: Rc<RefCell<Point<PrecisePixels>>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
-    /// The space that `bounds` is in.
-    space: ElementSpace,
-    /// The offset of the scrolling element itself, without its scroll offset.
-    element_offset: Point<Pixels>,
+    /// How many scaled elements the scrolling element is in.
+    scale_depth: usize,
     max_offset: Point<PrecisePixels>,
     child_bounds: ChildBounds,
     scroll_to_bottom: bool,

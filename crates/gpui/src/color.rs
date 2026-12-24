@@ -846,8 +846,12 @@ impl Default for Background {
 
 /// Packs both lengths of a slash pattern into the one number the shaders decode.
 fn encode_pattern_slash(width: f32, interval: f32) -> f32 {
-    // Longer lengths, such as from drawing at a large scale, would spill into each other.
-    let encode = |length: f32| (length * 255.0).min((0xFFFF - 1) as f32) as u32;
+    // Longer lengths, such as from drawing at a large scale, would spill into each other. Shrink
+    // both, so that the pattern stops growing but keeps its look. The limit is below what 16 bits
+    // can hold because converting to `f32` rounds the sum to a multiple of up to 256.
+    const LIMIT: f32 = (0xFFFF - 512) as f32;
+    let scale = 255.0 * (LIMIT / (width.max(interval) * 255.0)).min(1.0);
+    let encode = |length: f32| (length * scale) as u32;
     ((encode(width) * 0xFFFF) + encode(interval)) as f32
 }
 
@@ -861,6 +865,8 @@ fn decode_pattern_slash(encoded: f32) -> (f32, f32) {
 }
 
 /// Creates a hash pattern background
+///
+/// Lengths of more than about 250 device pixels can't be drawn. Both lengths are shrunk to fit.
 pub fn pattern_slash(color: impl Into<Hsla>, width: f32, interval: f32) -> Background {
     let height = encode_pattern_slash(width, interval);
 
@@ -1056,11 +1062,24 @@ mod tests {
         let solid = Background::from(color);
         assert_eq!(solid.scale_pattern(3.), solid);
 
-        // Lengths too large to encode don't change each other.
-        let (width, interval) = decode_pattern_slash(encode_pattern_slash(1e6, 8.));
-        assert!(width > 250. && (interval - 8.).abs() < 0.6);
-        let (width, interval) = decode_pattern_slash(encode_pattern_slash(2., 1e6));
-        assert!((width - 2.).abs() < 0.01 && interval > 250.);
+        // A pattern too large to encode keeps its proportions, as the shaders decode it. Packing
+        // two lengths into one `f32` rounds the interval of large patterns by up to half a pixel,
+        // and this packs twice.
+        for (width, interval) in [(4., 80.), (80., 4.), (50., 50.), (1., 63.9)] {
+            for scale in [1., 3., 3.18, 3.2, 4., 60., 1e4] {
+                let pattern = pattern_slash(color, width, interval).scale_pattern(scale);
+                let encoded = pattern.gradient_angle_or_pattern_height;
+                let drawn = [encoded / 65535. / 255., encoded % 65535. / 255.];
+                let shrink = (254.9 / (width.max(interval) * scale)).min(1.);
+                for (drawn, length) in drawn.into_iter().zip([width, interval]) {
+                    let expected = length * scale * shrink;
+                    assert!(
+                        (drawn - expected).abs() < 1.5,
+                        "{width} / {interval} at {scale}: {drawn} should be {expected}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
