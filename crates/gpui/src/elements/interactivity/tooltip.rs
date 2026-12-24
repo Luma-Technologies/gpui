@@ -1,6 +1,6 @@
 use crate::{
     AnyTooltip, AnyView, App, Bounds, DispatchPhase, EntityId, LongPressEvent, MouseDownEvent,
-    MouseMoveEvent, Pixels, ScrollEvent, Task, TooltipId, TouchPhase, Window,
+    MouseMoveEvent, Pixels, ScrollEvent, Task, TooltipId, TouchPhase, Window, window::ElementSpace,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -13,7 +13,11 @@ const HOVERABLE_TOOLTIP_HIDE_DELAY: Duration = Duration::from_millis(500);
 
 pub(in crate::elements) enum ActiveTooltip {
     /// Currently delaying before showing the tooltip.
-    WaitingForShow { _task: Task<()> },
+    WaitingForShow {
+        _task: Task<()>,
+        /// The space the element was last drawn in, which may change while waiting.
+        space: Rc<Cell<ElementSpace>>,
+    },
     /// Tooltip is visible, element was hovered or for hoverable tooltips, the tooltip was hovered.
     Visible {
         tooltip: AnyTooltip,
@@ -77,6 +81,9 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
 ) {
     let current_view = window.current_view();
     let show_delay = show_delay.unwrap_or(DEFAULT_TOOLTIP_SHOW_DELAY);
+    if let Some(ActiveTooltip::WaitingForShow { space, .. }) = active_tooltip.borrow().as_ref() {
+        space.set(window.element_space);
+    }
 
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
@@ -244,18 +251,19 @@ fn handle_tooltip_mouse_move(
         }
         Action::ScheduleShow => {
             // The checks and the builder use the element's coordinates.
-            let space = window.element_space;
+            let space = Rc::new(Cell::new(window.element_space));
             let delayed_show_task = window.spawn(cx, {
                 let weak_active_tooltip = Rc::downgrade(active_tooltip);
                 let build_tooltip = build_tooltip.clone();
                 let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
+                let space = space.clone();
                 async move |cx| {
                     cx.background_executor().timer(show_delay).await;
                     let Some(active_tooltip) = weak_active_tooltip.upgrade() else {
                         return;
                     };
                     cx.update(|window, cx| {
-                        window.with_element_space(space, |window| {
+                        window.with_element_space(space.get(), |window| {
                             if !check_is_hovered_during_prepaint(window) {
                                 active_tooltip.borrow_mut().take();
                                 return;
@@ -277,6 +285,7 @@ fn handle_tooltip_mouse_move(
                 .borrow_mut()
                 .replace(ActiveTooltip::WaitingForShow {
                     _task: delayed_show_task,
+                    space,
                 });
         }
         Action::CheckVisible => cx.notify(current_view),

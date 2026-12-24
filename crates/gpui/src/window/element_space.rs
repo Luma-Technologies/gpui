@@ -6,10 +6,10 @@
 //! autoscroll requests and accessibility bounds.
 
 use crate::{
-    App, BackGestureEvent, Bounds, FileDropEvent, LayoutId, LongPressEvent, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent, PinchEvent, Pixels, Point,
-    ScaledPixels, ScrollDelta, ScrollEvent, Size, TouchDragEvent, TransformationMatrix, Window,
-    point,
+    App, BackGestureEvent, Bounds, FileDropEvent, InputHandler, LayoutId, LongPressEvent,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent, PinchEvent,
+    Pixels, Point, ScaledPixels, ScrollDelta, ScrollEvent, Size, TouchDragEvent,
+    TransformationMatrix, Window, point,
 };
 
 /// Scales outside of this range are clamped to it, so that window coordinates can always be
@@ -19,13 +19,24 @@ const SCALE_RANGE: std::ops::RangeInclusive<f32> = 1e-4..=1e4;
 /// How text and SVGs are rasterized inside [`Window::with_scale`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScaleQuality {
-    /// Rasterize at exactly the size they are drawn at. Use it for a scale that isn't changing.
+    /// Rasterize at the size they are drawn at, up to a limit so that a large scale doesn't
+    /// take up an unreasonable amount of memory. Use it for a scale that isn't changing.
     #[default]
     Sharp,
     /// Stretch images rasterized at a nearby size. Use it while the scale is changing: a zoom
     /// then needs a few sizes in total rather than a new one for each frame, and text moves
     /// smoothly instead of being aligned to whole pixels.
     Fast,
+}
+
+/// The largest images, in device pixels, that are rasterized because of a scale. Beyond them
+/// images are magnified, because a zoom can go arbitrarily far.
+#[derive(Clone, Copy)]
+pub(crate) struct RasterLimits {
+    /// The limit for [`ScaleQuality::Fast`]. It can be low because it's hard to see in motion.
+    pub(super) fast: f32,
+    /// The limit for [`ScaleQuality::Sharp`].
+    pub(super) sharp: f32,
 }
 
 /// Maps the coordinates of the elements being drawn to those of the window.
@@ -118,21 +129,26 @@ impl ElementSpace {
             .translate(offset.map(|offset| ScaledPixels(-offset.0)))
     }
 
-    /// The scale to rasterize something at that is `extent` device pixels large when it isn't
+    /// The scale to rasterize an image at that is stretched to the size it is drawn at, or
+    /// `None` to rasterize it at that size. It is `extent` device pixels large when it isn't
     /// scaled.
     ///
     /// For [`ScaleQuality::Fast`] this is the next power of two, so that images are shrunk to
     /// between half and all of their size, which linear filtering can do without artifacts.
-    /// Images over `max_extent` are magnified instead, because a zoom can go arbitrarily far.
-    pub(super) fn raster_scale(&self, extent: f32, max_extent: f32) -> f32 {
+    /// The limits never apply to a scale of 1 or less.
+    pub(super) fn stretched_raster_scale(&self, extent: f32, limits: RasterLimits) -> Option<f32> {
+        let RasterLimits { fast, sharp } = limits;
         match self.quality {
-            ScaleQuality::Sharp => self.scale,
+            ScaleQuality::Sharp => {
+                let largest = (sharp / extent).max(1.);
+                (self.scale > largest).then_some(largest)
+            }
             ScaleQuality::Fast => {
                 let mut scale = self.scale.log2().ceil().exp2();
-                while scale > 1. && extent * scale > max_extent {
+                while scale > 1. && extent * scale > fast {
                     scale /= 2.;
                 }
-                scale
+                Some(scale)
             }
         }
     }
@@ -200,6 +216,35 @@ impl ElementSpaceEvent for FileDropEvent {
             Self::Exited => Self::Exited,
             Self::Ended => Self::Ended,
         }
+    }
+}
+
+/// The input handler of an element, which can only be called in the element's space.
+pub(crate) struct ElementInputHandler {
+    handler: Box<dyn InputHandler>,
+    space: ElementSpace,
+}
+
+impl ElementInputHandler {
+    pub(crate) fn new(handler: Box<dyn InputHandler>, space: ElementSpace) -> Self {
+        Self { handler, space }
+    }
+
+    /// Converts the positions that the platform and the handler exchange.
+    pub(crate) fn space(&self) -> ElementSpace {
+        self.space
+    }
+
+    pub(crate) fn update<R>(
+        &mut self,
+        window: &mut Window,
+        f: impl FnOnce(&mut dyn InputHandler, &mut Window) -> R,
+    ) -> R {
+        window.with_element_space(self.space, |window| f(self.handler.as_mut(), window))
+    }
+
+    pub(crate) fn apple_press_and_hold_enabled(&mut self) -> bool {
+        self.handler.apple_press_and_hold_enabled()
     }
 }
 
@@ -382,20 +427,33 @@ mod tests {
     }
 
     #[test]
-    fn fast_raster_scales_are_few_and_limited() {
+    fn raster_scales_are_limited() {
+        const LIMITS: RasterLimits = RasterLimits {
+            fast: 256.,
+            sharp: 1024.,
+        };
         let raster_scale =
-            |scale, extent| space(scale, ScaleQuality::Fast).raster_scale(extent, 256.);
-        for (scale, expected) in [(0.3, 0.5), (0.5, 0.5), (0.51, 1.), (1., 1.), (1.01, 2.)] {
-            assert_eq!(raster_scale(scale, 32.), expected);
+            |quality, scale, extent| space(scale, quality).stretched_raster_scale(extent, LIMITS);
+        for (scale, expected) in [
+            (0.3, 0.5),
+            (0.5, 0.5),
+            (0.51, 1.),
+            (1., 1.),
+            (1.01, 2.),
+            (8., 8.),
+            (1000., 8.),
+        ] {
+            let actual = raster_scale(ScaleQuality::Fast, scale, 32.);
+            assert_eq!(actual, Some(expected), "at {scale}");
         }
-        assert_eq!(raster_scale(8., 32.), 8.);
-        assert_eq!(raster_scale(1000., 32.), 8.);
-        // Something that is already larger isn't enlarged further.
-        assert_eq!(raster_scale(3., 1000.), 1.);
-        assert_eq!(
-            space(1000., ScaleQuality::Sharp).raster_scale(32., 256.),
-            1000.
-        );
+        for (scale, expected) in [(0.3, None), (1., None), (32., None), (33., Some(32.))] {
+            let actual = raster_scale(ScaleQuality::Sharp, scale, 32.);
+            assert_eq!(actual, expected, "at {scale}");
+        }
+        // Something that is large without a scale isn't rasterized smaller, only not larger.
+        assert_eq!(raster_scale(ScaleQuality::Fast, 3., 2000.), Some(1.));
+        assert_eq!(raster_scale(ScaleQuality::Sharp, 1., 2000.), None);
+        assert_eq!(raster_scale(ScaleQuality::Sharp, 3., 2000.), Some(1.));
     }
 
     #[test]

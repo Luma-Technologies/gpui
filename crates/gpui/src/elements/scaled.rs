@@ -149,13 +149,13 @@ impl Element for Scaled {
 mod tests {
     use super::*;
     use crate::{
-        AppContext, Context, DispatchPhase, DragMoveEvent, Empty, Entity, HitboxBehavior,
-        InputEvent, InputHandler, InteractiveElement, KeyBinding, ListAlignment, ListState,
-        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathBuilder, Render,
-        ScaledPixels, ScrollDelta, ScrollEvent, ScrollHandle, Size, StatefulInteractiveElement,
-        StyleRefinement, Styled, TestAppContext, TimedTransformation, TouchPhase, Transformation,
-        UTF16Selection, VisualTestContext, anchored, canvas, deferred, div, list, pattern_slash,
-        point, px, relative, rgb, size, svg,
+        AppContext, ClickEvent, Context, DispatchPhase, DragMoveEvent, Empty, Entity,
+        HitboxBehavior, InputEvent, InputHandler, InteractiveElement, KeyBinding, ListAlignment,
+        ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
+        PathBuilder, Render, ScaledPixels, ScrollAnchor, ScrollDelta, ScrollEvent, ScrollHandle,
+        Size, StatefulInteractiveElement, StyleRefinement, Styled, TestAppContext,
+        TimedTransformation, TouchPhase, Transformation, UTF16Selection, VisualTestContext,
+        anchored, canvas, deferred, div, list, pattern_slash, point, px, relative, rgb, size, svg,
         text_system::font_resolution_tests::CountingTextSystem, turns,
     };
     use std::{
@@ -169,6 +169,9 @@ mod tests {
         x: px(40.),
         y: px(30.),
     };
+
+    const SQUARE: &[u8] = b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'>\
+        <rect width='8' height='8'/></svg>";
 
     /// Draws what `build` returns at `scale`, with its top left corner at `origin`.
     struct Stage {
@@ -605,6 +608,129 @@ mod tests {
     }
 
     #[crate::test]
+    fn zooming_during_a_press_does_not_start_a_drag(cx: &mut TestAppContext) {
+        let clicks: Log<ClickEvent> = Rc::default();
+        let (stage, mut cx) = stage(cx, 1., {
+            let clicks = clicks.clone();
+            move |_, _| {
+                let clicks = clicks.clone();
+                div()
+                    .id("card")
+                    .size(px(100.))
+                    .on_drag((), |_, _, _, cx| cx.new(|_| Empty))
+                    .on_click(move |event, _, _| clicks.borrow_mut().push(event.clone()))
+            }
+        });
+        let start = on_stage(40., 40., 1.);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        set_scale(&stage, 2., &mut cx);
+        let end = start + point(px(1.), px(0.));
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        let clicks = clicks.take();
+        let [ClickEvent::Mouse(click)] = clicks.as_slice() else {
+            panic!("expected one click: {clicks:?}")
+        };
+        // Both are where the mouse is on the card at its new scale.
+        assert_near(click.down.position, point(px(20.), px(20.)));
+        assert_near(click.up.position, point(px(20.5), px(20.)));
+    }
+
+    #[crate::test]
+    fn scroll_anchors_work_across_scales(cx: &mut TestAppContext) {
+        let handle = ScrollHandle::new();
+        let anchor = ScrollAnchor::for_handle(handle.clone());
+        let (stage, mut cx) = stage(cx, 1., {
+            let (handle, anchor) = (handle.clone(), anchor.clone());
+            move |_, _| {
+                let target = div()
+                    .id("target")
+                    .h(px(10.))
+                    .anchor_scroll(Some(anchor.clone()));
+                div()
+                    .id("scroll")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .child(div().h(px(200.)))
+                    .child(scaled(
+                        "inner",
+                        2.,
+                        div().h(px(1000.)).pt(px(30.)).child(target),
+                    ))
+            }
+        });
+        for scale in SCALES {
+            for start in [px(0.), px(-57.)] {
+                handle.set_offset(point(px(0.), start));
+                set_scale(&stage, scale, &mut cx);
+                cx.update(|window, cx| anchor.scroll_to(window, cx));
+                cx.platform_window().simulate_scheduled_frame();
+                draw(&mut cx);
+                // The padding is drawn at twice its size, whatever the scale of the container.
+                assert_near(handle.offset(), point(px(0.), px(-260.)));
+            }
+        }
+    }
+
+    #[crate::test]
+    fn pending_tooltips_follow_the_zoom(cx: &mut TestAppContext) {
+        let built: Log<Point<Pixels>> = Rc::default();
+        let (stage, mut cx) = stage(cx, 2., {
+            let built = built.clone();
+            move |_, _| {
+                let built = built.clone();
+                div().id("owner").size(px(100.)).tooltip(move |window, cx| {
+                    built.borrow_mut().push(window.mouse_position());
+                    cx.new(|_| Empty).into()
+                })
+            }
+        });
+        for (zoomed_to, expected) in [(1., None), (4., Some(point(px(37.5), px(5.))))] {
+            set_scale(&stage, 2., &mut cx);
+            cx.simulate_mouse_move(on_stage(75., 10., 2.), None, Modifiers::none());
+            // The mouse doesn't move. At a scale of 1 it is no longer over the owner.
+            set_scale(&stage, zoomed_to, &mut cx);
+            cx.advance_clock(Duration::from_secs(2));
+            draw(&mut cx);
+            assert_eq!(built.take().first().copied(), expected);
+            cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
+            draw(&mut cx);
+        }
+    }
+
+    #[crate::test]
+    fn hover_changes_from_zooming_are_local(cx: &mut TestAppContext) {
+        let hovers: Log<(bool, Point<Pixels>)> = Rc::default();
+        let (stage, mut cx) = stage(cx, 2., {
+            let hovers = hovers.clone();
+            move |_, _| {
+                let hovers = hovers.clone();
+                div()
+                    .id("owner")
+                    .size(px(100.))
+                    .on_hover(move |hovered, window, _| {
+                        hovers
+                            .borrow_mut()
+                            .push((*hovered, window.mouse_position()));
+                    })
+            }
+        });
+        cx.simulate_mouse_move(on_stage(75., 25., 2.), None, Modifiers::none());
+        set_scale(&stage, 1., &mut cx);
+        set_scale(&stage, 1., &mut cx);
+        assert_eq!(
+            hovers.take(),
+            [
+                (true, point(px(75.), px(25.))),
+                (false, point(px(150.), px(50.)))
+            ]
+        );
+    }
+
+    #[crate::test]
     fn tooltips_appear_at_the_mouse(cx: &mut TestAppContext) {
         struct Tooltip;
         impl Render for Tooltip {
@@ -648,12 +774,7 @@ mod tests {
     fn transformed_svgs_are_scaled(cx: &mut TestAppContext) {
         let turned = Transformation::translate(point(px(8.), px(3.))).with_rotation(turns(0.125));
         let period = Duration::from_secs(1);
-        let start = move || {
-            svg()
-                .size(px(20.))
-                .text_color(rgb(0xff0000))
-                .data(b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'><rect width='8' height='8'/></svg>")
-        };
+        let start = move || svg().size(px(20.)).text_color(rgb(0xff0000)).data(SQUARE);
         let (stage, mut cx) = stage(cx, 1., move |_, _| {
             div()
                 .p(px(10.))
@@ -746,8 +867,9 @@ mod tests {
         }
     }
 
-    /// A text field whose characters are 10 by 20 pixels large.
-    struct Field(Bounds<Pixels>);
+    /// A text field whose characters are 10 by 20 pixels large, and which notes where the mouse
+    /// is when it receives text.
+    struct Field(Bounds<Pixels>, Log<Point<Pixels>>);
 
     impl InputHandler for Field {
         fn selected_text_range(
@@ -780,9 +902,10 @@ mod tests {
             &mut self,
             _: Option<Range<usize>>,
             _: &str,
-            _: &mut Window,
+            window: &mut Window,
             _: &mut App,
         ) {
+            self.1.borrow_mut().push(window.mouse_position());
         }
 
         fn replace_and_mark_text_in_range(
@@ -833,15 +956,17 @@ mod tests {
     #[crate::test]
     fn text_input_uses_window_coordinates(cx: &mut TestAppContext) {
         let focus = cx.update(|cx| cx.focus_handle());
+        let typed_at: Log<Point<Pixels>> = Rc::default();
         let (stage, mut cx) = stage(cx, 1., {
-            let focus = focus.clone();
+            let (focus, typed_at) = (focus.clone(), typed_at.clone());
             move |_, _| {
-                let focus = focus.clone();
+                let (focus, typed_at) = (focus.clone(), typed_at.clone());
                 div().p(px(5.)).track_focus(&focus).child(
                     canvas(
                         |_, _, _| {},
                         move |bounds, _, window, cx| {
-                            window.handle_input(&focus, Field(bounds), cx);
+                            let field = Field(bounds, typed_at.clone());
+                            window.handle_input(&focus, field, cx);
                         },
                     )
                     .w(px(100.))
@@ -852,6 +977,8 @@ mod tests {
         cx.update(|window, cx| window.focus(&focus, cx));
         for scale in SCALES {
             set_scale(&stage, scale, &mut cx);
+            cx.simulate_mouse_move(on_stage(20., 30., scale), None, Modifiers::none());
+            cx.simulate_input("a");
             let mut handler = cx
                 .update(|window, _| window.platform_window.take_input_handler())
                 .expect("no input handler");
@@ -867,6 +994,14 @@ mod tests {
             );
             let caret = cx.update(|window, cx| handler.selected_bounds(window, cx).unwrap());
             assert_near(caret.origin, on_stage(35., 5., scale));
+
+            handler.replace_text_in_range(None, "b");
+            cx.update(|window, cx| handler.dispatch_input("c", window, cx));
+            let typed_at = typed_at.take();
+            assert_eq!(typed_at.len(), 3);
+            for position in typed_at {
+                assert_near(position, point(px(20.), px(30.)));
+            }
         }
     }
 
@@ -1104,6 +1239,53 @@ mod tests {
         let settled = glyphs();
         draw(&mut cx);
         assert_eq!(glyphs(), settled);
+    }
+
+    #[test]
+    fn images_stay_small_at_extreme_scales() {
+        let mut cx = TestAppContext::builder()
+            .with_text_system(Arc::new(CountingTextSystem::new(1)))
+            .build();
+        let (stage, mut cx) = stage(&mut cx, 1., |_, _| {
+            div()
+                .text_size(px(16.))
+                .child("a")
+                .child(svg().size(px(10.)).text_color(rgb(0xff0000)).data(SQUARE))
+        });
+        // This text system's images start 2 device pixels below the baseline.
+        let baseline = cx.update(|window, _| {
+            let sprites = window.painted_monochrome_sprites();
+            let top = sprites.iter().map(|sprite| sprite.bounds.top().0);
+            (top.reduce(f32::min).unwrap() - 2.) / window.scale_factor() - ORIGIN.y.0
+        });
+        // Moves what is `y` pixels from the top into the window.
+        let mut show = |y: f32, scale: f32, settle: Duration| {
+            stage.update(&mut *cx, |stage, _| stage.origin.y = px(100. - y * scale));
+            set_scale(&stage, scale, &mut cx);
+            cx.advance_clock(settle);
+            draw(&mut cx);
+            cx.update(|window, _| {
+                let sprites = window.painted_monochrome_sprites();
+                let [sprite] = sprites else {
+                    panic!("expected one image in the window: {sprites:#?}")
+                };
+                let image = sprite.tile.bounds.size.width.0 as f32;
+                (image, sprite.bounds.size.width.0 / image)
+            })
+        };
+        // This text system's images are 8 pixels wide at any size, so how much one is stretched
+        // tells which font size it was asked for: 32 device pixels times the scale.
+        let (_, stretch) = show(baseline, 1e4, SETTLE_DELAY);
+        assert_eq!(stretch, 32. * 1e4 / 1024.);
+        let (_, stretch) = show(baseline, 200., SETTLE_DELAY);
+        assert_eq!(stretch, 32. * 200. / 1024.);
+        let (_, stretch) = show(baseline, 210., Duration::ZERO);
+        assert_eq!(stretch, 32. * 210. / 256.);
+
+        // SVGs are rasterized at twice their size, which is 20 device pixels times the scale.
+        const SVG_TOP: f32 = 26.;
+        assert_eq!(show(SVG_TOP, 100., SETTLE_DELAY).0, 2. * 20. * 100.);
+        assert_eq!(show(SVG_TOP, 1e4, SETTLE_DELAY).0, 2. * 2048.);
     }
 
     #[test]

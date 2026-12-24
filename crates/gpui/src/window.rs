@@ -11,8 +11,9 @@ mod style;
 mod tab_stop;
 
 pub use a11y::A11ySubtreeBuilder;
+use element_space::RasterLimits;
 pub use element_space::ScaleQuality;
-pub(crate) use element_space::{ElementSpace, ElementSpaceEvent};
+pub(crate) use element_space::{ElementInputHandler, ElementSpace, ElementSpaceEvent};
 pub(crate) use focus::FocusGeneration;
 pub use focus::{FocusOutEvent, Focusable};
 pub use native_view::NativeView;
@@ -528,9 +529,10 @@ pub(crate) enum AnyMouseListener {
 /// Keep the hitbox in the callback's allocation. It becomes available at paint,
 /// when the listener moves from the element into the rendered frame.
 pub(crate) struct ElementMouseListener<
-    F: ?Sized = dyn Fn(&dyn Any, DispatchPhase, &Hitbox, &mut Window, &mut App),
+    F: ?Sized = dyn Fn(&dyn Any, DispatchPhase, &Hitbox, ElementSpace, &mut Window, &mut App),
 > {
-    hitbox: Option<Hitbox>,
+    /// Also holds the space of the element, whose coordinates the hitbox is in.
+    hitbox: Option<(Hitbox, ElementSpace)>,
     callback: F,
 }
 
@@ -543,15 +545,13 @@ impl ElementMouseListener {
             callback: move |event: &dyn Any,
                             phase,
                             hitbox: &Hitbox,
+                            space: ElementSpace,
                             window: &mut Window,
                             cx: &mut App| {
                 if let Some(event) = event.downcast_ref::<E>() {
-                    window.dispatch_in_element_space(
-                        hitbox.space,
-                        event,
-                        cx,
-                        |event, window, cx| listener(event, phase, hitbox, window, cx),
-                    );
+                    window.dispatch_in_element_space(space, event, cx, |event, window, cx| {
+                        listener(event, phase, hitbox, window, cx)
+                    });
                 }
             },
         })
@@ -569,11 +569,11 @@ impl AnyMouseListener {
         match self {
             Self::Window(listener) => listener(event, phase, window, cx),
             Self::Element(listener) => {
-                let hitbox = listener
+                let (hitbox, space) = listener
                     .hitbox
                     .as_ref()
                     .expect("listener registered without a hitbox");
-                (listener.callback)(event, phase, hitbox, window, cx);
+                (listener.callback)(event, phase, hitbox, *space, window, cx);
             }
         }
     }
@@ -667,7 +667,17 @@ pub struct Hitbox {
     pub content_mask: ContentMask<Pixels>,
     /// Flags that specify hitbox behavior.
     pub behavior: HitboxBehavior,
-    pub(crate) space: ElementSpace,
+}
+
+/// A hitbox of a frame, with where it is in the window. Every mouse move tests all of them, so
+/// their bounds are converted once.
+#[derive(Clone, Debug, Deref, DerefMut)]
+pub(crate) struct PlacedHitbox {
+    #[deref]
+    #[deref_mut]
+    pub(crate) hitbox: Hitbox,
+    pub(crate) window_bounds: Bounds<Pixels>,
+    window_mask: Bounds<Pixels>,
 }
 
 impl Hitbox {
@@ -1127,8 +1137,7 @@ impl Frame {
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
         self.records.hitboxes_rev(|hitbox| {
-            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-            if bounds.contains(&hitbox.space.point_from_window(position)) {
+            if hitbox.window_bounds.contains(&position) && hitbox.window_mask.contains(&position) {
                 hit_test.ids.push(hitbox.id);
                 if !set_hover_hitbox_count
                     && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
@@ -1203,12 +1212,17 @@ fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
 
-/// The largest font size, in device pixels, that glyphs are enlarged to while their scale is
-/// changing. Beyond it they are magnified, which is hard to see in motion at that size.
-const MAX_STRETCHED_FONT_SIZE: f32 = 256.;
+/// The largest font sizes that a scale enlarges glyph images to.
+const GLYPH_RASTER_LIMITS: RasterLimits = RasterLimits {
+    fast: 256.,
+    sharp: 1024.,
+};
 
-/// Like [`MAX_STRETCHED_FONT_SIZE`], for the longer side of an SVG.
-const MAX_STRETCHED_SVG_SIZE: f32 = 1024.;
+/// Like [`GLYPH_RASTER_LIMITS`], for the longer side of an SVG.
+const SVG_RASTER_LIMITS: RasterLimits = RasterLimits {
+    fast: 1024.,
+    sharp: 2048.,
+};
 
 #[derive(Clone, Copy)]
 struct CachedGlyph {
@@ -5619,7 +5633,7 @@ impl Window {
             state.resolved_font = Some((font_id, font_size));
             // Stretching a subpixel image would separate its colors.
             state.subpixel_rendering = self.can_use_subpixel_rendering
-                && self.element_space.quality == ScaleQuality::Sharp
+                && self.stretched_glyph_scale(font_size).is_none()
                 && match self.text_rendering_mode.get() {
                     TextRenderingMode::PlatformDefault => self
                         .text_system()
@@ -5704,9 +5718,16 @@ impl Window {
         Ok(())
     }
 
-    /// Finds a glyph's image and where to draw it. With [`ScaleQuality::Fast`] the image is
-    /// one of a nearby size, stretched and drawn at `origin` exactly. Otherwise it is drawn
-    /// pixel for pixel at `snapped_origin`.
+    /// The scale to rasterize glyphs at that are then stretched, or `None` to rasterize them at
+    /// the exact size they are drawn at.
+    #[inline]
+    fn stretched_glyph_scale(&self, font_size: Pixels) -> Option<f32> {
+        self.element_space
+            .stretched_raster_scale(font_size.scale(self.scale_factor).0, GLYPH_RASTER_LIMITS)
+    }
+
+    /// Finds a glyph's image and where to draw it. An image of another size is stretched and
+    /// drawn at `origin` exactly. Otherwise it is drawn pixel for pixel at `snapped_origin`.
     #[inline]
     fn resolve_glyph(
         &mut self,
@@ -5715,19 +5736,15 @@ impl Window {
         snapped_origin: Point<ScaledPixels>,
         mask: Bounds<ScaledPixels>,
     ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
-        match self.element_space.quality {
-            ScaleQuality::Sharp => self.glyph_cache.resolve_glyph(
+        match self.stretched_glyph_scale(params.font_size) {
+            None => self.glyph_cache.resolve_glyph(
                 params,
                 snapped_origin,
                 mask,
                 &self.text_system,
                 self.sprite_atlas.as_ref(),
             ),
-            ScaleQuality::Fast => {
-                let extent = params.font_size.scale(self.scale_factor).0;
-                let raster_scale = self
-                    .element_space
-                    .raster_scale(extent, MAX_STRETCHED_FONT_SIZE);
+            Some(raster_scale) => {
                 let stretch = self.element_space.scale / raster_scale;
                 let params = RenderGlyphParams {
                     subpixel_variant: Point::default(),
@@ -5910,15 +5927,13 @@ impl Window {
 
     /// The size in device pixels to rasterize an SVG at that is drawn into `bounds`.
     fn svg_raster_size(&self, bounds: Bounds<Pixels>) -> Size<ScaledPixels> {
-        match self.element_space.quality {
-            ScaleQuality::Sharp => self.snap_bounds(bounds).size,
-            ScaleQuality::Fast => {
-                let size = bounds.size.scale(self.scale_factor);
-                let scale = self
-                    .element_space
-                    .raster_scale(size.width.max(size.height).0, MAX_STRETCHED_SVG_SIZE);
-                size.map(|length| (length * scale).ceil())
-            }
+        let size = bounds.size.scale(self.scale_factor);
+        let scale = self
+            .element_space
+            .stretched_raster_scale(size.width.max(size.height).0, SVG_RASTER_LIMITS);
+        match scale {
+            None => self.snap_bounds(bounds).size,
+            Some(scale) => size.map(|length| (length * scale).ceil()),
         }
     }
 
@@ -6282,13 +6297,13 @@ impl Window {
             bounds,
             content_mask,
             behavior,
-            space: self.element_space,
         };
-        self.rendered_frame
-            .records
-            .current()
-            .hitboxes
-            .push(hitbox.clone());
+        let placed = PlacedHitbox {
+            hitbox: hitbox.clone(),
+            window_bounds: self.element_space.bounds_to_window(bounds),
+            window_mask: self.window_content_mask().bounds,
+        };
+        self.rendered_frame.records.current().hitboxes.push(placed);
         hitbox
     }
 
@@ -6459,9 +6474,12 @@ impl Window {
         if focus_handle.is_focused(self) {
             let cx = self.to_async(cx);
             self.rendered_frame.records.push_input_handler(
-                PlatformInputHandler::new(cx, Box::new(input_handler))
-                    .with_focus(focus_handle.id)
-                    .with_element_space(self.element_space),
+                PlatformInputHandler::in_element_space(
+                    cx,
+                    Box::new(input_handler),
+                    self.element_space,
+                )
+                .with_focus(focus_handle.id),
             );
         }
     }
@@ -6541,7 +6559,7 @@ impl Window {
         mut listener: Box<ElementMouseListener>,
     ) {
         self.invalidator.debug_assert_paint();
-        listener.hitbox = Some(hitbox.clone());
+        listener.hitbox = Some((hitbox.clone(), self.element_space));
         self.rendered_frame
             .records
             .current()
@@ -8264,8 +8282,7 @@ impl Window {
                 self.hovered_inspector_hitbox(inspector, &self.rendered_frame)
                 && let Some(hitbox) = self.rendered_frame.records.find_hitbox(hitbox_id)
             {
-                let bounds = hitbox.space.bounds_to_window(hitbox.bounds);
-                self.paint_quad(crate::fill(bounds, crate::rgba(0x61afef4d)));
+                self.paint_quad(crate::fill(hitbox.window_bounds, crate::rgba(0x61afef4d)));
             }
         }
     }

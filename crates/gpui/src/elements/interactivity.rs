@@ -9,8 +9,11 @@ use crate::{
     ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
     PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Style,
-    StyleRefinement, Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
-    geometry::PrecisePixels, point, size, window::ElementMouseListener,
+    StyleRefinement, Styled, TooltipId, Visibility, Window, WindowControlArea,
+    element::ElementBox,
+    geometry::PrecisePixels,
+    point, size,
+    window::{ElementMouseListener, ElementSpace},
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -2262,10 +2265,16 @@ impl Interactivity {
         let Some(anchor) = &self.scroll_anchor else {
             return;
         };
-        let offset = window.element_offset();
-        let ancestor_offset = offset - anchor.handle.offset();
-        *anchor.last_origin.borrow_mut() =
-            origin - window.pixel_snap_point(offset) + window.pixel_snap_point(ancestor_offset);
+        let container = anchor.handle.0.borrow().space;
+        *anchor.last_origin.borrow_mut() = if container == window.element_space {
+            let offset = window.element_offset();
+            let ancestor_offset = offset - anchor.handle.offset();
+            origin - window.pixel_snap_point(offset) + window.pixel_snap_point(ancestor_offset)
+        } else {
+            // Scaled within the container, so the offsets here aren't relative to it.
+            container.point_from_window(window.element_to_window(origin))
+                - window.pixel_snap_point(anchor.handle.offset())
+        };
     }
 
     fn clamp_scroll_position(
@@ -2291,6 +2300,7 @@ impl Interactivity {
                     // What the handle remembers is from the last frame, and is
                     // empty the first time the element is drawn.
                     scroll_handle_state.bounds = bounds;
+                    scroll_handle_state.space = window.element_space;
                     scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
                 }
                 scroll_handle.scroll_to_active_item();
@@ -2726,7 +2736,11 @@ impl Interactivity {
                             && (event.button == MouseButton::Left || has_aux_click_listeners)
                             && hitbox.is_hovered(window)
                         {
-                            *pending_mouse_down.borrow_mut() = Some(event.clone());
+                            // The scale may change before the mouse is released.
+                            *pending_mouse_down.borrow_mut() = Some(MouseDownEvent {
+                                position: window.element_to_window(event.position),
+                                ..event.clone()
+                            });
                             window.refresh();
                         }
                     }
@@ -2748,8 +2762,8 @@ impl Interactivity {
                         let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                         if let Some(mouse_down) = pending_mouse_down.clone()
                             && !cx.has_active_drag()
-                            && (event.position - mouse_down.position).magnitude()
-                                * f64::from(window.element_scale())
+                            && (window.element_to_window(event.position) - mouse_down.position)
+                                .magnitude()
                                 > DRAG_THRESHOLD
                             && let Some(listener) = drag_listener.take()
                             && mouse_down.button == MouseButton::Left
@@ -2889,7 +2903,10 @@ impl Interactivity {
                                 let btn = mouse_down.button;
 
                                 let mouse_click = ClickEvent::Mouse(MouseClickEvent {
-                                    down: mouse_down,
+                                    down: MouseDownEvent {
+                                        position: window.window_to_element(mouse_down.position),
+                                        ..mouse_down
+                                    },
                                     up: event.clone(),
                                 });
 
@@ -2939,8 +2956,11 @@ impl Interactivity {
                         !cx.has_active_drag() && hover_listener_mode.is_hovered(hitbox, window);
                     if is_hovered != *was_hovered.borrow() {
                         let update_hover = update_hover.clone();
+                        let space = window.element_space;
                         window.defer(cx, move |window, cx| {
-                            update_hover(is_hovered, window, cx);
+                            window.with_element_space(space, |window| {
+                                update_hover(is_hovered, window, cx);
+                            });
                         });
                     }
                 }
@@ -3700,6 +3720,8 @@ struct ScrollHandleState {
     offset: Rc<RefCell<Point<PrecisePixels>>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
+    /// The space that `bounds` is in.
+    space: ElementSpace,
     max_offset: Point<PrecisePixels>,
     child_bounds: ChildBounds,
     scroll_to_bottom: bool,
