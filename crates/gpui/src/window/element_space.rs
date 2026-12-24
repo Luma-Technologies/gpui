@@ -9,7 +9,7 @@ use crate::{
     App, BackGestureEvent, Bounds, FileDropEvent, InputHandler, LayoutId, LongPressEvent,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent, PinchEvent,
     Pixels, Point, ScaledPixels, ScrollDelta, ScrollEvent, Size, TouchDragEvent,
-    TransformationMatrix, Window, point,
+    TransformationMatrix, Window, point, px, util::round_to_device_pixel,
 };
 
 /// Scales outside of this range are clamped to it, so that window coordinates can always be
@@ -104,6 +104,13 @@ impl ElementSpace {
             origin: self.point_from_window(bounds.origin),
             size: bounds.size.map(|length| length / self.scale),
         }
+    }
+
+    /// Rounds what elements are moved by, such as to scroll them, to whole device pixels as they
+    /// are drawn. Layout instead rounds to device pixels as if there were no scale.
+    pub(crate) fn snap_offset(&self, offset: Point<Pixels>, scale_factor: f32) -> Point<Pixels> {
+        let scale = scale_factor * self.scale;
+        offset.map(|length| px(round_to_device_pixel(length.0, scale) / scale))
     }
 
     /// Converts a matrix that applies to device pixels before scaling into one that applies
@@ -256,7 +263,13 @@ impl Window {
     /// so scaling elements doesn't lay them out differently. That includes
     /// [`Self::mouse_position`] while elements are drawn and while their listeners run. Convert
     /// positions that leave the scaled elements, such as to place a menu elsewhere in the
-    /// window, with [`Self::element_to_window`].
+    /// window, with [`Self::element_to_window`]. The same goes for what is documented to be
+    /// relative to the window, such as the position of an [`anchored`](crate::anchored) element
+    /// and the bounds that scroll handles return.
+    ///
+    /// Elements don't have a position yet while they request their layout. That includes
+    /// [`Render::render`](crate::Render::render), unless the view is cached, so don't rely on
+    /// [`Self::mouse_position`] there.
     ///
     /// Nested scales multiply. Elements deferred inside `f` are scaled too. Tooltips and drag
     /// previews aren't, and neither are the contents of native views, though their frames are.
@@ -276,7 +289,7 @@ impl Window {
     }
 
     /// Like [`Self::with_scale`], but moves the zero point to `origin`. An element that was laid
-    /// out by its parent then has to be moved there with [`Self::place_layout_at_zero`].
+    /// out by its parent also has to be prepainted in [`Self::with_layout_root`].
     pub(crate) fn with_scale_from_zero<R>(
         &mut self,
         scale: f32,
@@ -292,15 +305,18 @@ impl Window {
         self.with_element_space(space, f)
     }
 
-    /// Lays out the element with the given node, and what's inside it, from the zero point
-    /// instead of from where its parent placed it.
-    pub(crate) fn place_layout_at_zero(&mut self, layout_id: LayoutId) {
+    /// Lays out what is prepainted in `f` relative to the node `root` instead of to where the
+    /// parent of `root` placed it.
+    pub(crate) fn with_layout_root<R>(
+        &mut self,
+        root: Option<LayoutId>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         self.invalidator.debug_assert_prepaint();
-        let scale_factor = self.scale_factor();
-        self.layout_engine
-            .as_mut()
-            .unwrap()
-            .place_at_zero(layout_id, scale_factor);
+        let previous = std::mem::replace(&mut self.layout_root, root);
+        let result = f(self);
+        self.layout_root = previous;
+        result
     }
 
     #[inline]

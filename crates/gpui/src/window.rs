@@ -864,6 +864,7 @@ pub(crate) struct DeferredDraw {
     text_style_stack: Vec<TextStyleRefinement>,
     content_mask: Option<ContentMask<Pixels>>,
     space: ElementSpace,
+    layout_root: Option<LayoutId>,
     rem_size: Pixels,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
@@ -1339,6 +1340,8 @@ pub struct Window {
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
     pub(crate) element_space: ElementSpace,
+    /// The scaled element being prepainted, which layouts are relative to.
+    layout_root: Option<LayoutId>,
     pub(crate) prepaint_group_hover: SmallVec<[(SharedString, u32, bool); 2]>,
     /// In window coordinates, unlike what [`Window::content_mask`] returns.
     content_mask_stack: Vec<ContentMask<Pixels>>,
@@ -2517,6 +2520,7 @@ impl Window {
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             element_space: ElementSpace::default(),
+            layout_root: None,
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -4502,7 +4506,15 @@ impl Window {
                 let draw_id = self.rendered_frame.active_deferred_draws[index];
                 let element = self.rendered_frame.deferred_draws[draw_id].element.take();
                 if let Some(mut element) = element {
-                    let (parent_node, current_view, rem_size, absolute_offset, content_mask, space) = {
+                    let (
+                        parent_node,
+                        current_view,
+                        rem_size,
+                        absolute_offset,
+                        content_mask,
+                        space,
+                        layout_root,
+                    ) = {
                         let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                         self.element_id_stack
                             .clone_from(&deferred_draw.element_id_stack);
@@ -4515,6 +4527,7 @@ impl Window {
                             deferred_draw.absolute_offset,
                             deferred_draw.content_mask,
                             deferred_draw.space,
+                            deferred_draw.layout_root,
                         )
                     };
                     self.rendered_frame
@@ -4527,8 +4540,10 @@ impl Window {
                             window.with_rem_size(Some(rem_size), |window| {
                                 window.with_absolute_element_offset(absolute_offset, |window| {
                                     window.with_element_space(space, |window| {
-                                        window.with_content_mask(content_mask, |window| {
-                                            element.prepaint(window, cx);
+                                        window.with_layout_root(layout_root, |window| {
+                                            window.with_content_mask(content_mask, |window| {
+                                                element.prepaint(window, cx);
+                                            });
                                         });
                                     });
                                 });
@@ -4822,11 +4837,10 @@ impl Window {
     /// during the paint phase of element drawing.
     pub fn set_tooltip(&mut self, mut tooltip: AnyTooltip) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
-        // Tooltips are drawn in the window's coordinates.
+        // Tooltips are drawn in the window's coordinates, but checked in the element's.
         let space = self.element_space;
         if space != ElementSpace::default() {
             let check_visible_and_update = tooltip.check_visible_and_update;
-            tooltip.mouse_position = space.point_to_window(tooltip.mouse_position);
             tooltip.check_visible_and_update = Rc::new(move |bounds, window, cx| {
                 window.with_element_space(space, |window| {
                     check_visible_and_update(space.bounds_from_window(bounds), window, cx)
@@ -5229,6 +5243,7 @@ impl Window {
             text_style_stack: self.text_style_stack.clone(),
             content_mask,
             space: self.element_space,
+            layout_root: self.layout_root,
             rem_size: self.rem_size(),
             priority,
             element: Some(element),
@@ -6256,10 +6271,11 @@ impl Window {
             .prepaint_layout_id
             .expect("element padding requires prepaint");
         let scale_factor = self.scale_factor();
-        self.layout_engine
-            .as_mut()
-            .unwrap()
-            .snapped_padding(layout_id, scale_factor)
+        self.layout_engine.as_mut().unwrap().snapped_padding(
+            layout_id,
+            self.layout_root,
+            scale_factor,
+        )
     }
 
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
@@ -6274,9 +6290,11 @@ impl Window {
             .layout_engine
             .as_mut()
             .unwrap()
-            .layout_bounds(layout_id, scale_factor)
+            .layout_bounds(layout_id, self.layout_root, scale_factor)
             .map(Into::into);
-        let snapped_offset = self.pixel_snap_point(self.element_offset());
+        let snapped_offset = self
+            .element_space
+            .snap_offset(self.element_offset(), scale_factor);
         bounds.origin += snapped_offset;
         bounds
     }

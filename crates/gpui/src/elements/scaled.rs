@@ -120,10 +120,11 @@ impl Element for Scaled {
         cx: &mut App,
     ) -> ScaleQuality {
         let quality = self.update_quality(id.expect("the element has an id"), window, cx);
-        window.place_layout_at_zero(*layout_id);
         window.with_scale_from_zero(self.scale, bounds.origin, quality, |window| {
-            window.with_absolute_element_offset(Point::default(), |window| {
-                self.child.prepaint(window, cx);
+            window.with_layout_root(Some(*layout_id), |window| {
+                window.with_absolute_element_offset(Point::default(), |window| {
+                    self.child.prepaint(window, cx);
+                });
             });
         });
         quality
@@ -149,14 +150,15 @@ impl Element for Scaled {
 mod tests {
     use super::*;
     use crate::{
-        AppContext, ClickEvent, Context, DispatchPhase, DragMoveEvent, Empty, Entity,
+        AppContext, ClickEvent, Context, DispatchPhase, Div, DragMoveEvent, Empty, Entity,
         HitboxBehavior, InputEvent, InputHandler, InteractiveElement, KeyBinding, ListAlignment,
         ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
         PathBuilder, Render, ScaledPixels, ScrollAnchor, ScrollDelta, ScrollEvent, ScrollHandle,
         Size, StatefulInteractiveElement, StyleRefinement, Styled, TestAppContext,
-        TimedTransformation, TouchPhase, Transformation, UTF16Selection, VisualTestContext,
-        anchored, canvas, deferred, div, list, pattern_slash, point, px, relative, rgb, size, svg,
-        text_system::font_resolution_tests::CountingTextSystem, turns,
+        TimedTransformation, TouchPhase, Transformation, UTF16Selection, UniformListScrollHandle,
+        VisualTestContext, anchored, canvas, deferred, div, list, pattern_slash, point, px,
+        relative, rgb, size, svg, text_system::font_resolution_tests::CountingTextSystem, turns,
+        uniform_list,
     };
     use std::{
         cell::RefCell,
@@ -347,6 +349,88 @@ mod tests {
         }
     }
 
+    /// Prepaints a scaled element and undoes it, then draws another.
+    struct Retries(Log<Bounds<Pixels>>);
+
+    impl Element for Retries {
+        type RequestLayoutState = [(LayoutId, AnyElement); 2];
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, Self::RequestLayoutState) {
+            let children = [0, 1].map(|index: usize| {
+                let child = div().size(px(10.)).child(div().size(px(5.)));
+                let mut child = scaled(index, 2., child).into_any_element();
+                (child.request_layout(window, cx), child)
+            });
+            let ids = [children[0].0, children[1].0];
+            let mut style = crate::Style::default();
+            style.padding.left = px(25.).into();
+            (window.request_layout(style, ids, cx), children)
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            children: &mut Self::RequestLayoutState,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            let [(first_id, first), (_, second)] = children;
+            let before = window.layout_bounds(*first_id);
+            let undone: Result<(), ()> = window.transact(|window| {
+                first.prepaint(window, cx);
+                Err(())
+            });
+            assert_eq!(undone, Err(()));
+            second.prepaint(window, cx);
+            let after = window.layout_bounds(*first_id);
+            self.0.borrow_mut().extend([before, after]);
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            [_, (_, second)]: &mut Self::RequestLayoutState,
+            _: &mut (),
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            second.paint(window, cx);
+        }
+    }
+
+    #[crate::test]
+    fn parents_still_see_where_they_placed_a_scaled_element(cx: &mut TestAppContext) {
+        let seen: Log<Bounds<Pixels>> = Rc::default();
+        let (_stage, mut cx) = stage(cx, 1., {
+            let seen = seen.clone();
+            move |_, _| Retries(seen.clone())
+        });
+        draw(&mut cx);
+        for bounds in seen.take() {
+            let expected = Bounds::new(point(px(25.), px(0.)), size(px(10.), px(10.)));
+            assert_eq!(bounds, expected);
+        }
+    }
+
     #[crate::test]
     fn painting_is_scaled(cx: &mut TestAppContext) {
         let (stage, mut cx) = stage(cx, 1., |_, _| {
@@ -486,6 +570,44 @@ mod tests {
     }
 
     #[crate::test]
+    fn deferred_elements_are_drawn_where_they_are_laid_out(cx: &mut TestAppContext) {
+        let (stage, mut cx) = stage(cx, 1., |_, _| {
+            div().p(px(10.)).child(deferred(
+                div().debug_selector(|| "deferred".into()).size(px(20.)),
+            ))
+        });
+        for scale in SCALES {
+            set_scale(&stage, scale, &mut cx);
+            assert_bounds_near(
+                cx.debug_bounds("deferred").unwrap(),
+                Bounds::from_corners(on_stage(10., 10., scale), on_stage(30., 30., scale)),
+            );
+        }
+    }
+
+    #[crate::test]
+    fn popovers_follow_the_mouse_at_large_scales(cx: &mut TestAppContext) {
+        let position = Rc::new(Cell::new(Point::default()));
+        let (stage, mut cx) = stage(cx, 20., {
+            let position = position.clone();
+            move |_, _| {
+                deferred(
+                    anchored()
+                        .position(position.get())
+                        .child(div().debug_selector(|| "popover".into()).size(px(10.))),
+                )
+            }
+        });
+        for x in [3., 3.2, 3.45] {
+            position.set(point(px(x), px(1.)));
+            set_scale(&stage, 20., &mut cx);
+            let bounds = cx.debug_bounds("popover").unwrap();
+            let distance = (bounds.origin - on_stage(x, 1., 20.)).magnitude();
+            assert!(distance <= 0.51, "{distance} away from {x}");
+        }
+    }
+
+    #[crate::test]
     fn scrolled_content_follows_the_fingers(cx: &mut TestAppContext) {
         let handle = ScrollHandle::new();
         let (stage, mut cx) = stage(cx, 1., {
@@ -518,6 +640,99 @@ mod tests {
                 lines,
                 point(px(0.), -cx.update(|window, _| window.line_height())),
             );
+        }
+    }
+
+    #[crate::test]
+    fn drawn_content_moves_by_as_much_as_the_scroll(cx: &mut TestAppContext) {
+        fn row(height: f32) -> Div {
+            div().h(px(height)).w_full().bg(rgb(0xff0000))
+        }
+        type Build = Box<dyn Fn() -> AnyElement>;
+        let scrollers: [fn() -> Build; 3] = [
+            || {
+                Box::new(|| {
+                    div()
+                        .id("div")
+                        .size(px(30.))
+                        .overflow_y_scroll()
+                        .child(row(500.))
+                        .into_any_element()
+                })
+            },
+            || {
+                let state = ListState::new(50, ListAlignment::Top, px(0.)).measure_all();
+                Box::new(move || {
+                    list(state.clone(), |_, _, _| row(10.).into_any_element())
+                        .size(px(30.))
+                        .into_any_element()
+                })
+            },
+            || {
+                let handle = UniformListScrollHandle::new();
+                Box::new(move || {
+                    let rows = uniform_list("uniform", 50, |range, _, _| {
+                        range.map(|_| row(10.)).collect()
+                    });
+                    rows.track_scroll(&handle).size(px(30.)).into_any_element()
+                })
+            },
+        ];
+        for (index, scroller) in scrollers.into_iter().enumerate() {
+            for scale in [1., 1.7, 5., 20.] {
+                let build = scroller();
+                let (_stage, mut cx) = stage(cx, scale, move |_, _| build());
+                for scrolled in 1..=6 {
+                    cx.simulate_scroll(on_stage(15., 15., scale), point(px(0.), px(-1.)));
+                    draw(&mut cx);
+                    cx.update(|window, _| {
+                        let quads = window.painted_quads();
+                        let top = quads.iter().map(|quad| quad.bounds.top().0);
+                        let top = top.reduce(f32::min).unwrap();
+                        let expected = (ORIGIN.y.0 - scrolled as f32) * window.scale_factor();
+                        assert!(
+                            (top - expected).abs() <= 1.,
+                            "{top} should be {expected} in scroller {index} at {scale}"
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    #[crate::test]
+    fn scrolling_locks_to_an_axis_at_the_same_distance_at_every_scale(cx: &mut TestAppContext) {
+        let handle = ScrollHandle::new();
+        let (stage, mut cx) = stage(cx, 1., {
+            let handle = handle.clone();
+            move |_, _| {
+                let mut scroller = div()
+                    .id("scroll")
+                    .size(px(100.))
+                    .overflow_scroll()
+                    .track_scroll(&handle)
+                    .child(div().size(px(1000.)));
+                scroller.style().restrict_scroll_to_axis = Some(true);
+                scroller
+            }
+        });
+        for scale in SCALES {
+            handle.set_offset(Point::default());
+            set_scale(&stage, scale, &mut cx);
+            for (delta, touch_phase) in [
+                (point(px(0.), px(-2.)), TouchPhase::Started),
+                // Too short to leave the vertical axis, and then long enough.
+                (point(px(-5.), px(0.)), TouchPhase::Moved),
+                (point(px(-8.), px(-1.)), TouchPhase::Moved),
+            ] {
+                cx.simulate_event(ScrollEvent {
+                    position: on_stage(20., 20., scale),
+                    delta: ScrollDelta::Pixels(delta),
+                    touch_phase,
+                    ..Default::default()
+                });
+            }
+            assert_near(handle.offset(), point(px(-8.), px(-2.)) / scale);
         }
     }
 
@@ -676,6 +891,49 @@ mod tests {
     }
 
     #[crate::test]
+    fn scroll_anchors_ignore_the_scroll_around_their_container(cx: &mut TestAppContext) {
+        let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+        let anchor = ScrollAnchor::for_handle(inner.clone());
+        let (_stage, mut cx) = stage(cx, 1., {
+            let (outer, inner, anchor) = (outer.clone(), inner.clone(), anchor.clone());
+            move |_, _| {
+                let target = div()
+                    .id("target")
+                    .h(px(10.))
+                    .anchor_scroll(Some(anchor.clone()));
+                let content = scaled("content", 2., div().h(px(1000.)).pt(px(30.)).child(target));
+                div()
+                    .id("outer")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&outer)
+                    .child(
+                        div()
+                            .id("inner")
+                            .size(px(100.))
+                            .overflow_y_scroll()
+                            .track_scroll(&inner)
+                            .child(div().h(px(200.)))
+                            .child(content),
+                    )
+                    .child(div().h(px(500.)))
+            }
+        });
+        // Each rounds to nothing by itself, but not together.
+        let offset = point(
+            px(0.),
+            px(-0.4) / cx.update(|window, _| window.scale_factor()),
+        );
+        outer.set_offset(offset);
+        inner.set_offset(offset);
+        cx.update(|window, _| window.refresh());
+        draw(&mut cx);
+        cx.update(|window, cx| anchor.scroll_to(window, cx));
+        cx.platform_window().simulate_scheduled_frame();
+        assert_eq!(inner.offset(), point(px(0.), px(-260.)));
+    }
+
+    #[crate::test]
     fn pending_tooltips_follow_the_zoom(cx: &mut TestAppContext) {
         let built: Log<Point<Pixels>> = Rc::default();
         let (stage, mut cx) = stage(cx, 2., {
@@ -767,6 +1025,10 @@ mod tests {
             // It stays while the mouse is over its owner.
             draw(&mut cx);
             assert!(cx.debug_bounds("tooltip").is_some(), "at {scale}");
+
+            // It stays where it is while its owner zooms.
+            set_scale(&stage, scale * 1.2, &mut cx);
+            assert_eq!(cx.debug_bounds("tooltip"), Some(bounds));
         }
     }
 

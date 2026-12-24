@@ -55,7 +55,9 @@ impl Anchored {
     }
 
     /// Sets the position in window coordinates
-    /// (otherwise the location the anchored element is rendered is used)
+    /// (otherwise the location the anchored element is rendered is used).
+    /// Inside a [`scaled`](crate::scaled) element, use its coordinates, as the
+    /// positions of events do there.
     pub fn position(mut self, anchor: Point<Pixels>) -> Self {
         self.placement = Placement::At(anchor);
         self
@@ -283,7 +285,9 @@ impl Element for Anchored {
         }
 
         let offset = desired.origin - bounds.origin;
-        let offset = point(offset.x.round(), offset.y.round());
+        // Whole pixels of the window, not of the element.
+        let scale = window.element_scale();
+        let offset = (offset * scale).map(|length| length.round()) / scale;
 
         window.with_element_offset(offset, |window| {
             for child in &mut self.children {
@@ -339,7 +343,8 @@ pub enum AnchoredFitMode {
 /// Which algorithm to use when positioning the anchored element.
 #[derive(Copy, Clone, PartialEq)]
 pub enum AnchoredPositionMode {
-    /// Position the anchored element relative to the window.
+    /// Position the anchored element relative to the window, or to the innermost
+    /// [`scaled`](crate::scaled) element around it.
     Window,
     /// Position the anchored element relative to its parent.
     Local,

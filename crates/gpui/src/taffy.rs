@@ -159,6 +159,8 @@ struct AbsoluteLayout {
     bounds: Bounds<Pixels>,
     /// Unrounded border-box top-left in device pixels, which children are placed from.
     outer_origin: Point<f32>,
+    /// The node this is relative to, see [`TaffyLayoutEngine::layout_bounds`].
+    root: Option<LayoutId>,
 }
 
 /// Layout nodes requested by elements under one element ID path, in request order.
@@ -691,12 +693,26 @@ impl TaffyLayoutEngine {
     // snap to 0 and 1. Scroll containers and lists use these distances
     // so their content bounds agree with the snapped positions of children.
 
-    pub(crate) fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
-        self.absolute_layout(id, scale_factor).bounds
+    // `root` is the node that positions are relative to, or `None` for the top of
+    // its tree. A scaled element is the root for what's inside it, so its position
+    // doesn't decide where the edges inside it snap.
+
+    pub(crate) fn layout_bounds(
+        &mut self,
+        id: LayoutId,
+        root: Option<LayoutId>,
+        scale_factor: f32,
+    ) -> Bounds<Pixels> {
+        self.absolute_layout(id, root, scale_factor).bounds
     }
 
-    pub(crate) fn snapped_padding(&mut self, id: LayoutId, scale_factor: f32) -> Edges<Pixels> {
-        let origin = self.absolute_layout(id, scale_factor).outer_origin;
+    pub(crate) fn snapped_padding(
+        &mut self,
+        id: LayoutId,
+        root: Option<LayoutId>,
+        scale_factor: f32,
+    ) -> Edges<Pixels> {
+        let origin = self.absolute_layout(id, root, scale_factor).outer_origin;
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
         let far = origin + Point::from(Size::from(layout.size));
         let padding = layout.padding;
@@ -711,22 +727,15 @@ impl TaffyLayoutEngine {
         }
     }
 
-    /// Places a node at the zero point, and its descendants relative to that. Where edges snap
-    /// to device pixels then doesn't depend on where the node is in the window.
-    pub(crate) fn place_at_zero(&mut self, id: LayoutId, scale_factor: f32) {
-        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
-        let size = Size::from(layout.size).map(round_half_toward_zero);
-        self.absolute_layouts.insert(
-            id,
-            AbsoluteLayout {
-                bounds: (Bounds::new(Point::default(), size) / scale_factor).map(Pixels),
-                outer_origin: Point::default(),
-            },
-        );
-    }
-
-    fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
-        if let Some(layout) = self.absolute_layouts.get(&id) {
+    fn absolute_layout(
+        &mut self,
+        id: LayoutId,
+        root: Option<LayoutId>,
+        scale_factor: f32,
+    ) -> AbsoluteLayout {
+        if let Some(layout) = self.absolute_layouts.get(&id)
+            && layout.root == root
+        {
             return *layout;
         }
 
@@ -734,8 +743,9 @@ impl TaffyLayoutEngine {
         let layout_location = Point::from(layout.location);
         let layout_size = Size::from(layout.size);
         let outer_origin = match self.taffy.parent(id.0) {
+            _ if root == Some(id) => Point::default(),
             Some(parent_id) => {
-                self.absolute_layout(parent_id.into(), scale_factor)
+                self.absolute_layout(parent_id.into(), root, scale_factor)
                     .outer_origin
                     + layout_location
             }
@@ -750,6 +760,7 @@ impl TaffyLayoutEngine {
         let layout = AbsoluteLayout {
             bounds: (snapped_bounds / scale_factor).map(Pixels),
             outer_origin,
+            root,
         };
         self.absolute_layouts.insert(id, layout);
         layout

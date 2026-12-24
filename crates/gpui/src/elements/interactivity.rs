@@ -2265,15 +2265,21 @@ impl Interactivity {
         let Some(anchor) = &self.scroll_anchor else {
             return;
         };
-        let container = anchor.handle.0.borrow().space;
+        let (container, container_offset) = {
+            let state = anchor.handle.0.borrow();
+            (state.space, state.element_offset)
+        };
+        let scale_factor = window.scale_factor();
+        let snap = |offset| container.snap_offset(offset, scale_factor);
         *anchor.last_origin.borrow_mut() = if container == window.element_space {
             let offset = window.element_offset();
             let ancestor_offset = offset - anchor.handle.offset();
-            origin - window.pixel_snap_point(offset) + window.pixel_snap_point(ancestor_offset)
+            origin - snap(offset) + snap(ancestor_offset)
         } else {
-            // Scaled within the container, so the offsets here aren't relative to it.
+            // Scaled within the container, so the offset here isn't relative to it.
             container.point_from_window(window.element_to_window(origin))
-                - window.pixel_snap_point(anchor.handle.offset())
+                - snap(container_offset + anchor.handle.offset())
+                + snap(container_offset)
         };
     }
 
@@ -2301,6 +2307,7 @@ impl Interactivity {
                     // empty the first time the element is drawn.
                     scroll_handle_state.bounds = bounds;
                     scroll_handle_state.space = window.element_space;
+                    scroll_handle_state.element_offset = window.element_offset();
                     scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
                 }
                 scroll_handle.scroll_to_active_item();
@@ -3154,9 +3161,13 @@ impl Interactivity {
                         && event.delta.precise()
                         && let Some(ongoing_scroll) = &ongoing_scroll
                     {
+                        // Its thresholds are for distances on the screen.
+                        let scale = window.element_scale();
+                        delta = delta * scale;
                         ongoing_scroll
                             .borrow_mut()
                             .filter(&mut delta, event.touch_phase);
+                        delta = delta / scale;
                     }
 
                     // Input redirected to the other axis moves by that axis's page size,
@@ -3722,6 +3733,8 @@ struct ScrollHandleState {
     bounds: Bounds<Pixels>,
     /// The space that `bounds` is in.
     space: ElementSpace,
+    /// The offset of the scrolling element itself, without its scroll offset.
+    element_offset: Point<Pixels>,
     max_offset: Point<PrecisePixels>,
     child_bounds: ChildBounds,
     scroll_to_bottom: bool,
@@ -3940,12 +3953,13 @@ impl ScrollHandle {
         self.logical_scroll_bottom().0
     }
 
-    /// Return the bounds into which this child is painted
+    /// Return the bounds into which this child is painted. Inside a
+    /// [`scaled`](crate::scaled) element they are in its coordinates.
     pub fn bounds(&self) -> Bounds<Pixels> {
         self.0.borrow().bounds
     }
 
-    /// Get the bounds for a specific child.
+    /// Get the bounds for a specific child, in the same coordinates as [`Self::bounds`].
     pub fn bounds_for_item(&self, ix: usize) -> Option<Bounds<Pixels>> {
         self.0
             .borrow()
