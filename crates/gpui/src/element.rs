@@ -465,6 +465,7 @@ impl<E: Element> Drawable<E> {
                             let node_id = global_id.accesskit_node_id();
                             let mut node = accesskit::Node::new(role);
                             let scale = window.scale_factor();
+                            let bounds = window.element_space.bounds_to_window(bounds);
                             node.set_bounds(a11y_device_rect(bounds, scale));
                             self.element.write_a11y_info(&mut node);
                             pushed_a11y_node = window.a11y.push_node(node_id, node, bounds);

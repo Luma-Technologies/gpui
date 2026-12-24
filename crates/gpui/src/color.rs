@@ -844,11 +844,25 @@ impl Default for Background {
     }
 }
 
+/// Packs both lengths of a slash pattern into the one number the shaders decode.
+fn encode_pattern_slash(width: f32, interval: f32) -> f32 {
+    // Longer lengths, such as from drawing at a large scale, would spill into each other.
+    let encode = |length: f32| (length * 255.0).min((0xFFFF - 1) as f32) as u32;
+    ((encode(width) * 0xFFFF) + encode(interval)) as f32
+}
+
+/// The inverse of [`encode_pattern_slash`].
+fn decode_pattern_slash(encoded: f32) -> (f32, f32) {
+    let encoded = encoded as u32;
+    (
+        (encoded / 0xFFFF) as f32 / 255.0,
+        (encoded % 0xFFFF) as f32 / 255.0,
+    )
+}
+
 /// Creates a hash pattern background
 pub fn pattern_slash(color: impl Into<Hsla>, width: f32, interval: f32) -> Background {
-    let width_scaled = (width * 255.0) as u32;
-    let interval_scaled = (interval * 255.0) as u32;
-    let height = ((width_scaled * 0xFFFF) + interval_scaled) as f32;
+    let height = encode_pattern_slash(width, interval);
 
     Background {
         tag: BackgroundTag::PatternSlash,
@@ -970,6 +984,27 @@ impl Background {
         background
     }
 
+    /// Scales the stripes or cells of a pattern. Other backgrounds are relative to what they fill.
+    pub(crate) fn scale_pattern(self, scale: f32) -> Self {
+        match self.tag {
+            BackgroundTag::Solid | BackgroundTag::LinearGradient => self,
+            BackgroundTag::PatternSlash => {
+                let (width, interval) = decode_pattern_slash(self.gradient_angle_or_pattern_height);
+                Self {
+                    gradient_angle_or_pattern_height: encode_pattern_slash(
+                        width * scale,
+                        interval * scale,
+                    ),
+                    ..self
+                }
+            }
+            BackgroundTag::Checkerboard => Self {
+                gradient_angle_or_pattern_height: self.gradient_angle_or_pattern_height * scale,
+                ..self
+            },
+        }
+    }
+
     /// Returns whether the background color is transparent.
     pub fn is_transparent(&self) -> bool {
         match self.tag {
@@ -1006,6 +1041,27 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn patterns_scale_their_lengths() {
+        let color = rgba(0x00ff00ff);
+        assert_eq!(
+            pattern_slash(color, 1., 4.).scale_pattern(3.),
+            pattern_slash(color, 3., 12.)
+        );
+        assert_eq!(
+            checkerboard(color, 5.).scale_pattern(3.),
+            checkerboard(color, 15.)
+        );
+        let solid = Background::from(color);
+        assert_eq!(solid.scale_pattern(3.), solid);
+
+        // Lengths too large to encode don't change each other.
+        let (width, interval) = decode_pattern_slash(encode_pattern_slash(1e6, 8.));
+        assert!(width > 250. && (interval - 8.).abs() < 0.6);
+        let (width, interval) = decode_pattern_slash(encode_pattern_slash(2., 1e6));
+        assert!((width - 2.).abs() < 0.01 && interval > 250.);
+    }
 
     #[test]
     fn test_deserialize_three_value_hex_to_rgba() {

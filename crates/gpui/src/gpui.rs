@@ -186,11 +186,12 @@ pub use elements::{
     HoverListenerMode, ImageCacheElement, ImageStyle, Img, ImgLayoutState, InteractiveElement,
     InteractiveElementState, InteractiveText, Interactivity, ItemSize, LOADING_DELAY, List,
     ListAlignment, ListHorizontalSizingBehavior, ListMeasuringBehavior, ListOffset,
-    ListPrepaintState, ListScrollEvent, ListSizingBehavior, ListState, ScrollAnchor, ScrollHandle,
-    ScrollStrategy, SpringAnimationElement, Stateful, StatefulInteractiveElement, StyledImage,
-    StyledText, Surface, SurfaceSource, Svg, Text, TextLayout, UniformList, UniformListDecoration,
-    UniformListFrameState, UniformListScrollHandle, UniformListScrollState, anchored, canvas,
-    container_query, deferred, div, image_cache, img, list, svg, uniform_list,
+    ListPrepaintState, ListScrollEvent, ListSizingBehavior, ListState, Scaled, ScrollAnchor,
+    ScrollHandle, ScrollStrategy, SpringAnimationElement, Stateful, StatefulInteractiveElement,
+    StyledImage, StyledText, Surface, SurfaceSource, Svg, Text, TextLayout, UniformList,
+    UniformListDecoration, UniformListFrameState, UniformListScrollHandle, UniformListScrollState,
+    anchored, canvas, container_query, deferred, div, image_cache, img, list, scaled, svg,
+    uniform_list,
 };
 pub use executor::{BackgroundExecutor, ForegroundExecutor, SendForegroundExecutor, TaskExt};
 pub use focus::{FocusHandle, FocusId, WeakFocusHandle};
@@ -351,8 +352,8 @@ pub use window::{
     DispatchEventResult, DispatchPhase, ElementId, FallbackPromptRenderer, FocusOutEvent,
     Focusable, Hitbox, HitboxBehavior, ManagedView, NativeView, PaintQuad, PendingInputStatus,
     PendingInputTimeoutStatus, Prompt, PromptHandle, PromptResponse, RenderablePromptHandle,
-    TooltipId, Window, WindowControlArea, WindowHandle, WindowId, fallback_prompt_renderer, fill,
-    outline, quad,
+    ScaleQuality, TooltipId, Window, WindowControlArea, WindowHandle, WindowId,
+    fallback_prompt_renderer, fill, outline, quad,
 };
 
 pub use window_context::WindowContext;

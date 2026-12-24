@@ -711,6 +711,20 @@ impl TaffyLayoutEngine {
         }
     }
 
+    /// Places a node at the zero point, and its descendants relative to that. Where edges snap
+    /// to device pixels then doesn't depend on where the node is in the window.
+    pub(crate) fn place_at_zero(&mut self, id: LayoutId, scale_factor: f32) {
+        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        let size = Size::from(layout.size).map(round_half_toward_zero);
+        self.absolute_layouts.insert(
+            id,
+            AbsoluteLayout {
+                bounds: (Bounds::new(Point::default(), size) / scale_factor).map(Pixels),
+                outer_origin: Point::default(),
+            },
+        );
+    }
+
     fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
         if let Some(layout) = self.absolute_layouts.get(&id) {
             return *layout;

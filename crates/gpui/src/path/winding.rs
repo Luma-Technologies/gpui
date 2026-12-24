@@ -624,7 +624,7 @@ impl Measure {
 }
 
 impl PathCurve {
-    fn scaled(&self, scale: f32) -> Self {
+    pub(super) fn scaled(&self, scale: f32) -> Self {
         let scale_point = |p: Point<f32>| point(p.x * scale, p.y * scale);
         Self {
             p0: scale_point(self.p0),

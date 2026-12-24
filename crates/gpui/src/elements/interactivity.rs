@@ -2364,9 +2364,10 @@ impl Interactivity {
 
                 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
                 if let Some(debug_selector) = &self.debug_selector {
+                    let window_bounds = window.element_space.bounds_to_window(bounds);
                     window
                         .rendered_frame
-                        .record_debug_bounds(debug_selector.clone(), bounds);
+                        .record_debug_bounds(debug_selector.clone(), window_bounds);
                 }
 
                 self.paint_hover_group_handler(window, cx);
@@ -2747,7 +2748,9 @@ impl Interactivity {
                         let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                         if let Some(mouse_down) = pending_mouse_down.clone()
                             && !cx.has_active_drag()
-                            && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
+                            && (event.position - mouse_down.position).magnitude()
+                                * f64::from(window.element_scale())
+                                > DRAG_THRESHOLD
                             && let Some(listener) = drag_listener.take()
                             && mouse_down.button == MouseButton::Left
                         {

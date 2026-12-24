@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
     Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles,
+    window::ElementSpace,
 };
 use smallvec::SmallVec;
 use std::{
@@ -1168,6 +1169,16 @@ impl SpriteAnimation {
             sprite_index: usize::MAX,
         }
     }
+
+    /// Converts the animation of an element drawn in `space` to apply to its scaled sprite.
+    pub(crate) fn in_element_space(self, space: ElementSpace) -> Self {
+        Self {
+            // The scale factor below applies to the center too.
+            center: space.point_to_window(self.center) / space.scale,
+            scale_factor: self.scale_factor * space.scale,
+            ..self
+        }
+    }
 }
 
 impl From<MonochromeSprite> for Primitive {
@@ -1313,7 +1324,7 @@ pub struct PathPaint {
 #[expect(missing_docs)]
 pub struct PaintedPath {
     order: DrawOrder,
-    bounds: Bounds<ScaledPixels>,
+    pub(crate) bounds: Bounds<ScaledPixels>,
     tiles: Rc<PathTiles>,
     paint: PathPaint,
 }

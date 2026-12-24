@@ -3,6 +3,7 @@ mod draw_order;
 mod images;
 mod path_geometry;
 mod primitives;
+mod scaled;
 mod text;
 
 use crate::scene::{
@@ -75,6 +76,7 @@ pub fn catalog() -> Vec<SceneSpec> {
         composite::layout().with_variants(LIGHT_INTERFACE),
         composite::lists_scrolled().with_variants(LIGHT_INTERFACE),
         composite::states().with_variants(LIGHT_INTERFACE),
+        scaled::scaled_elements().with_variants(INTERFACE),
         composite::animation_frames().with_variants(ANIMATION),
     ]
 }

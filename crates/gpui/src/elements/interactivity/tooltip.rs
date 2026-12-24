@@ -243,6 +243,8 @@ fn handle_tooltip_mouse_move(
             active_tooltip.borrow_mut().take();
         }
         Action::ScheduleShow => {
+            // The checks and the builder use the element's coordinates.
+            let space = window.element_space;
             let delayed_show_task = window.spawn(cx, {
                 let weak_active_tooltip = Rc::downgrade(active_tooltip);
                 let build_tooltip = build_tooltip.clone();
@@ -253,18 +255,20 @@ fn handle_tooltip_mouse_move(
                         return;
                     };
                     cx.update(|window, cx| {
-                        if !check_is_hovered_during_prepaint(window) {
-                            active_tooltip.borrow_mut().take();
-                            return;
-                        }
-                        show_tooltip(
-                            &active_tooltip,
-                            &build_tooltip,
-                            &check_is_hovered_during_prepaint,
-                            None,
-                            window,
-                            cx,
-                        );
+                        window.with_element_space(space, |window| {
+                            if !check_is_hovered_during_prepaint(window) {
+                                active_tooltip.borrow_mut().take();
+                                return;
+                            }
+                            show_tooltip(
+                                &active_tooltip,
+                                &build_tooltip,
+                                &check_is_hovered_during_prepaint,
+                                None,
+                                window,
+                                cx,
+                            );
+                        })
                     })
                     .ok();
                 }

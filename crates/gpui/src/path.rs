@@ -426,6 +426,23 @@ impl Path {
         }
     }
 
+    /// Scales the path around the zero point, then moves it by `offset`.
+    pub(crate) fn scaled(&self, scale: f32, offset: Point<Pixels>) -> Self {
+        let offset = offset.map(|offset| offset.0);
+        let curves = self.curves.iter().map(|curve| {
+            let curve = curve.scaled(scale);
+            PathCurve {
+                p0: curve.p0 + offset,
+                p1: curve.p1 + offset,
+                ..curve
+            }
+        });
+        Self {
+            curves: curves.collect(),
+            even_odd: self.even_odd,
+        }
+    }
+
     pub(crate) fn even_odd(&self) -> bool {
         self.even_odd
     }

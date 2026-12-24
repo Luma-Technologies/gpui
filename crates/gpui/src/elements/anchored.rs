@@ -178,16 +178,18 @@ impl Element for Anchored {
             self.offset,
         );
 
-        let limits = Bounds {
+        // The window's edges, in the coordinates of this element.
+        let limits = window.element_space.bounds_from_window(Bounds {
             origin: Point::default(),
             size: window.viewport_size(),
-        };
+        });
+        let client_inset = window.client_inset.unwrap_or(px(0.)) / window.element_scale();
 
         if let Placement::Attached { target, mut corner } = self.placement {
             // Compare against the window edges, not the snap margin, so an element that
             // already fits doesn't move. The client inset doesn't count as room either,
             // since on Linux it's the window's transparent shadow.
-            let visible = limits.inset(window.client_inset.unwrap_or(px(0.)));
+            let visible = limits.inset(client_inset);
             let overflow_along = |bounds: Bounds<Pixels>, axis: Axis| match axis {
                 Axis::Horizontal => {
                     (visible.left() - bounds.left()).max(px(0.))
@@ -256,7 +258,6 @@ impl Element for Anchored {
             }
         }
 
-        let client_inset = window.client_inset.unwrap_or(px(0.));
         let edges = match self.fit_mode {
             AnchoredFitMode::SnapToWindowWithMargin(edges) => edges,
             AnchoredFitMode::SnapToWindow | AnchoredFitMode::SwitchAnchor => Edges::default(),

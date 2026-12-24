@@ -1,5 +1,6 @@
 use crate::{
     Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, Size, point, seal::Sealed,
+    window::ElementSpaceEvent,
 };
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
@@ -14,7 +15,7 @@ pub trait InputEvent: Sealed + 'static {
 pub trait KeyEvent: InputEvent {}
 
 /// A mouse event from the platform.
-pub trait MouseEvent: InputEvent {}
+pub trait MouseEvent: InputEvent + ElementSpaceEvent {}
 
 /// A gesture event from the platform.
 pub trait GestureEvent: InputEvent {}

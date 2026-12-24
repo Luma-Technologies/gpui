@@ -86,6 +86,7 @@ use crate::{
     GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
     PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
     ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
+    window::ElementSpace,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -2459,6 +2460,8 @@ pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
     handler: Box<dyn InputHandler>,
     focus_id: Option<crate::FocusId>,
+    /// The coordinates the handler uses. The platform's are those of the window.
+    space: ElementSpace,
 }
 
 /// IME input can arrive without a character-producing key press.
@@ -2482,11 +2485,17 @@ impl PlatformInputHandler {
             cx,
             handler,
             focus_id: None,
+            space: ElementSpace::default(),
         }
     }
 
     pub(crate) fn with_focus(mut self, focus_id: crate::FocusId) -> Self {
         self.focus_id = Some(focus_id);
+        self
+    }
+
+    pub(crate) fn with_element_space(mut self, space: ElementSpace) -> Self {
+        self.space = space;
         self
     }
 
@@ -2587,18 +2596,30 @@ impl PlatformInputHandler {
 
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
-            .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
+            .update(|window, cx| {
+                window.with_element_space(self.space, |window| {
+                    self.handler.bounds_for_range(range_utf16, window, cx)
+                })
+            })
             .ok()
             .flatten()
+            .map(|bounds| self.space.bounds_to_window(bounds))
     }
 
     pub fn selection_bounds_for_range(&mut self, range_utf16: Range<usize>) -> Vec<Bounds<Pixels>> {
-        self.cx
+        let mut bounds = self
+            .cx
             .update(|window, cx| {
-                self.handler
-                    .selection_bounds_for_range(range_utf16, window, cx)
+                window.with_element_space(self.space, |window| {
+                    self.handler
+                        .selection_bounds_for_range(range_utf16, window, cx)
+                })
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for bounds in &mut bounds {
+            *bounds = self.space.bounds_to_window(*bounds);
+        }
+        bounds
     }
 
     #[allow(dead_code)]
@@ -2652,11 +2673,14 @@ impl PlatformInputHandler {
     }
 
     pub fn selected_bounds(&mut self, window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
-        let marked_range = self.handler.marked_text_range(window, cx);
-        let selection = self.handler.selected_text_range(true, window, cx)?;
-        Self::compute_ime_candidate_bounds(marked_range, &selection, |range| {
-            self.handler.bounds_for_range(range, window, cx)
-        })
+        let bounds = window.with_element_space(self.space, |window| {
+            let marked_range = self.handler.marked_text_range(window, cx);
+            let selection = self.handler.selected_text_range(true, window, cx)?;
+            Self::compute_ime_candidate_bounds(marked_range, &selection, |range| {
+                self.handler.bounds_for_range(range, window, cx)
+            })
+        })?;
+        Some(self.space.bounds_to_window(bounds))
     }
 
     pub fn ime_candidate_bounds(&mut self) -> Option<Bounds<Pixels>> {
@@ -2670,7 +2694,12 @@ impl PlatformInputHandler {
     #[allow(unused)]
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
         self.cx
-            .update(|window, cx| self.handler.character_index_for_point(point, window, cx))
+            .update(|window, cx| {
+                window.with_element_space(self.space, |window| {
+                    let point = self.space.point_from_window(point);
+                    self.handler.character_index_for_point(point, window, cx)
+                })
+            })
             .ok()
             .flatten()
     }
@@ -2688,9 +2717,14 @@ impl PlatformInputHandler {
     /// See [`InputHandler::element_bounds`].
     pub fn element_bounds(&mut self) -> Option<Bounds<Pixels>> {
         self.cx
-            .update(|window, cx| self.handler.element_bounds(window, cx))
+            .update(|window, cx| {
+                window.with_element_space(self.space, |window| {
+                    self.handler.element_bounds(window, cx)
+                })
+            })
             .ok()
             .flatten()
+            .map(|bounds| self.space.bounds_to_window(bounds))
     }
 
     /// See [`InputHandler::text_length_utf16`].
