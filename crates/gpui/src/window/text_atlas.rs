@@ -25,8 +25,6 @@ pub(super) struct WindowTextAtlasCache {
     color_glyphs: FxHashSet<TileKey>,
     bytes: usize,
     max_unused_bytes: usize,
-    /// The number of bytes at which to look for unused tiles next.
-    sweep_at_bytes: usize,
     clock: u64,
 }
 
@@ -37,7 +35,6 @@ impl WindowTextAtlasCache {
             color_glyphs: FxHashSet::default(),
             bytes: 0,
             max_unused_bytes,
-            sweep_at_bytes: max_unused_bytes,
             clock: 0,
         }
     }
@@ -71,29 +68,8 @@ impl WindowTextAtlasCache {
         self.color_glyphs.remove(&tile.key);
     }
 
-    /// Whether so little is drawn that more than the limit has to be unused, such as after
-    /// closing a view with a lot of large text.
-    ///
-    /// This counts what is drawn more than once each time, which is much faster than finding the
-    /// tiles in use, and little compared to the limit because it all has to fit in the window.
-    fn is_mostly_unused(&self, scene: &Scene) -> bool {
-        if self.bytes <= self.max_unused_bytes {
-            return false;
-        }
-        let monochrome = scene.monochrome_sprites.iter().map(|s| &s.tile);
-        let subpixel = scene.subpixel_sprites.iter().map(|s| &s.tile);
-        let polychrome = scene.polychrome_sprites.iter().map(|s| &s.tile);
-        let color_glyphs = polychrome.filter(|tile| self.color_glyphs.contains(&tile_key(tile)));
-        let drawn: usize = monochrome
-            .chain(subpixel)
-            .chain(color_glyphs)
-            .map(tile_bytes)
-            .sum();
-        self.bytes.saturating_sub(drawn) > self.max_unused_bytes
-    }
-
-    /// Removes the older tiles `rendered_scene` doesn't use if too many bytes were added since the
-    /// last time, or if most of them are no longer drawn. Returns whether any were removed.
+    /// Removes the older tiles that `rendered_scene` doesn't use if those take up more than the
+    /// limit. Returns whether any were removed.
     ///
     /// The newer half stays because it is the likeliest to be needed again, such as when zooming
     /// back out.
@@ -105,18 +81,25 @@ impl WindowTextAtlasCache {
         sprite_atlas: &dyn PlatformAtlas,
         rendered_scene: &Scene,
     ) -> bool {
-        if self.bytes <= self.sweep_at_bytes && !self.is_mostly_unused(rendered_scene) {
+        if self.bytes <= self.max_unused_bytes {
             return false;
         }
 
         let monochrome = rendered_scene.monochrome_sprites.iter().map(|s| &s.tile);
         let subpixel = rendered_scene.subpixel_sprites.iter().map(|s| &s.tile);
         let polychrome = rendered_scene.polychrome_sprites.iter().map(|s| &s.tile);
-        let used = monochrome
+        let color_glyphs = polychrome.filter(|tile| self.color_glyphs.contains(&tile_key(tile)));
+        let mut used = FxHashSet::default();
+        let used_bytes: usize = monochrome
             .chain(subpixel)
-            .chain(polychrome)
-            .map(tile_key)
-            .collect::<FxHashSet<_>>();
+            .chain(color_glyphs)
+            .filter(|tile| used.insert(tile_key(tile)))
+            .map(tile_bytes)
+            .sum();
+        // Going through all tiles is slower, so only do it when some have to go.
+        if self.bytes.saturating_sub(used_bytes) <= self.max_unused_bytes {
+            return false;
+        }
 
         self.clock += 1;
         let mut unused = Vec::new();
@@ -131,7 +114,6 @@ impl WindowTextAtlasCache {
         }
         unused.sort_unstable_by_key(|(last_used, _)| *last_used);
 
-        let used_bytes = self.bytes - unused_bytes;
         let mut removed_any = false;
         for (_, key) in unused {
             if unused_bytes <= self.max_unused_bytes / 2 {
@@ -144,9 +126,6 @@ impl WindowTextAtlasCache {
                 removed_any = true;
             }
         }
-        // Counting from what is in use keeps a scene that needs more than the limit from being
-        // swept on every frame.
-        self.sweep_at_bytes = used_bytes + self.max_unused_bytes;
         removed_any
     }
 }
@@ -168,13 +147,23 @@ fn tile_bytes(tile: &AtlasTile) -> usize {
 mod tests {
     use super::*;
     use crate::{
-        AppContext as _, Context, Entity, FontId, GlyphId, IntoElement, ParentElement as _, Pixels,
-        Render, RenderImage, StyleRefinement, Styled as _, TestAppContext, VisualTestContext,
-        Window, black, canvas, div, img, point, px, scaled, svg,
-        text_system::font_resolution_tests::CountingTextSystem,
+        AppContext as _, AssetSource, Context, Entity, FontId, GlyphId, IntoElement,
+        ParentElement as _, Pixels, Render, RenderImage, SharedString, StyleRefinement,
+        Styled as _, TestAppContext, Transformation, VisualTestContext, Window, black, canvas, div,
+        img, point, px, scaled, svg, text_system::font_resolution_tests::CountingTextSystem,
     };
+    use anyhow::Result;
     use image::{Frame, RgbaImage};
-    use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+    use std::{
+        borrow::Cow,
+        cell::Cell,
+        rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::SeqCst},
+        },
+        time::Duration,
+    };
 
     const LABEL_SIZE: Pixels = px(10.);
     /// `CountingTextSystem` draws every glyph into 80 bytes.
@@ -320,7 +309,8 @@ mod tests {
 
     #[test]
     fn closing_a_large_scene_removes_what_it_used() {
-        /// Draws glyphs in this many sizes, next to an image that is larger than all of them.
+        /// Draws glyphs in this many sizes and one that is repeated, next to an image. Both the
+        /// repeated glyph and the image cover more than all of the sizes.
         struct Sizes {
             count: usize,
             is_emoji: bool,
@@ -332,8 +322,8 @@ mod tests {
                     |_, _, _| {},
                     move |_, _, window, _| {
                         let origin = point(px(20.), px(20.));
-                        for ix in 0..count {
-                            let size = px(5. + ix as f32 / 10.);
+                        for ix in 0..count + 300 {
+                            let size = px(5. + ix.min(count) as f32 / 10.);
                             let (font, glyph, color) = (FontId(1), GlyphId(1), black());
                             if is_emoji {
                                 window.paint_emoji(origin, font, glyph, size).unwrap();
@@ -388,6 +378,67 @@ mod tests {
     }
 
     #[test]
+    fn clipped_svgs_are_neither_rasterized_nor_loaded_again() {
+        /// Counts how often it is asked for an SVG that is twice as high as it is wide.
+        struct Assets(Arc<AtomicUsize>);
+        impl AssetSource for Assets {
+            fn load(&self, _: &str) -> Result<Option<Cow<'static, [u8]>>> {
+                self.0.fetch_add(1, SeqCst);
+                Ok(Some(Cow::Borrowed(
+                    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 16"><path d="M0 0h8v16H0z"/></svg>"#,
+                )))
+            }
+            fn list(&self, _: &str) -> Result<Vec<SharedString>> {
+                Ok(Vec::new())
+            }
+        }
+        /// Paints an SVG into a square of 10 pixels in a clip of 100 pixels. The first is how far
+        /// down it is laid out, and the second how much further down a transformation moves it.
+        struct Clip(Pixels, Pixels);
+        impl Render for Clip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let icon = svg()
+                    .path("icon.svg")
+                    .text_color(black())
+                    .size(px(10.))
+                    .with_transformation(Transformation::translate(point(px(0.), self.1)));
+                div()
+                    .relative()
+                    .size(px(100.))
+                    .overflow_hidden()
+                    .child(icon.absolute().top(self.0))
+            }
+        }
+        let loads = Arc::new(AtomicUsize::new(0));
+        let mut cx = TestAppContext::builder()
+            .with_assets(Arc::new(Assets(loads.clone())))
+            .build();
+        let (view, mut cx) = cx.add_window_view(|_, _| Clip(px(200.), px(0.)));
+        let cx = &mut cx;
+        // The SVG is centered on the square, so it reaches 5 pixels beyond it.
+        for (top, moved, is_drawn, loads_so_far) in [
+            (200., 0., false, 1),
+            (106., 0., false, 1),
+            (50., 100., false, 1),
+            (150., -100., true, 2),
+            (200., 0., true, 2),
+            (50., 0., true, 2),
+        ] {
+            view.update(cx, |view, cx| {
+                *view = Clip(px(top), px(moved));
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(
+                atlas_contents(cx).1,
+                usize::from(is_drawn),
+                "at {top} + {moved}"
+            );
+            assert_eq!(loads.load(SeqCst), loads_so_far, "at {top} + {moved}");
+        }
+    }
+
+    #[test]
     fn a_scene_over_the_limit_is_kept() {
         let text_system = Arc::new(CountingTextSystem::new(1));
         let counts = text_system.clone();
@@ -404,11 +455,7 @@ mod tests {
             }
         });
         let cx = &mut cx;
-        let rasterized = || {
-            counts
-                .rasterize_calls
-                .load(std::sync::atomic::Ordering::SeqCst)
-        };
+        let rasterized = || counts.rasterize_calls.load(SeqCst);
 
         draw_at(2., &canvas, cx);
         let once = rasterized();

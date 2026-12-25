@@ -1328,6 +1328,9 @@ pub struct Window {
     sprite_atlas: Rc<dyn PlatformAtlas>,
     image_atlas_cache: WindowImageAtlasCache,
     text_atlas_cache: WindowTextAtlasCache,
+    /// The original dimensions of the SVGs painted so far, by their path in the atlas. They tell
+    /// whether an SVG is clipped without loading it again.
+    svg_sizes: FxHashMap<SharedString, Size<f32>>,
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
@@ -2516,6 +2519,7 @@ impl Window {
             sprite_atlas,
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
             text_atlas_cache: WindowTextAtlasCache::new(MAX_UNUSED_TEXT_ATLAS_BYTES),
+            svg_sizes: FxHashMap::default(),
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
@@ -5916,24 +5920,54 @@ impl Window {
             path: content.atlas_path(&path),
             size: mask_size,
         };
+        let content_mask = self.snapped_content_mask();
+        let final_bounds = |intrinsic: Size<f32>| {
+            let width = bounds.size.width;
+            let height = f64::from(width.0) * f64::from(intrinsic.height);
+            let height = ScaledPixels((height / f64::from(intrinsic.width)) as f32);
+            Bounds::centered_at(bounds.center(), size(width, height))
+                .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
+                .map_size(|size| size.ceil())
+        };
+        // Clipped SVGs aren't in the scene, so their rasters would be the first to be removed, and
+        // missing again in the next frame.
+        let is_clipped = |intrinsic| {
+            transformation
+                .transform_bounds(final_bounds(intrinsic))
+                .intersect(&content_mask.bounds)
+                .is_empty()
+        };
+        let known_size = self.svg_sizes.get(&key.path).copied();
+        if known_size.is_some_and(is_clipped) {
+            return Ok(());
+        }
+
         let max_dimension = self.sprite_atlas.max_texture_dimension();
-        let mut rasterized = false;
-        let Some(entry) = self
+        let mut parsed_size = None;
+        let entry = self
             .sprite_atlas
             .get_or_insert_svg_with(key.clone(), &mut || {
-                rasterized = true;
-                cx.svg_renderer.with_svg(&path, content, |svg| {
-                    svg.render_alpha_mask(mask_size, max_dimension)
-                })
-            })?
-        else {
+                let mask = cx.svg_renderer.with_svg(&path, content, |svg| {
+                    let intrinsic = svg.intrinsic_size();
+                    parsed_size = Some(intrinsic);
+                    if is_clipped(intrinsic) {
+                        return Ok(None);
+                    }
+                    svg.render_alpha_mask(mask_size, max_dimension).map(Some)
+                })?;
+                Ok(mask.flatten())
+            })?;
+        if let Some(intrinsic) = parsed_size {
+            self.svg_sizes.insert(key.path.clone(), intrinsic);
+        }
+        let Some(entry) = entry else {
             return Ok(());
         };
-        if rasterized {
+        if parsed_size.is_some() {
             self.text_atlas_cache
                 .record_rasterized(key.into(), &entry.tile);
         }
-        let intrinsic = match entry.svg_size {
+        let intrinsic = match entry.svg_size.or(parsed_size).or(known_size) {
             Some(size) => size,
             None => {
                 let Some(size) = cx
@@ -5945,15 +5979,7 @@ impl Window {
                 size
             }
         };
-        let width = bounds.size.width;
-        let height = ScaledPixels(
-            (f64::from(width.0) * f64::from(intrinsic.height) / f64::from(intrinsic.width)) as f32,
-        );
-        let content_mask = self.snapped_content_mask();
-        let svg_bounds = Bounds::centered_at(bounds.center(), size(width, height));
-        let final_bounds = svg_bounds
-            .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
-            .map_size(|size| size.ceil());
+        let final_bounds = final_bounds(intrinsic);
 
         let sprite = MonochromeSprite {
             order: 0,
