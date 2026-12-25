@@ -21,6 +21,8 @@ struct RasterizedTile {
 /// fills the atlas with sizes that may never be drawn again.
 pub(super) struct WindowTextAtlasCache {
     tiles: FxHashMap<AtlasKey, RasterizedTile>,
+    /// Tells color glyphs apart from images, which are drawn the same way.
+    color_glyphs: FxHashSet<TileKey>,
     bytes: usize,
     max_unused_bytes: usize,
     /// The number of bytes at which to look for unused tiles next.
@@ -32,6 +34,7 @@ impl WindowTextAtlasCache {
     pub(super) fn new(max_unused_bytes: usize) -> Self {
         Self {
             tiles: FxHashMap::default(),
+            color_glyphs: FxHashSet::default(),
             bytes: 0,
             max_unused_bytes,
             sweep_at_bytes: max_unused_bytes,
@@ -44,12 +47,7 @@ impl WindowTextAtlasCache {
     /// Entries aren't removed when the atlas drops tiles on its own, such as after device loss.
     /// They are replaced if the key is rasterized again, and otherwise go with the next sweep.
     pub(super) fn record_rasterized(&mut self, key: AtlasKey, tile: &AtlasTile) {
-        let bytes_per_pixel = match tile.texture_id.kind {
-            AtlasTextureKind::Monochrome => 1,
-            AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
-        };
-        let size = tile.bounds.size;
-        let bytes = size.width.0.max(0) as usize * size.height.0.max(0) as usize * bytes_per_pixel;
+        let bytes = tile_bytes(tile);
         self.clock += 1;
         let replaced = self.tiles.insert(
             key,
@@ -59,11 +57,43 @@ impl WindowTextAtlasCache {
                 last_used: self.clock,
             },
         );
-        self.bytes = self.bytes + bytes - replaced.map_or(0, |tile| tile.bytes);
+        if let Some(replaced) = replaced {
+            self.forget(&replaced);
+        }
+        self.bytes += bytes;
+        if tile.texture_id.kind == AtlasTextureKind::Polychrome {
+            self.color_glyphs.insert(tile_key(tile));
+        }
+    }
+
+    fn forget(&mut self, tile: &RasterizedTile) {
+        self.bytes -= tile.bytes;
+        self.color_glyphs.remove(&tile.key);
+    }
+
+    /// Whether so little is drawn that more than the limit has to be unused, such as after
+    /// closing a view with a lot of large text.
+    ///
+    /// This counts what is drawn more than once each time, which is much faster than finding the
+    /// tiles in use, and little compared to the limit because it all has to fit in the window.
+    fn is_mostly_unused(&self, scene: &Scene) -> bool {
+        if self.bytes <= self.max_unused_bytes {
+            return false;
+        }
+        let monochrome = scene.monochrome_sprites.iter().map(|s| &s.tile);
+        let subpixel = scene.subpixel_sprites.iter().map(|s| &s.tile);
+        let polychrome = scene.polychrome_sprites.iter().map(|s| &s.tile);
+        let color_glyphs = polychrome.filter(|tile| self.color_glyphs.contains(&tile_key(tile)));
+        let drawn: usize = monochrome
+            .chain(subpixel)
+            .chain(color_glyphs)
+            .map(tile_bytes)
+            .sum();
+        self.bytes.saturating_sub(drawn) > self.max_unused_bytes
     }
 
     /// Removes the older tiles `rendered_scene` doesn't use if too many bytes were added since the
-    /// last time. Returns whether any were removed.
+    /// last time, or if most of them are no longer drawn. Returns whether any were removed.
     ///
     /// The newer half stays because it is the likeliest to be needed again, such as when zooming
     /// back out.
@@ -75,7 +105,7 @@ impl WindowTextAtlasCache {
         sprite_atlas: &dyn PlatformAtlas,
         rendered_scene: &Scene,
     ) -> bool {
-        if self.bytes <= self.sweep_at_bytes {
+        if self.bytes <= self.sweep_at_bytes && !self.is_mostly_unused(rendered_scene) {
             return false;
         }
 
@@ -109,11 +139,11 @@ impl WindowTextAtlasCache {
             }
             if let Some(tile) = self.tiles.remove(&key) {
                 sprite_atlas.remove(&key);
+                self.forget(&tile);
                 unused_bytes -= tile.bytes;
                 removed_any = true;
             }
         }
-        self.bytes = used_bytes + unused_bytes;
         // Counting from what is in use keeps a scene that needs more than the limit from being
         // swept on every frame.
         self.sweep_at_bytes = used_bytes + self.max_unused_bytes;
@@ -125,14 +155,25 @@ fn tile_key(tile: &AtlasTile) -> TileKey {
     (tile.texture_id, tile.tile_id.0)
 }
 
+fn tile_bytes(tile: &AtlasTile) -> usize {
+    let bytes_per_pixel = match tile.texture_id.kind {
+        AtlasTextureKind::Monochrome => 1,
+        AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
+    };
+    let size = tile.bounds.size;
+    size.width.0.max(0) as usize * size.height.0.max(0) as usize * bytes_per_pixel
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        AppContext as _, Context, Entity, IntoElement, ParentElement as _, Pixels, Render,
-        StyleRefinement, Styled as _, TestAppContext, VisualTestContext, Window, black, div, px,
-        scaled, svg, text_system::font_resolution_tests::CountingTextSystem,
+        AppContext as _, Context, Entity, FontId, GlyphId, IntoElement, ParentElement as _, Pixels,
+        Render, RenderImage, StyleRefinement, Styled as _, TestAppContext, VisualTestContext,
+        Window, black, canvas, div, img, point, px, scaled, svg,
+        text_system::font_resolution_tests::CountingTextSystem,
     };
+    use image::{Frame, RgbaImage};
     use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
     const LABEL_SIZE: Pixels = px(10.);
@@ -274,6 +315,75 @@ mod tests {
             // Stretched glyphs have few sizes, but have to be removable too.
             let tracked = cx.update(|window, _| window.text_atlas_cache.tiles.len());
             assert_eq!(tracked, sizes.len() + svgs);
+        }
+    }
+
+    #[test]
+    fn closing_a_large_scene_removes_what_it_used() {
+        /// Draws glyphs in this many sizes, next to an image that is larger than all of them.
+        struct Sizes {
+            count: usize,
+            is_emoji: bool,
+        }
+        impl Render for Sizes {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (count, is_emoji) = (self.count, self.is_emoji);
+                let glyphs = canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let origin = point(px(20.), px(20.));
+                        for ix in 0..count {
+                            let size = px(5. + ix as f32 / 10.);
+                            let (font, glyph, color) = (FontId(1), GlyphId(1), black());
+                            if is_emoji {
+                                window.paint_emoji(origin, font, glyph, size).unwrap();
+                            } else {
+                                window
+                                    .paint_glyph(origin, font, glyph, size, color)
+                                    .unwrap();
+                            }
+                        }
+                    },
+                );
+                let image = RenderImage::new([Frame::new(RgbaImage::new(200, 200))]);
+                div()
+                    .child(glyphs.size(px(100.)))
+                    .child(img(Arc::new(image)).size(px(200.)))
+            }
+        }
+        for is_emoji in [false, true] {
+            let glyph_bytes = if is_emoji {
+                4 * GLYPH_BYTES
+            } else {
+                GLYPH_BYTES
+            };
+            let limit = 20 * glyph_bytes;
+            let mut cx = TestAppContext::builder()
+                .with_text_system(Arc::new(CountingTextSystem::new(1)))
+                .build();
+            let (view, mut cx) = cx.add_window_view(|window, _| {
+                window.text_atlas_cache = WindowTextAtlasCache::new(limit);
+                Sizes { count: 0, is_emoji }
+            });
+            let cx = &mut cx;
+            let mut tracked_after_drawing = |count| {
+                view.update(cx, |view, cx| {
+                    view.count = count;
+                    cx.notify();
+                });
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    assert!(!window.rendered_frame.scene.polychrome_sprites.is_empty());
+                    let cache = &window.text_atlas_cache;
+                    let color_glyphs = if is_emoji { cache.tiles.len() } else { 0 };
+                    assert_eq!(cache.color_glyphs.len(), color_glyphs);
+                    cache.bytes
+                })
+            };
+            assert!(tracked_after_drawing(200) >= 200 * glyph_bytes);
+            // What was closed is within the limit, so it stays for when it is needed again.
+            assert!(tracked_after_drawing(185) >= 200 * glyph_bytes);
+            assert!(tracked_after_drawing(1) <= limit);
         }
     }
 

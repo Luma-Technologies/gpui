@@ -852,7 +852,14 @@ fn encode_pattern_slash(width: f32, interval: f32) -> f32 {
     const LIMIT: f32 = (0xFFFF - 512) as f32;
     let scale = 255.0 * (LIMIT / (width.max(interval) * 255.0)).min(1.0);
     let encode = |length: f32| (length * scale) as u32;
-    ((encode(width) * 0xFFFF) + encode(interval)) as f32
+    let width = encode(width) * 0xFFFF;
+    let encoded = (width + encode(interval)) as f32;
+    // Rounding down can also take a small interval below zero, which would wrap around.
+    if (encoded as u32) < width {
+        encoded.next_up()
+    } else {
+        encoded
+    }
 }
 
 /// The inverse of [`encode_pattern_slash`].
@@ -1065,8 +1072,15 @@ mod tests {
         // A pattern too large to encode keeps its proportions, as the shaders decode it. Packing
         // two lengths into one `f32` rounds the interval of large patterns by up to half a pixel,
         // and this packs twice.
-        for (width, interval) in [(4., 80.), (80., 4.), (50., 50.), (1., 63.9)] {
-            for scale in [1., 3., 3.18, 3.2, 4., 60., 1e4] {
+        for (width, interval) in [
+            (4., 80.),
+            (80., 4.),
+            (50., 50.),
+            (1., 63.9),
+            (40., 0.1),
+            (80., 0.),
+        ] {
+            for scale in [1., 1.01, 3., 3.18, 3.2, 4., 60., 1e4] {
                 let pattern = pattern_slash(color, width, interval).scale_pattern(scale);
                 let encoded = pattern.gradient_angle_or_pattern_height;
                 let drawn = [encoded / 65535. / 255., encoded % 65535. / 255.];
