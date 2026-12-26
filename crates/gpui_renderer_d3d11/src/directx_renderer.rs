@@ -559,12 +559,12 @@ impl D3D11Renderer {
         clear_color: &[f32; 4],
         annotation: Option<&ID3DUserDefinedAnnotation>,
     ) -> Result<()> {
-        let mut composite_targets = Vec::with_capacity(scene.composites.len());
+        let mut composite_targets = Vec::with_capacity(scene.composites().len());
         let viewport_size = Size {
             width: DevicePixels(target.viewport.Width as i32),
             height: DevicePixels(target.viewport.Height as i32),
         };
-        for composite in &scene.composites {
+        for composite in scene.composites() {
             let device = &self.devices.as_ref().context("devices missing")?.device;
             let Some((size, composite_target)) =
                 self.composite_targets
@@ -647,7 +647,7 @@ impl D3D11Renderer {
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
                 PrimitiveBatch::Composites(range) => self.draw_composites(
-                    &scene.composites[range.clone()],
+                    &scene.composites()[range.clone()],
                     &composite_targets[range.clone()],
                     range.start,
                 ),
@@ -664,7 +664,7 @@ impl D3D11Renderer {
                     scene.subpixel_sprites.len(),
                     scene.polychrome_sprites.len(),
                     scene.surfaces.len(),
-                    scene.composites.len(),
+                    scene.composites().len(),
                 )
             })?;
         }
@@ -930,9 +930,9 @@ impl D3D11Renderer {
             )?;
         }
 
-        if !scene.composites.is_empty() {
+        if !scene.composites().is_empty() {
             let composites = scene
-                .composites
+                .composites()
                 .iter()
                 .map(|composite| CompositeInstance {
                     bounds: composite.content_mask.bounds,

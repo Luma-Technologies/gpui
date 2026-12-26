@@ -1311,6 +1311,14 @@ fn pixel_before_edge(position: f32, normal: vec2<f32>) -> f32 {
     return select(smaller, 1.0 - smaller, position > 0.0);
 }
 
+// How much of a pixel is between two parts of a stroke, `radius` around these positions.
+fn pixel_in_gap(start: f32, end: f32, radius: f32, normal: vec2<f32>) -> f32 {
+    return max(
+        pixel_before_edge(end - radius, normal) - pixel_before_edge(start + radius, normal),
+        0.0,
+    );
+}
+
 // Where `center` is relative to the nearest point of a segment.
 fn offset_from_segment(segment: PathCurve, center: vec2<f32>) -> vec2<f32> {
     let offset = center - segment.p0;
@@ -1326,9 +1334,9 @@ fn offset_from_segment(segment: PathCurve, center: vec2<f32>) -> vec2<f32> {
 // straight within the pixel, and it covers what is between them. That way, a thin stroke is as dark
 // between pixels as on them, in any direction.
 //
-// Only two segments count: the nearest one, and the nearest one on the other side of the pixel.
-// Without the latter, there would be light seams where parts of a line are side by side. Adding up
-// more of them would count what the ones next to each other on the line cover twice.
+// At most four segments count: on each side of the pixel, the nearest one and the farthest one that
+// still reaches it. If only the nearest did, there would be light seams where parts of a line are
+// side by side. Adding all of them up would count what neighbors on the line both cover twice.
 fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
     // The corners of a pixel are 0.7071 away from its center.
     let pixel_reach = 0.7072;
@@ -1367,23 +1375,35 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
         normal = vec2<f32>(1.0, 0.0);
     }
 
+    var farthest = distance;
     var opposite = 1e20;
+    var farthest_opposite = 0.0;
     for (var i = 0u; i < segment_count; i++) {
         let to_segment = offset_from_segment(load_path_curve(tile.curve_start + i), center);
-        let opposite_distance = length(to_segment);
-        // Within 60 degrees of the opposite direction.
-        if (dot(to_segment, normal) < -0.5 * opposite_distance) {
-            opposite = min(opposite, opposite_distance);
+        let segment_distance = length(to_segment);
+        if (segment_distance >= radius + pixel_reach) {
+            continue;
+        }
+        // Only parts within 60 degrees of the same direction are side by side. The next segment of
+        // the same part isn't farther along the normal, even if its nearest point is.
+        let along_normal = dot(to_segment, normal);
+        if (along_normal > 0.5 * segment_distance) {
+            farthest = max(farthest, along_normal);
+        } else if (along_normal < -0.5 * segment_distance) {
+            opposite = min(opposite, segment_distance);
+            farthest_opposite = max(farthest_opposite, segment_distance);
         }
     }
+    farthest_opposite = max(farthest_opposite, opposite);
 
+    // From the outer edge of one to the outer edge of the other, without the gaps in between.
     var extent = abs(normal);
     extent = vec2<f32>(max(extent.x, extent.y), min(extent.x, extent.y));
-    // From the far edge of one to the far edge of the other, without the gap between them.
-    let gap = pixel_before_edge(distance - radius, extent)
-        - pixel_before_edge(radius - opposite, extent);
-    return pixel_before_edge(distance + radius, extent)
-        - pixel_before_edge(-opposite - radius, extent) - max(gap, 0.0);
+    return pixel_before_edge(farthest + radius, extent)
+        - pixel_before_edge(-farthest_opposite - radius, extent)
+        - pixel_in_gap(distance, farthest, radius, extent)
+        - pixel_in_gap(-opposite, distance, radius, extent)
+        - pixel_in_gap(-farthest_opposite, -opposite, radius, extent);
 }
 
 @fragment

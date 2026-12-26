@@ -5,7 +5,7 @@ mod bounds_tree;
 mod composite;
 
 pub(crate) use composite::CompositeStyle;
-pub use composite::{BlendMode, CompositeTargets, PaintComposite};
+pub use composite::{BlendMode, CompositePrimitive, CompositeTargets, PaintComposite};
 
 use bounds_tree::BoundsTree;
 use composite::OpenComposite;
@@ -102,7 +102,7 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
-    pub composites: Vec<PaintComposite>,
+    pub(crate) composites: Vec<PaintComposite>,
     /// What the composites draw. Each has the coordinates of the composite's own texture.
     composited_scenes: Vec<Scene>,
     /// What composites that show nothing would draw. Cached views can draw it again later without
@@ -347,10 +347,12 @@ impl Scene {
                 order,
                 ..*native_view
             }),
-            Primitive::Composite(composite) => self.composites.push(PaintComposite {
-                order,
-                ..*composite
-            }),
+            Primitive::Composite(CompositePrimitive(composite)) => {
+                self.composites.push(PaintComposite {
+                    order,
+                    ..*composite
+                });
+            }
         }
     }
 
@@ -738,7 +740,7 @@ pub enum Primitive {
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
-    Composite(PaintComposite),
+    Composite(CompositePrimitive),
 }
 
 #[expect(missing_docs)]
@@ -769,7 +771,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
-            Primitive::Composite(composite) => &composite.content_mask.bounds,
+            Primitive::Composite(composite) => &composite.0.content_mask.bounds,
         }
     }
 
@@ -805,7 +807,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
-            Primitive::Composite(composite) => &composite.content_mask,
+            Primitive::Composite(composite) => &composite.0.content_mask,
         }
     }
 }
@@ -1092,7 +1094,7 @@ pub enum PrimitiveBatch {
     },
     Surfaces(Range<usize>),
     NativeViews(Range<usize>),
-    /// Indices into [`Scene::composites`].
+    /// Indices into [`Scene::composites()`].
     Composites(Range<usize>),
 }
 

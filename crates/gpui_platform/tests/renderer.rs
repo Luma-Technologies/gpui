@@ -289,6 +289,21 @@ fn parallel_parts_of_a_round_stroke_have_no_seam() -> Result<()> {
     ] {
         assert_pixel(&image, 32, y, [level, level, level, 255]);
     }
+
+    // Both are on the same side of the center of row 20. They cover 11/16 of it together.
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    let points = [
+        (-20., 20.5625),
+        (90., 20.5625),
+        (90., 21.0625),
+        (-20., 21.0625),
+    ];
+    scene.insert_primitive(round_stroke(0.5, &points, gpui::black())?);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    assert_pixel(&image, 32, 20, [80, 80, 80, 255]);
+    assert_pixel(&image, 32, 21, [175, 175, 175, 255]);
     Ok(())
 }
 

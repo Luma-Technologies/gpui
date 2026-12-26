@@ -1666,8 +1666,8 @@ impl WgpuRendererCore {
             clear_color,
             is_composite,
         } = target;
-        let mut composite_targets = Vec::with_capacity(scene.composites.len());
-        for composite in &scene.composites {
+        let mut composite_targets = Vec::with_capacity(scene.composites().len());
+        for composite in scene.composites() {
             let mut targets = std::mem::take(&mut self.composite_targets);
             let acquired = targets.acquire(composite, size, |size| {
                 anyhow::Ok(self.create_composite_target(size))
@@ -1703,7 +1703,7 @@ impl WgpuRendererCore {
                     scene.monochrome_sprites.len(),
                     scene.subpixel_sprites.len(),
                     scene.polychrome_sprites.len(),
-                    scene.composites.len(),
+                    scene.composites().len(),
                 )
             })?;
         let depth_scale = quad_depth_scale(scene.quads.len());
@@ -1869,7 +1869,7 @@ impl WgpuRendererCore {
                             };
                             Self::draw_composite(
                                 pipelines,
-                                &scene.composites[index],
+                                &scene.composites()[index],
                                 target,
                                 &instance_bindings.composites,
                                 index as u32,
@@ -2014,7 +2014,7 @@ impl WgpuRendererCore {
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
         let composites = scene
-            .composites
+            .composites()
             .iter()
             .map(|composite| CompositeInstance {
                 bounds: composite.content_mask.bounds.into(),

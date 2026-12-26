@@ -1134,6 +1134,14 @@ float pixel_before_edge(float position, float2 normal) {
     return position > 0.0 ? 1.0 - smaller : smaller;
 }
 
+// How much of a pixel is between two parts of a stroke, `radius` around these positions.
+float pixel_in_gap(float start, float end, float radius, float2 normal) {
+    return max(
+        pixel_before_edge(end - radius, normal) - pixel_before_edge(start + radius, normal),
+        0.0
+    );
+}
+
 // Where `center` is relative to the nearest point of a segment.
 float2 offset_from_segment(PathCurve segment, float2 center) {
     float2 offset = center - segment.p0;
@@ -1146,9 +1154,9 @@ float2 offset_from_segment(PathCurve segment, float2 center) {
 // straight within the pixel, and it covers what is between them. That way, a thin stroke is as dark
 // between pixels as on them, in any direction.
 //
-// Only two segments count: the nearest one, and the nearest one on the other side of the pixel.
-// Without the latter, there would be light seams where parts of a line are side by side. Adding up
-// more of them would count what the ones next to each other on the line cover twice.
+// At most four segments count: on each side of the pixel, the nearest one and the farthest one that
+// still reaches it. If only the nearest did, there would be light seams where parts of a line are
+// side by side. Adding all of them up would count what neighbors on the line both cover twice.
 float stroke_coverage(PathTile tile, float radius, float2 center) {
     // The corners of a pixel are 0.7071 away from its center.
     float pixel_reach = 0.7072;
@@ -1187,24 +1195,36 @@ float stroke_coverage(PathTile tile, float radius, float2 center) {
     float normal_length = length(normal);
     normal = normal_length > 0.0 ? normal / normal_length : float2(1.0, 0.0);
 
+    float farthest = distance_to_line;
     float opposite = 1e20;
+    float farthest_opposite = 0.0;
     [loop]
     for (uint i = 0u; i < segment_count; i++) {
         float2 to_segment = offset_from_segment(path_curves[tile.curve_start + i], center);
-        float opposite_distance = length(to_segment);
-        // Within 60 degrees of the opposite direction.
-        if (dot(to_segment, normal) < -0.5 * opposite_distance) {
-            opposite = min(opposite, opposite_distance);
+        float segment_distance = length(to_segment);
+        if (segment_distance >= radius + pixel_reach) {
+            continue;
+        }
+        // Only parts within 60 degrees of the same direction are side by side. The next segment of
+        // the same part isn't farther along the normal, even if its nearest point is.
+        float along_normal = dot(to_segment, normal);
+        if (along_normal > 0.5 * segment_distance) {
+            farthest = max(farthest, along_normal);
+        } else if (along_normal < -0.5 * segment_distance) {
+            opposite = min(opposite, segment_distance);
+            farthest_opposite = max(farthest_opposite, segment_distance);
         }
     }
+    farthest_opposite = max(farthest_opposite, opposite);
 
+    // From the outer edge of one to the outer edge of the other, without the gaps in between.
     float2 extent = abs(normal);
     extent = float2(max(extent.x, extent.y), min(extent.x, extent.y));
-    // From the far edge of one to the far edge of the other, without the gap between them.
-    float gap = pixel_before_edge(distance_to_line - radius, extent)
-        - pixel_before_edge(radius - opposite, extent);
-    return pixel_before_edge(distance_to_line + radius, extent)
-        - pixel_before_edge(-opposite - radius, extent) - max(gap, 0.0);
+    return pixel_before_edge(farthest + radius, extent)
+        - pixel_before_edge(-farthest_opposite - radius, extent)
+        - pixel_in_gap(distance_to_line, farthest, radius, extent)
+        - pixel_in_gap(-opposite, distance_to_line, radius, extent)
+        - pixel_in_gap(-farthest_opposite, -opposite, radius, extent);
 }
 
 float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {

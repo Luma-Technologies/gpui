@@ -3,8 +3,8 @@
 //! Such a stroke covers everything within half of its width of the line through its middle. So
 //! instead of outlining it, we split the line into straight segments, and the GPU computes the
 //! distance from each pixel to the nearest one. That also is why the segments that overlap don't
-//! show through each other in translucent strokes. At edges, the nearest one on the other side of
-//! the pixel counts too, because the two can cover the pixel together.
+//! show through each other in translucent strokes. At edges, a few others beside it count too,
+//! because parts of a line that are side by side can cover a pixel together.
 //!
 //! The segments are binned into tiles like the curves of a fill; see [`winding`](super::winding).
 
@@ -284,18 +284,29 @@ mod tests {
         } else {
             point(1., 0.)
         };
-        let opposite = offsets()
-            .filter(|(distance, offset, _)| {
-                offset.x * normal.x + offset.y * normal.y < -0.5 * distance
-            })
-            .map(|(distance, ..)| distance)
-            .fold(1e20, f32::min);
+        let mut farthest = distance;
+        let (mut opposite, mut farthest_opposite) = (1e20_f32, 0_f32);
+        for (distance, offset, _) in offsets() {
+            let along_normal = offset.x * normal.x + offset.y * normal.y;
+            if distance >= radius + PIXEL_REACH {
+                continue;
+            }
+            if along_normal > 0.5 * distance {
+                farthest = farthest.max(along_normal);
+            } else if along_normal < -0.5 * distance {
+                opposite = opposite.min(distance);
+                farthest_opposite = farthest_opposite.max(distance);
+            }
+        }
+        farthest_opposite = farthest_opposite.max(opposite);
         let extent = normal.map(f32::abs);
-        let gap = pixel_before_edge(distance - radius, extent)
-            - pixel_before_edge(radius - opposite, extent);
-        pixel_before_edge(distance + radius, extent)
-            - pixel_before_edge(-opposite - radius, extent)
-            - gap.max(0.)
+        let before = |position| pixel_before_edge(position, extent);
+        let gap = |from: f32, to: f32| (before(to - radius) - before(from + radius)).max(0.);
+        before(farthest + radius)
+            - before(-farthest_opposite - radius)
+            - gap(distance, farthest)
+            - gap(-opposite, distance)
+            - gap(-farthest_opposite, -opposite)
     }
 
     /// The coverage that the shader computes for a pixel, in every tile that has it.
@@ -472,6 +483,37 @@ mod tests {
                     assert!(
                         (total / 400. - expected).abs() < 0.02,
                         "{total} for {spacing}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// As when shading an area while zoomed far out.
+    #[test]
+    fn thin_parallel_parts_of_a_stroke_cover_pixels_together() {
+        for (dx, dy) in [(1., 0.), (1., 1.)] {
+            let length = f32::hypot(dx, dy);
+            for width in [0.25, 0.5, 0.8] {
+                for step in 0..16 {
+                    let mut path =
+                        PathBuilder::default().with_style(PathStyle::Stroke(round(width)));
+                    // Two that touch each other.
+                    for line in 0..2 {
+                        let across = step as f32 / 16. + line as f32 * width;
+                        let (x, y) = (50. - dy / length * across, 50. + dx / length * across);
+                        path.move_to(at(x - dx * 40., y - dy * 40.));
+                        path.line_to(at(x + dx * 40., y + dy * 40.));
+                    }
+                    let path = path.build().unwrap();
+                    let column = (40..60)
+                        .map(|y| coverages(&path, 1., point(50.5, y as f32 + 0.5)))
+                        .map(|coverages| coverages.into_iter().sum::<f32>())
+                        .sum::<f32>();
+                    let expected = 2. * width * length;
+                    assert!(
+                        (column - expected).abs() < 0.01,
+                        "{column} instead of {expected} for ({dx}, {dy}), {width} wide, {step}"
                     );
                 }
             }

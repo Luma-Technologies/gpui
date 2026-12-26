@@ -769,8 +769,8 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         clear_alpha: f64,
     ) -> Result<()> {
-        let mut composited_textures = Vec::with_capacity(scene.composites.len());
-        for composite in &scene.composites {
+        let mut composited_textures = Vec::with_capacity(scene.composites().len());
+        for composite in scene.composites() {
             let (device, is_apple_gpu) = (&self.device, self.is_apple_gpu);
             let Some((size, target)) =
                 self.composite_targets
@@ -803,7 +803,7 @@ impl MetalRenderer {
                     scene.monochrome_sprites.len(),
                     scene.polychrome_sprites.len(),
                     scene.surfaces.len(),
-                    scene.composites.len(),
+                    scene.composites().len(),
                 )
             })?;
         let command_encoder = new_command_encoder_for_texture(
@@ -910,7 +910,7 @@ impl MetalRenderer {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::Composites(range) => self.draw_composites(
-                    &scene.composites[range.clone()],
+                    &scene.composites()[range.clone()],
                     &composited_textures[range.clone()],
                     range.start,
                     instance_bindings,
@@ -1691,7 +1691,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
                 content_mask: native_view.content_mask,
             }
         }))?,
-        composites: writer.write_iter(scene.composites.iter().map(|composite| {
+        composites: writer.write_iter(scene.composites().iter().map(|composite| {
             CompositeInstance {
                 bounds: composite.content_mask.bounds,
                 opacity: composite.opacity,
