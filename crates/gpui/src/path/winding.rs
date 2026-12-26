@@ -72,8 +72,6 @@ impl FastFloat for f32 {
 pub(crate) struct PathTiles {
     /// What the path covers, without its antialiased edges.
     bounds: Bounds<ScaledPixels>,
-    /// How far outside of `bounds` the centers of partly covered pixels can be.
-    margin: f32,
     tiles: Vec<PathTile>,
     /// Every tile's curve list, concatenated.
     curves: Vec<PathCurve>,
@@ -84,11 +82,14 @@ impl PathTiles {
         self.bounds
     }
 
+    /// The box around the tiles. Unlike `bounds`, it is exact even for huge paths, and it is empty
+    /// if nothing is visible.
     pub(crate) fn painted_bounds(&self) -> Bounds<ScaledPixels> {
-        if self.tiles.is_empty() {
-            return self.bounds;
-        }
-        self.bounds.dilate(ScaledPixels(self.margin))
+        let boxes = self
+            .tiles
+            .iter()
+            .map(|tile| device_bounds(tile.top_left, tile.bottom_right));
+        boxes.reduce(|a, b| a.union(&b)).unwrap_or_default()
     }
 
     pub(crate) fn tiles(&self) -> &[PathTile] {
@@ -217,7 +218,6 @@ fn bin(
         let (tiles, curves) = binner.merge_cells(&grid, shape);
         PathTiles {
             bounds: device_bounds(min, max).dilate(ScaledPixels(shape.radius())),
-            margin: shape.pixel_margin(),
             tiles,
             curves,
         }

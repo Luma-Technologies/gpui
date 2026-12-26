@@ -1513,4 +1513,30 @@ mod tests {
         assert!(bounds.origin.x.0 <= 80. && bounds.origin.y.0 <= 80.);
         assert!(bounds.right().0 >= 180. && bounds.bottom().0 >= 120.);
     }
+
+    #[test]
+    fn painted_bounds_only_depend_on_what_is_visible() {
+        let painted = |from, to, mask| {
+            let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round(4.)));
+            path.move_to(from);
+            path.line_to(to);
+            let mask = ContentMask { bounds: mask };
+            let path = PaintedPath::new(path.build().unwrap(), 1., mask, black().into());
+            let mut scene = Scene::default();
+            scene.insert_primitive(path);
+            scene.finish();
+            scene.paths.first().map(|path| path.bounds)
+        };
+
+        // So long that its bounds can't tell where it ends.
+        let mask = Bounds::new(at(98., 200.), size(px(100.), px(100.)));
+        let from = at(-2_f32.powi(28), 220.5);
+        let bounds = painted(from, at(110., 220.5), mask).unwrap();
+        assert!((112. ..114.).contains(&bounds.right().0), "{bounds:?}");
+        assert!((222.5..224.).contains(&bounds.bottom().0), "{bounds:?}");
+
+        // Passes by, although its bounds contain everything that is visible.
+        let mask = Bounds::new(at(16., 16.), size(px(3840.), px(2160.)));
+        assert_eq!(painted(at(-20., 6100.), at(6100., -20.), mask), None);
+    }
 }
