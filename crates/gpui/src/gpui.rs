@@ -181,17 +181,17 @@ pub use elements::surface;
 pub use elements::{__hash_text_macro_location_unstable_do_not_use, InteractiveTextState};
 pub use elements::{
     Anchored, AnchoredFitMode, AnchoredPositionMode, AnchoredState, Animation, AnimationElement,
-    AnimationExt, Canvas, ContainerQuery, Deferred, DeferredScrollToItem, Div, DivFrameState,
-    DivInspectorState, DragMoveEvent, ElementClickedState, ElementHoverState, FollowMode,
-    HoverListenerMode, ImageCacheElement, ImageStyle, Img, ImgLayoutState, InteractiveElement,
-    InteractiveElementState, InteractiveText, Interactivity, ItemSize, LOADING_DELAY, List,
-    ListAlignment, ListHorizontalSizingBehavior, ListMeasuringBehavior, ListOffset,
-    ListPrepaintState, ListScrollEvent, ListSizingBehavior, ListState, Scaled, ScrollAnchor,
-    ScrollHandle, ScrollStrategy, SpringAnimationElement, Stateful, StatefulInteractiveElement,
-    StyledImage, StyledText, Surface, SurfaceSource, Svg, Text, TextLayout, UniformList,
-    UniformListDecoration, UniformListFrameState, UniformListScrollHandle, UniformListScrollState,
-    anchored, canvas, container_query, deferred, div, image_cache, img, list, scaled, svg,
-    uniform_list,
+    AnimationExt, Canvas, Composited, ContainerQuery, Deferred, DeferredScrollToItem, Div,
+    DivFrameState, DivInspectorState, DragMoveEvent, ElementClickedState, ElementHoverState,
+    FollowMode, HoverListenerMode, ImageCacheElement, ImageStyle, Img, ImgLayoutState,
+    InteractiveElement, InteractiveElementState, InteractiveText, Interactivity, ItemSize,
+    LOADING_DELAY, List, ListAlignment, ListHorizontalSizingBehavior, ListMeasuringBehavior,
+    ListOffset, ListPrepaintState, ListScrollEvent, ListSizingBehavior, ListState, Scaled,
+    ScrollAnchor, ScrollHandle, ScrollStrategy, SpringAnimationElement, Stateful,
+    StatefulInteractiveElement, StyledImage, StyledText, Surface, SurfaceSource, Svg, Text,
+    TextLayout, UniformList, UniformListDecoration, UniformListFrameState, UniformListScrollHandle,
+    UniformListScrollState, anchored, canvas, composited, container_query, deferred, div,
+    image_cache, img, list, scaled, svg, uniform_list,
 };
 pub use executor::{BackgroundExecutor, ForegroundExecutor, SendForegroundExecutor, TaskExt};
 pub use focus::{FocusHandle, FocusId, WeakFocusHandle};
@@ -294,10 +294,10 @@ pub use profiler::{
 };
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 pub use scene::{
-    BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
-    PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
-    PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
-    quad_depth_scale,
+    BlendMode, BorderStyle, CompositeTargets, ContentMask, DrawOrder, HitboxId, MonochromeSprite,
+    NativeViewId, PaddedBool32, PaintComposite, PaintNativeView, PaintSurface, PaintedPath,
+    PathPaint, PolychromeSprite, Primitive, PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId,
+    SubpixelSprite, Underline, quad_depth, quad_depth_scale,
 };
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use seeds::calculate_seeds;

@@ -192,23 +192,25 @@ impl WindowTextAtlasCache {
 
         self.clock += 1;
         let now = self.clock;
-        let monochrome = rendered_scene.monochrome_sprites.iter().map(|s| &s.tile);
-        let subpixel = rendered_scene.subpixel_sprites.iter().map(|s| &s.tile);
-        let polychrome = rendered_scene.polychrome_sprites.iter().map(|s| &s.tile);
-        for sprite_tile in monochrome.chain(subpixel).chain(polychrome) {
-            // Images are drawn like color glyphs, but aren't tracked here.
-            if let Some(tile) = self.tiles.get_mut(&tile_key(sprite_tile))
-                && tile.last_used != now
-                && let Some(texture) = self.textures.get_mut(&sprite_tile.texture_id)
-            {
-                tile.last_used = now;
-                if texture.last_used != now {
-                    texture.last_used = now;
-                    texture.used_bytes = 0;
+        rendered_scene.for_each_scene(&mut |scene| {
+            let monochrome = scene.monochrome_sprites.iter().map(|s| &s.tile);
+            let subpixel = scene.subpixel_sprites.iter().map(|s| &s.tile);
+            let polychrome = scene.polychrome_sprites.iter().map(|s| &s.tile);
+            for sprite_tile in monochrome.chain(subpixel).chain(polychrome) {
+                // Images are drawn like color glyphs, but aren't tracked here.
+                if let Some(tile) = self.tiles.get_mut(&tile_key(sprite_tile))
+                    && tile.last_used != now
+                    && let Some(texture) = self.textures.get_mut(&sprite_tile.texture_id)
+                {
+                    tile.last_used = now;
+                    if texture.last_used != now {
+                        texture.last_used = now;
+                        texture.used_bytes = 0;
+                    }
+                    texture.used_bytes += tile.bytes;
                 }
-                texture.used_bytes += tile.bytes;
             }
-        }
+        });
         let mut unused_bytes: usize = self.textures.values().map(|t| t.unused_bytes(now)).sum();
         // Going through all tiles is slower, so only do it when some have to go.
         if unused_bytes <= self.max_unused_bytes {
@@ -265,8 +267,8 @@ mod tests {
         AppContext as _, AssetSource, AtlasBackend, AtlasState, Bounds, Context, DevicePixels,
         Entity, FontId, GlyphId, IntoElement, ParentElement as _, Pixels, Render, RenderImage,
         SharedString, StyleRefinement, Styled as _, TestAppContext, TileId, Transformation,
-        TransformationMatrix, VisualTestContext, Window, black, canvas, div, img, point, px,
-        scaled, svg, text_system::font_resolution_tests::CountingTextSystem,
+        TransformationMatrix, VisualTestContext, Window, black, canvas, composited, div, img,
+        point, px, scaled, svg, text_system::font_resolution_tests::CountingTextSystem,
     };
     use anyhow::Result;
     use image::{Frame, RgbaImage};
@@ -282,6 +284,7 @@ mod tests {
     };
 
     const LABEL_SIZE: Pixels = px(10.);
+    const FADED_LABEL_SIZE: Pixels = px(11.);
     /// `CountingTextSystem` draws every glyph into 80 bytes.
     const GLYPH_BYTES: usize = 80;
     const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path d="M0 0h8v8H0z"/></svg>"#;
@@ -289,29 +292,47 @@ mod tests {
     struct Canvas {
         zoom: f32,
         label: Entity<Label>,
+        faded_label: Entity<Label>,
+    }
+
+    impl Canvas {
+        fn new(renders: &Rc<Cell<usize>>, cx: &mut Context<Self>) -> Self {
+            let mut label = |size| {
+                let renders = renders.clone();
+                cx.new(|_| Label { size, renders })
+            };
+            Self {
+                zoom: 1.,
+                label: label(LABEL_SIZE),
+                faded_label: label(FADED_LABEL_SIZE),
+            }
+        }
     }
 
     impl Render for Canvas {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let cached = |label: &Entity<Label>| {
+                label
+                    .clone()
+                    .cached(StyleRefinement::default().size(px(100.)))
+            };
             div()
-                .child(
-                    self.label
-                        .clone()
-                        .cached(StyleRefinement::default().size(px(100.))),
-                )
+                .child(cached(&self.label))
+                .child(composited(cached(&self.faded_label)).opacity(0.5))
                 .child(div().text_size(px(20. * self.zoom)).child("mmmm"))
                 .child(svg().data(SVG).text_color(black()).size(px(2. * self.zoom)))
         }
     }
 
     struct Label {
+        size: Pixels,
         renders: Rc<Cell<usize>>,
     }
 
     impl Render for Label {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             self.renders.set(self.renders.get() + 1);
-            div().text_size(LABEL_SIZE).child("mm")
+            div().text_size(self.size).child("mm")
         }
     }
 
@@ -352,11 +373,7 @@ mod tests {
         let renders = Rc::new(Cell::new(0));
         let (canvas, mut cx) = cx.add_window_view(|window, cx| {
             window.text_atlas_cache = WindowTextAtlasCache::new(200 * GLYPH_BYTES);
-            let renders = renders.clone();
-            Canvas {
-                zoom: 1.,
-                label: cx.new(|_| Label { renders }),
-            }
+            Canvas::new(&renders, cx)
         });
         let cx = &mut cx;
 
@@ -371,13 +388,15 @@ mod tests {
                 "{} glyphs and {svgs} SVGs are in the atlas at zoom {zoom}",
                 sizes.len()
             );
-            // The label's view is cached, so its glyphs are used without being painted again.
-            assert!(sizes.contains(&LABEL_SIZE), "lost the label at zoom {zoom}");
+            // The labels' views are cached, so their glyphs are used without being painted again.
+            for size in [LABEL_SIZE, FADED_LABEL_SIZE] {
+                assert!(sizes.contains(&size), "lost a label at zoom {zoom}");
+            }
             assert!(sizes.contains(&px(20. * zoom)), "nothing drawn at {zoom}");
             assert!(svgs > 0, "no SVG drawn at {zoom}");
         }
         assert!(most_glyphs > 20, "sizes were removed too eagerly");
-        assert_eq!(renders.get(), 1);
+        assert_eq!(renders.get(), 2);
 
         // A removed size is rasterized again rather than drawn from its old place in the atlas.
         assert!(!atlas_contents(cx).0.contains(&px(20.)));
@@ -836,12 +855,7 @@ mod tests {
             .build();
         let (canvas, mut cx) = cx.add_window_view(|window, cx| {
             window.text_atlas_cache = WindowTextAtlasCache::new(0);
-            Canvas {
-                zoom: 1.,
-                label: cx.new(|_| Label {
-                    renders: Rc::default(),
-                }),
-            }
+            Canvas::new(&Rc::default(), cx)
         });
         let cx = &mut cx;
         let rasterized = || counts.rasterize_calls.load(SeqCst);

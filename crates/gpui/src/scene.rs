@@ -2,8 +2,13 @@
 #![cfg_attr(windows, allow(dead_code))]
 
 mod bounds_tree;
+mod composite;
+
+pub(crate) use composite::CompositeStyle;
+pub use composite::{BlendMode, CompositeTargets, PaintComposite};
 
 use bounds_tree::BoundsTree;
+use composite::OpenComposite;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -72,9 +77,9 @@ struct Layer {
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// Whether a native view was painted in the layer, which then can't be
-    /// drawn as one: what was painted after the view has to cover it.
-    has_native_view: bool,
+    /// Whether the layer can't be drawn as one, because it has a primitive that has to be
+    /// covered by what was painted after it. See [`PrimitiveKind::splits_layers`].
+    is_split: bool,
 }
 
 #[derive(Default)]
@@ -97,6 +102,13 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
+    pub composites: Vec<PaintComposite>,
+    /// What the composites draw. Each has the coordinates of the composite's own texture.
+    composited_scenes: Vec<Scene>,
+    /// Scenes that the previous frame composited, to reuse their buffers.
+    spare_scenes: Vec<Scene>,
+    /// The scene this one will be composited into, while this one is still being painted.
+    open_composite: Option<Box<OpenComposite>>,
     animations: Vec<SpriteAnimation>,
     /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
     sort_keys: Vec<(u64, u32)>,
@@ -105,6 +117,7 @@ pub struct Scene {
 #[expect(missing_docs)]
 impl Scene {
     pub fn clear(&mut self) {
+        self.open_composite = None;
         self.layer_primitives.clear();
         self.native_view_paint_order.clear();
         self.primitive_bounds.clear();
@@ -119,6 +132,8 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.native_views.clear();
+        self.composites.clear();
+        self.spare_scenes = std::mem::take(&mut self.composited_scenes);
         self.animations.clear();
     }
 
@@ -126,15 +141,17 @@ impl Scene {
     /// its animations need a frame: `None` when nothing in it animates, and
     /// zero when an animation wants every frame.
     pub(crate) fn animation_frame_interval(&self) -> Option<Duration> {
-        self.animations
+        let own = self.animations.iter().map(|animation| {
+            animation
+                .transformation
+                .min_frame_interval()
+                .unwrap_or_default()
+        });
+        let composited = self
+            .composited_scenes
             .iter()
-            .map(|animation| {
-                animation
-                    .transformation
-                    .min_frame_interval()
-                    .unwrap_or_default()
-            })
-            .min()
+            .filter_map(Self::animation_frame_interval);
+        own.chain(composited).min()
     }
 
     /// Moves every animated sprite to its pose at `elapsed` time on the app's
@@ -148,6 +165,9 @@ impl Scene {
             sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
+        for scene in &mut self.composited_scenes {
+            scene.advance_animations(elapsed);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -160,6 +180,8 @@ impl Scene {
             + self.polychrome_sprites.len()
             + self.surfaces.len()
             + self.native_views.len()
+            + self.composites.len()
+            + self.composited_scenes.iter().map(Self::len).sum::<usize>()
     }
 
     pub fn push_layer(&mut self) {
@@ -169,7 +191,7 @@ impl Scene {
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
-            has_native_view: false,
+            is_split: false,
         });
     }
 
@@ -189,8 +211,8 @@ impl Scene {
         if layer.primitives.is_empty() {
             return;
         }
-        if layer.has_native_view {
-            self.insert_layer_around_native_views(layer, layer_primitives);
+        if layer.is_split {
+            self.insert_split_layer(layer, layer_primitives);
             return;
         }
         let order =
@@ -203,17 +225,18 @@ impl Scene {
         }
     }
 
-    /// Inserts a layer that a native view was painted in.
+    /// Inserts a layer that a native view or a composite was painted in.
     ///
     /// A layer's primitives share one place in the drawing order, where they
     /// are drawn by kind and not in the order they were painted. A native
-    /// view erases what is drawn before it, so the layer is inserted in parts:
-    /// what was painted before each view, the view, and what was painted after.
-    fn insert_layer_around_native_views(&mut self, layer: Layer, layer_primitives: &[Primitive]) {
+    /// view erases what is drawn before it, and a composite can contain
+    /// anything, so the layer is inserted in parts: what was painted before
+    /// each of them, the view or composite, and what was painted after.
+    fn insert_split_layer(&mut self, layer: Layer, layer_primitives: &[Primitive]) {
         let mut part = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
             let primitive = &layer_primitives[index];
-            if primitive.kind() == PrimitiveKind::NativeView {
+            if primitive.kind().splits_layers() {
                 self.insert_layer_part(&part);
                 part.clear();
                 self.insert_layer_part(&[primitive]);
@@ -271,7 +294,7 @@ impl Scene {
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            layer.is_split |= kind.splits_layers();
             let index = self.layer_primitives.len();
             self.layer_primitives.push(primitive.into_owned());
             match layer.primitives.last_mut() {
@@ -318,6 +341,10 @@ impl Scene {
             Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
                 order,
                 ..*native_view
+            }),
+            Primitive::Composite(composite) => self.composites.push(PaintComposite {
+                order,
+                ..*composite
             }),
         }
     }
@@ -367,6 +394,14 @@ impl Scene {
                     self.pop_layer();
                     operations = rest;
                 }
+                PaintOperation::StartComposite(style) => {
+                    self.push_composite(style.opacity, style.blend_mode);
+                    operations = rest;
+                }
+                PaintOperation::EndComposite => {
+                    self.pop_composite();
+                    operations = rest;
+                }
                 PaintOperation::Child(child) => {
                     on_child(self, *child);
                     operations = rest;
@@ -388,6 +423,15 @@ impl Scene {
     }
 
     pub fn finish(&mut self) {
+        debug_assert!(self.open_composite.is_none(), "unbalanced composites");
+        let first_painted = std::mem::take(&mut self.native_view_paint_order);
+        self.finish_with_native_views(&first_painted);
+        self.native_view_paint_order = first_painted;
+    }
+
+    /// Finishes the scene and what it composites, keeping only the occurrences of native views
+    /// that are in `first_painted`.
+    fn finish_with_native_views(&mut self, first_painted: &[(NativeViewId, HitboxId)]) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
         let keys = &mut self.sort_keys;
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
@@ -406,7 +450,11 @@ impl Scene {
         self.surfaces.sort_by_key(|surface| surface.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
-        self.keep_first_painted_native_views();
+        self.keep_first_painted_native_views(first_painted);
+        self.composites.sort_by_key(|composite| composite.order);
+        for scene in &mut self.composited_scenes {
+            scene.finish_with_native_views(first_painted);
+        }
 
         // Sorting moved the sprites, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
@@ -424,17 +472,7 @@ impl Scene {
     /// That is the occurrence whose hitbox takes the view's mouse input. It
     /// isn't always the first in the drawing order, which depends on what each
     /// occurrence overlaps.
-    fn keep_first_painted_native_views(&mut self) {
-        let native_views = &self.native_views;
-        let is_repeated = native_views.iter().enumerate().any(|(index, native_view)| {
-            native_views[..index]
-                .iter()
-                .any(|earlier| earlier.id == native_view.id)
-        });
-        if !is_repeated {
-            return;
-        }
-        let first_painted = &self.native_view_paint_order;
+    fn keep_first_painted_native_views(&mut self, first_painted: &[(NativeViewId, HitboxId)]) {
         self.native_views
             .retain(|native_view| first_painted.contains(&(native_view.id, native_view.hitbox_id)));
     }
@@ -466,6 +504,8 @@ impl Scene {
             surfaces_iter: self.surfaces.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
+            composites_start: 0,
+            composites_iter: self.composites.iter().peekable(),
         }
     }
 }
@@ -539,10 +579,27 @@ enum PrimitiveKind {
     SubpixelSprite,
     PolychromeSprite,
     Surface,
+    Composite,
     NativeView,
 }
 
 impl PrimitiveKind {
+    /// Whether what a layer paints after a primitive of this kind has to be drawn above it. For
+    /// other kinds, a layer draws its primitives by kind.
+    fn splits_layers(self) -> bool {
+        match self {
+            Self::Composite | Self::NativeView => true,
+            Self::Shadow
+            | Self::Quad
+            | Self::Path
+            | Self::Underline
+            | Self::MonochromeSprite
+            | Self::SubpixelSprite
+            | Self::PolychromeSprite
+            | Self::Surface => false,
+        }
+    }
+
     /// We guarantee that overlapping primitives are drawn in paint order.
     /// But, to improve GPU draw batching, the renderer sorts primitives that
     /// share a draw order by kind, then by atlas texture, and only then in
@@ -559,13 +616,14 @@ impl PrimitiveKind {
             | Self::Path
             | Self::Underline
             | Self::Surface
+            | Self::Composite
             | Self::NativeView) => kind,
         }
     }
 }
 
 /// Precomputed summary for a non-nested layer whose body holds only non-empty,
-/// non-native-view primitives, enabling single-pass replay without re-scanning bounds.
+/// primitives that don't split layers, enabling single-pass replay without re-scanning bounds.
 #[derive(Clone, Copy)]
 pub(crate) struct FlatLayerHeader {
     bounds: Bounds<ScaledPixels>,
@@ -581,6 +639,8 @@ pub(crate) enum PaintOperation<C = ()> {
     StartLayer,
     FlatLayer(FlatLayerHeader),
     EndLayer,
+    StartComposite(CompositeStyle),
+    EndComposite,
     Child(C),
 }
 
@@ -625,7 +685,7 @@ impl OpenLayer {
             return;
         }
         let kind = primitive.kind();
-        if kind == PrimitiveKind::NativeView {
+        if kind.splits_layers() {
             self.flat = false;
             return;
         }
@@ -668,6 +728,7 @@ pub enum Primitive {
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
+    Composite(PaintComposite),
 }
 
 #[expect(missing_docs)]
@@ -683,6 +744,7 @@ impl Primitive {
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
+            Primitive::Composite(_) => PrimitiveKind::Composite,
         }
     }
 
@@ -697,6 +759,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
+            Primitive::Composite(composite) => &composite.content_mask.bounds,
         }
     }
 
@@ -710,7 +773,8 @@ impl Primitive {
             | Primitive::Underline(_)
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
-            | Primitive::NativeView(_) => TransformationMatrix::unit(),
+            | Primitive::NativeView(_)
+            | Primitive::Composite(_) => TransformationMatrix::unit(),
         }
     }
 
@@ -731,6 +795,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
+            Primitive::Composite(composite) => &composite.content_mask,
         }
     }
 }
@@ -761,6 +826,8 @@ struct BatchIterator<'a> {
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
+    composites_start: usize,
+    composites_iter: Peekable<slice::Iter<'a, PaintComposite>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -802,6 +869,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                     .peek()
                     .map(|native_view| native_view.order),
                 PrimitiveKind::NativeView,
+            ),
+            (
+                self.composites_iter.peek().map(|composite| composite.order),
+                PrimitiveKind::Composite,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -964,6 +1035,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                     native_views_start..native_views_end,
                 ))
             }
+            PrimitiveKind::Composite => {
+                let composites_start = self.composites_start;
+                let mut composites_end = composites_start + 1;
+                self.composites_iter.next();
+                while self
+                    .composites_iter
+                    .next_if(|composite| (composite.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    composites_end += 1;
+                }
+                self.composites_start = composites_end;
+                Some(PrimitiveBatch::Composites(composites_start..composites_end))
+            }
         }
     }
 }
@@ -997,6 +1082,8 @@ pub enum PrimitiveBatch {
     },
     Surfaces(Range<usize>),
     NativeViews(Range<usize>),
+    /// Indices into [`Scene::composites`].
+    Composites(Range<usize>),
 }
 
 impl PrimitiveBatch {
@@ -1030,6 +1117,7 @@ impl PrimitiveBatch {
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
+            Self::Composites(range) => format!("composites ({})", range.len()),
         }
     }
 }
@@ -1168,6 +1256,12 @@ impl SpriteAnimation {
             base_color: Hsla::default(),
             sprite_index: usize::MAX,
         }
+    }
+
+    /// Contains the sprite with these bounds at any time.
+    fn reach(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        self.transformation
+            .reach(bounds, self.center, self.scale_factor)
     }
 
     /// Converts the animation of an element drawn in `space` to apply to its scaled sprite.
@@ -1328,6 +1422,8 @@ pub struct PaintedPath {
     order: DrawOrder,
     pub(crate) bounds: Bounds<ScaledPixels>,
     tiles: Rc<PathTiles>,
+    /// How far the path has moved since `tiles` was computed.
+    offset: Point<f32>,
     paint: PathPaint,
 }
 
@@ -1354,8 +1450,23 @@ impl PaintedPath {
             order: 0,
             bounds: tiles.painted_bounds(),
             tiles: Rc::new(tiles),
+            offset: Point::default(),
             paint,
         }
+    }
+
+    fn move_by(&mut self, offset: Point<ScaledPixels>) {
+        let Self {
+            bounds,
+            offset: total_offset,
+            paint,
+            order: _,
+            tiles: _,
+        } = self;
+        bounds.origin += offset;
+        *total_offset += offset.map(|offset| offset.0);
+        paint.bounds.origin += offset;
+        paint.content_mask.bounds.origin += offset;
     }
 
     pub fn tile_count(&self) -> usize {
@@ -1372,11 +1483,27 @@ impl PaintedPath {
         let curve_start = curves.len() as u32;
         paints.push(self.paint);
         curves.extend_from_slice(self.tiles.curves());
+        let added_curves = &mut curves[curve_start as usize..];
+        let first_tile = tiles.len();
         tiles.extend(self.tiles.tiles().iter().map(|tile| PathTile {
             paint: paint_index,
             curve_start: curve_start + tile.curve_start,
             ..*tile
         }));
+        if self.offset != Point::default() {
+            let offset = self.offset;
+            for curve in added_curves {
+                curve.p0 += offset;
+                curve.p1 += offset;
+            }
+            for tile in &mut tiles[first_tile..] {
+                tile.top_left += offset;
+                tile.bottom_right += offset;
+                tile.reference += offset;
+                tile.curves_top_left += offset;
+                tile.curves_bottom_right += offset;
+            }
+        }
     }
 }
 

@@ -35,21 +35,22 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
     Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
-    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
-    BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode, CursorStyle, Decorations,
-    DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent, FocusHandle,
-    FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler,
-    InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
-    ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
-    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BlendMode, BorderStyle,
+    Bounds, BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode, CursorStyle,
+    Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent,
+    FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla,
+    InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
+    Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
+    RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId,
+    StrikethroughStyle, Style, SubpixelSprite, Subscription, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -57,7 +58,7 @@ use crate::{
     point,
     prelude::*,
     px, rems,
-    scene::SpriteAnimation,
+    scene::{CompositeStyle, SpriteAnimation},
     size,
     svg_renderer::SvgContent,
     text_system::LineLayoutIndex,
@@ -1023,6 +1024,22 @@ impl Frame {
         }
     }
 
+    fn push_composite(&mut self, style: CompositeStyle) {
+        if self.records.is_at_root() {
+            self.scene.push_composite(style.opacity, style.blend_mode);
+        } else {
+            self.records.push_composite(style);
+        }
+    }
+
+    fn pop_composite(&mut self) {
+        if self.records.is_at_root() {
+            self.scene.pop_composite();
+        } else {
+            self.records.pop_composite();
+        }
+    }
+
     #[inline]
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<crate::scene::Primitive>) {
         if self.records.is_at_root() {
@@ -1338,7 +1355,7 @@ pub struct Window {
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     /// Whether the platform window can show subpixel text, read once per frame because some
     /// platforms borrow or lock the window to answer.
-    can_use_subpixel_rendering: bool,
+    pub(crate) can_use_subpixel_rendering: bool,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
     ///
@@ -1354,6 +1371,8 @@ pub struct Window {
     rendered_entity_stack: Vec<EntityId>,
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
+    /// Whether elements are being drawn as part of one picture, by [`Self::paint_composited`].
+    pub(crate) is_composited: bool,
     pub(crate) element_space: ElementSpace,
     /// The spaces around the scaled elements being prepainted, outermost first.
     pub(crate) outer_spaces: Vec<OuterSpace>,
@@ -2537,6 +2556,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            is_composited: false,
             element_space: ElementSpace::default(),
             outer_spaces: Vec::new(),
             layout_root: None,
@@ -3293,12 +3313,14 @@ impl Window {
     /// painted output without rasterizing the frame. Quad bounds are in scaled pixels and are
     /// not clipped; each quad carries the content mask it will be clipped to when drawn. Quads
     /// whose bounds don't intersect their content mask are culled at paint time and won't appear.
+    /// Neither will quads painted with [`Self::paint_composited`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn painted_quads(&self) -> Vec<Quad> {
         self.rendered_frame.scene.quads.clone()
     }
 
-    /// Returns the underlines in the most recently rendered frame's scene.
+    /// Returns the underlines in the most recently rendered frame's scene, except for those painted
+    /// with [`Self::paint_composited`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn painted_underlines(&self) -> Vec<Underline> {
         self.rendered_frame.scene.underlines.clone()
@@ -5309,6 +5331,73 @@ impl Window {
         result
     }
 
+    /// Paints what `f` paints as one picture, and then draws that with `opacity` and `blend_mode`.
+    ///
+    /// Where parts of it overlap, only the topmost one shows, even if the picture is translucent.
+    /// With [`Styled::opacity`](crate::Styled::opacity), each part would show through the ones
+    /// above it. An element's own opacity applies to the picture too.
+    ///
+    /// The picture is drawn into a texture that is as large as everything in it, so it costs more
+    /// than painting directly. If it is opaque and its blend mode is [`BlendMode::Normal`], it is
+    /// painted directly. Text in it is never antialiased by subpixel.
+    ///
+    /// Native views are neither faded nor blended. What is painted above one is.
+    ///
+    /// To do this to elements, use [`composited`](crate::composited). This method should only be
+    /// called as part of the paint phase of element drawing.
+    pub fn paint_composited<R>(
+        &mut self,
+        opacity: f32,
+        blend_mode: BlendMode,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        let style = self.composite_style(opacity, blend_mode);
+        if let Some(style) = style {
+            self.rendered_frame.push_composite(style);
+        }
+        let result = self.with_composite_style(style, f);
+        if style.is_some() {
+            self.rendered_frame.pop_composite();
+        }
+        result
+    }
+
+    /// Prepaints elements that will be painted with [`Self::paint_composited`].
+    pub(crate) fn prepaint_composited<R>(
+        &mut self,
+        opacity: f32,
+        blend_mode: BlendMode,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_prepaint();
+        self.with_composite_style(self.composite_style(opacity, blend_mode), f)
+    }
+
+    /// How to draw a composite here, or [`None`] if painting it directly looks the same.
+    fn composite_style(&self, opacity: f32, blend_mode: BlendMode) -> Option<CompositeStyle> {
+        let opacity = self.element_opacity * opacity;
+        let is_direct = opacity >= 1. && blend_mode == BlendMode::Normal;
+        (!is_direct).then_some(CompositeStyle {
+            opacity,
+            blend_mode,
+        })
+    }
+
+    fn with_composite_style<R>(
+        &mut self,
+        style: Option<CompositeStyle>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let element_opacity = std::mem::replace(&mut self.element_opacity, 1.);
+        let was_composited = self.is_composited;
+        self.is_composited |= style.is_some();
+        let result = f(self);
+        self.element_opacity = element_opacity;
+        self.is_composited = was_composited;
+        result
+    }
+
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
     /// z-index. Inset shadows are skipped; paint those with [`Self::paint_inset_shadows`]
     /// after the element's background so they layer on top of the fill.
@@ -5681,8 +5770,10 @@ impl Window {
     ) -> PreparedGlyphRun {
         if state.resolved_font != Some((font_id, font_size)) {
             state.resolved_font = Some((font_id, font_size));
-            // Stretching a subpixel image would separate its colors.
+            // Stretching a subpixel image would separate its colors, and it can't be drawn into a
+            // transparent texture, which has only one alpha for all of them.
             state.subpixel_rendering = self.can_use_subpixel_rendering
+                && !self.is_composited
                 && self.stretched_glyph_scale(font_size).is_none()
                 && match self.text_rendering_mode.get() {
                     TextRenderingMode::PlatformDefault => self

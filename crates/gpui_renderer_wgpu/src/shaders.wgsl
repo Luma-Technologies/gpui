@@ -84,7 +84,8 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    // The index of the scene's first quad within the bound data.
+    quad_base: u32,
 }
 
 struct GammaParams {
@@ -583,7 +584,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let clipped = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
     out.position = to_device_position_impl(clipped.position);
-    out.position.z = quad_depth(instance_id);
+    out.position.z = quad_depth(instance_id - globals.quad_base);
 
     out.border_color = hsla_to_rgba(quad.border_color);
     let simple = !is_shaped(quad) && quad.background.tag == 0u;
@@ -988,8 +989,8 @@ struct OpaqueQuadVarying {
 
 @vertex
 fn vs_opaque_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> OpaqueQuadVarying {
-    let quad_id = globals.quad_count - 1u - instance_id;
-    let quad = load_quad(quad_id);
+    let quad_id = globals.quad_count - 1u - (instance_id - globals.quad_base);
+    let quad = load_quad(globals.quad_base + quad_id);
 
     var out = OpaqueQuadVarying();
     if (!is_opaque_rectangle(quad)) {
@@ -1561,6 +1562,39 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     let distance = quad_sdf(input.position.xy, Bounds(input.bounds.xy, input.bounds.zw),
         vec4_to_corners(input.corner_radii));
     return blend_color(color, input.opacity * saturate(0.5 - distance));
+}
+
+// --- composites --- //
+
+struct Composite {
+    bounds: Bounds,
+    opacity: f32,
+    pad: u32,
+}
+
+struct CompositeVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) origin: vec2<f32>,
+    @location(1) @interpolate(flat) opacity: f32,
+}
+
+@vertex
+fn vs_composite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> CompositeVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let composite = load_composite(instance_id);
+
+    var out = CompositeVarying();
+    out.position = to_device_position(unit_vertex, composite.bounds);
+    out.origin = composite.bounds.origin;
+    out.opacity = composite.opacity;
+    return out;
+}
+
+// Always outputs premultiplied colors. The composite is in whole device pixels, so each pixel has
+// its own texel.
+@fragment
+fn fs_composite(input: CompositeVarying) -> @location(0) vec4<f32> {
+    return textureLoad(t_sprite, vec2<i32>(input.position.xy - input.origin), 0) * input.opacity;
 }
 
 // --- surfaces --- //

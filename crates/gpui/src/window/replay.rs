@@ -25,6 +25,7 @@ struct ViewCacheKey {
     space: ElementSpace,
     /// Stored as bits so that a NaN opacity still matches itself.
     opacity_bits: u32,
+    is_composited: bool,
 }
 
 impl Window {
@@ -53,6 +54,7 @@ impl Window {
                     rem_size: window.rem_size(),
                     space: window.element_space,
                     opacity_bits: window.element_opacity().to_bits(),
+                    is_composited: window.is_composited,
                 };
 
                 if let Some(recording) = slot.as_ref()
@@ -118,10 +120,12 @@ impl Window {
                 |recording, window| {
                     let recording = recording.as_mut().unwrap();
                     let opacity_bits = window.element_opacity().to_bits();
+                    let is_composited = window.is_composited;
 
                     // Hover and drag-over styles use the current frame's hit test, which isn't
                     // known until prepaint finishes. Keep the opacity that actually produced the
-                    // output and schedule a correction if replay used a different opacity.
+                    // output and schedule a correction if replay used a different opacity. A
+                    // composited element that becomes opaque is no longer composited either.
                     if let Some(element) = element {
                         let layout_start = window.text_system.layout_index();
                         let accessed_entities = window.record_paint(recording.record, |window| {
@@ -135,6 +139,7 @@ impl Window {
                             layout_start..window.text_system.layout_index(),
                         );
                         recording.cache_key.opacity_bits = opacity_bits;
+                        recording.cache_key.is_composited = is_composited;
                     } else {
                         window.reuse_paint_record(
                             recording.record,
@@ -142,7 +147,9 @@ impl Window {
                             &mut recording.paint_layouts,
                         );
                         window.rebind_reused_outer_groups(recording.record, cx);
-                        if recording.cache_key.opacity_bits != opacity_bits {
+                        if recording.cache_key.opacity_bits != opacity_bits
+                            || recording.cache_key.is_composited != is_composited
+                        {
                             window.request_animation_frame();
                         }
                     }

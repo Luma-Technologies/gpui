@@ -1453,3 +1453,41 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              Composites
+**
+*/
+
+struct Composite {
+    Bounds bounds;
+    float opacity;
+    uint pad;
+};
+
+struct CompositeFragmentInput {
+    float4 position: SV_Position;
+    nointerpolation float2 origin: TEXCOORD0;
+    nointerpolation float opacity: TEXCOORD1;
+};
+
+StructuredBuffer<Composite> composites: register(t1);
+
+CompositeFragmentInput composite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    Composite composite = composites[batch_start_index + instance_id];
+
+    CompositeFragmentInput output;
+    output.position = to_device_position(unit_vertex, composite.bounds);
+    output.origin = composite.bounds.origin;
+    output.opacity = composite.opacity;
+    return output;
+}
+
+// Outputs premultiplied colors, unlike the other shaders. The composite is in whole device pixels,
+// so each pixel has its own texel.
+float4 composite_fragment(CompositeFragmentInput input): SV_Target {
+    int2 texel = int2(input.position.xy - input.origin);
+    return t_sprite.Load(int3(texel, 0)) * input.opacity;
+}

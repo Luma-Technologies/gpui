@@ -1,4 +1,5 @@
 mod composite;
+mod composited;
 mod draw_order;
 mod images;
 mod path_geometry;
@@ -77,6 +78,7 @@ pub fn catalog() -> Vec<SceneSpec> {
         composite::lists_scrolled().with_variants(LIGHT_INTERFACE),
         composite::states().with_variants(LIGHT_INTERFACE),
         scaled::scaled_elements().with_variants(INTERFACE),
+        composited::composited_elements().with_variants(INTERFACE),
         composite::animation_frames().with_variants(ANIMATION),
     ]
 }

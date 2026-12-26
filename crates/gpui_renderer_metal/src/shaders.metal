@@ -1031,6 +1031,33 @@ fragment float4 native_view_fragment(NativeViewVertexOutput input [[stage_in]]) 
   return float4(0.);
 }
 
+struct CompositeFragmentInput {
+  float4 position [[position]];
+  uint composite_id [[flat]];
+};
+
+vertex CompositeFragmentInput composite_vertex(
+    uint vertex_id [[vertex_id]], uint composite_id [[instance_id]],
+    constant CompositeInstance *composites [[buffer(CompositeInputIndex_Composites)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  return CompositeFragmentInput{
+      to_device_position(unit_vertex, composites[composite_id].bounds, viewport_size),
+      composite_id};
+}
+
+// Outputs premultiplied colors, unlike the other shaders. The composite is in whole device pixels,
+// so each pixel has its own texel.
+fragment float4 composite_fragment(
+    CompositeFragmentInput input [[stage_in]],
+    constant CompositeInstance *composites [[buffer(CompositeInputIndex_Composites)]],
+    texture2d<float> texture [[texture(CompositeInputIndex_Texture)]]) {
+  CompositeInstance composite = composites[input.composite_id];
+  float2 origin = float2(composite.bounds.origin.x, composite.bounds.origin.y);
+  return texture.read(uint2(input.position.xy - origin)) * composite.opacity;
+}
+
 float4 hsla_to_rgba(Hsla hsla) {
   float h = hsla.h * 6.0; // Now, it's an angle but scaled in [0, 6) range
   float s = hsla.s;

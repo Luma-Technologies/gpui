@@ -7,11 +7,12 @@ use std::borrow::Cow;
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
-    Corners, DevicePixels, Edges, Hsla, ImageId, LineCap, LineJoin, MonochromeSprite, PaintedPath,
-    PathBuilder, PathStyle, PlatformAtlas, PlatformHeadlessRenderer, Point, PolychromeSprite, Quad,
-    RenderImageParams, RenderSvgParams, ScaledPixels, Scene, SharedString, Size, StrokeOptions,
-    TransformationMatrix, linear_color_stop, linear_gradient, point, px,
+    AtlasKey, AtlasTile, Background, BgraImage, BlendMode, BorderStyle, Bounds, ColorSpace,
+    ContentMask, Corners, DevicePixels, Edges, Hsla, ImageId, LineCap, LineJoin, MonochromeSprite,
+    PaintedPath, PathBuilder, PathStyle, PlatformAtlas, PlatformHeadlessRenderer, Point,
+    PolychromeSprite, Quad, RenderImageParams, RenderSvgParams, ScaledPixels, Scene, Shadow,
+    SharedString, Size, StrokeOptions, TransformationMatrix, Underline, linear_color_stop,
+    linear_gradient, point, px,
 };
 
 /// Channels may differ by this much from the expected value, so the assertions hold across
@@ -258,6 +259,272 @@ fn round_strokes_fade_at_their_edges() -> Result<()> {
     assert_pixel(&image, 28, 48, BLACK);
     assert_pixel(&image, 27, 43, WHITE);
     assert_pixel(&image, 26, 48, WHITE);
+    Ok(())
+}
+
+/// Overlapping primitives of every kind, away from the origin.
+fn insert_every_primitive(scene: &mut Scene, atlas: &dyn PlatformAtlas) -> Result<()> {
+    let bounds = |x: f32, y: f32, width: f32, height: f32| Bounds {
+        origin: point(ScaledPixels(x), ScaledPixels(y)),
+        size: Size {
+            width: ScaledPixels(width),
+            height: ScaledPixels(height),
+        },
+    };
+    let content_mask = ContentMask {
+        bounds: bounds(5., 5., 100., 100.),
+    };
+    scene.insert_primitive(Shadow {
+        order: 0,
+        blur_radius: ScaledPixels(4.),
+        bounds: bounds(4., 4., 64., 64.),
+        corner_radii: Corners::default(),
+        content_mask,
+        color: gpui::black(),
+        shape_bounds: bounds(16., 16., 40., 40.),
+        shape_corner_radii: Corners::all(ScaledPixels(6.)),
+        inset: false.into(),
+        pad: 0,
+    });
+    let mut gradient = solid_quad(20., 20., 50., 30., gpui::blue());
+    gradient.background = linear_gradient(
+        60.,
+        linear_color_stop(gpui::red(), 0.),
+        linear_color_stop(gpui::green(), 1.),
+    );
+    scene.insert_primitive(gradient);
+    scene.insert_primitive(solid_quad(6., 70., 20., 20., gpui::red().opacity(0.5)));
+    // Opaque, so it's drawn before everything else, also what it covers.
+    scene.insert_primitive(solid_quad(8., 74., 30., 24., gpui::yellow()));
+    let mut bordered = solid_quad(50., 14., 40., 40., gpui::white());
+    bordered.background = gpui::pattern_slash(gpui::blue(), 3., 4.);
+    bordered.corner_radii = Corners::all(ScaledPixels(9.));
+    bordered.border_widths = Edges::all(ScaledPixels(3.));
+    bordered.border_style = BorderStyle::Dashed;
+    scene.insert_primitive(bordered);
+    scene.insert_primitive(solid_quad(24., 40., 50., 8., gpui::black().opacity(0.4)));
+
+    let mask = ContentMask {
+        bounds: content_mask.bounds.map(|length| px(length.0)),
+    };
+    let mut path = PathBuilder::fill();
+    path.move_to(point(px(30.), px(60.)));
+    path.line_to(point(px(90.), px(50.)));
+    path.curve_to(point(px(60.), px(95.)), point(px(95.), px(95.)));
+    for step in 1..8 {
+        let x = 60. - step as f32 * 3.7;
+        path.line_to(point(px(x), px(if step % 2 == 0 { 91.3 } else { 72.6 })));
+    }
+    path.close();
+    scene.insert_primitive(PaintedPath::new(
+        path.build()?,
+        1.,
+        mask,
+        linear_gradient(
+            20.,
+            linear_color_stop(gpui::green(), 0.),
+            linear_color_stop(gpui::blue(), 1.),
+        ),
+    ));
+    let points = [(12., 90.), (60., 60.), (30., 60.), (98., 98.)];
+    scene.insert_primitive(round_stroke(5., &points, gpui::red().opacity(0.5))?);
+
+    for (y, wavy) in [(70., false), (80., true)] {
+        scene.insert_primitive(Underline {
+            order: 0,
+            wave_thickness: ScaledPixels(2.),
+            bounds: bounds(40., y, 50., 10.),
+            content_mask,
+            color: gpui::black(),
+            thickness: ScaledPixels(2.),
+            wavy: wavy.into(),
+        });
+    }
+
+    let coverage = (0..64).map(|index| index * 4).collect::<Vec<u8>>();
+    let icon = insert_svg(atlas, "icon", device_size(8, 8), &coverage)?;
+    let center = point(ScaledPixels(80.), ScaledPixels(30.));
+    scene.insert_primitive(MonochromeSprite {
+        order: 0,
+        animation: Default::default(),
+        tile: icon,
+        bounds: bounds(76., 26., 8., 8.),
+        content_mask,
+        color: gpui::red(),
+        transformation: TransformationMatrix::unit()
+            .translate(center)
+            .rotate(gpui::turns(0.1))
+            .scale(Size {
+                width: 2.,
+                height: 3.,
+            })
+            .translate(Point::default() - center),
+    });
+    let pixels = (0..64)
+        .flat_map(|index| bgra([index * 4, 255 - index * 4, 128, 255]))
+        .collect::<Vec<u8>>();
+    let tile = insert_image(atlas, 1, device_size(8, 8), &pixels)?;
+    scene.insert_primitive(PolychromeSprite {
+        order: 0,
+        pad: 0,
+        tile,
+        grayscale: false.into(),
+        opacity: 0.8,
+        bounds: bounds(14., 64., 24., 24.),
+        content_mask,
+        corner_radii: Corners::all(ScaledPixels(4.)),
+    });
+    Ok(())
+}
+
+#[test]
+fn composites_draw_the_same_as_their_contents() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let mut images = Vec::new();
+    // In the scene itself, in a composite, and in a composite in a composite.
+    for depth in 0..3 {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 112., 112., gpui::white()));
+        for _ in 0..depth {
+            scene.push_composite(1., BlendMode::Normal);
+        }
+        insert_every_primitive(&mut scene, atlas.as_ref())?;
+        for _ in 0..depth {
+            scene.pop_composite();
+        }
+        scene.finish();
+        images.push(renderer.render_scene_to_image(&scene, device_size(112, 112))?);
+    }
+    let [direct, composited, nested] = images.as_slice() else {
+        unreachable!();
+    };
+    for y in 0..112 {
+        for x in 0..112 {
+            let expected = rgba_pixel(direct, x, y);
+            assert_pixel(composited, x, y, expected);
+            assert_pixel(nested, x, y, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn composites_fade_as_one_picture() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    // Covered, which the depth test takes care of.
+    scene.insert_primitive(solid_quad(0., 0., 8., 8., gpui::black().opacity(0.5)));
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    scene.push_composite(0.5, BlendMode::Normal);
+    scene.insert_primitive(solid_quad(10., 10., 20., 20., gpui::red()));
+    scene.insert_primitive(solid_quad(20., 20., 20., 20., gpui::blue()));
+    scene.push_composite(0.5, BlendMode::Normal);
+    scene.insert_primitive(solid_quad(50., 50., 10., 10., gpui::black()));
+    scene.pop_composite();
+    scene.pop_composite();
+    // Not visible.
+    scene.push_composite(0., BlendMode::Normal);
+    scene.insert_primitive(solid_quad(0., 0., 8., 8., gpui::black()));
+    scene.pop_composite();
+    // Covers part of the composite, and is itself drawn before it by the depth test.
+    scene.insert_primitive(solid_quad(34., 34., 20., 4., gpui::green()));
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    for (x, y, color) in [
+        (4, 4, WHITE),
+        (9, 15, WHITE),
+        (10, 15, [255, 128, 128, 255]),
+        // Red doesn't show through blue.
+        (25, 25, [128, 128, 255, 255]),
+        (39, 39, [128, 128, 255, 255]),
+        (40, 39, WHITE),
+        (36, 36, [0, 128, 0, 255]),
+        (55, 55, [191, 191, 191, 255]),
+    ] {
+        assert_pixel(&image, x, y, color);
+    }
+    Ok(())
+}
+
+#[test]
+fn composites_multiply_what_is_behind_them() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let color = |rgb: u32| -> Hsla { gpui::rgb(rgb).into() };
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    scene.insert_primitive(solid_quad(0., 0., 64., 16., color(0x4080c0)));
+    scene.insert_primitive(solid_quad(0., 16., 64., 16., gpui::black()));
+    scene.push_composite(1., BlendMode::Multiply);
+    // Overlapping parts are only multiplied once.
+    scene.insert_primitive(solid_quad(0., 0., 32., 64., color(0xff8040)));
+    scene.insert_primitive(solid_quad(8., 0., 8., 64., color(0xff8040)));
+    scene.pop_composite();
+    scene.push_composite(0.5, BlendMode::Multiply);
+    scene.insert_primitive(solid_quad(32., 0., 32., 64., color(0xff8040)));
+    scene.pop_composite();
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    for x in [4, 12, 28] {
+        assert_pixel(&image, x, 8, [64, 64, 48, 255]);
+        assert_pixel(&image, x, 24, BLACK);
+        assert_pixel(&image, x, 48, [255, 128, 64, 255]);
+    }
+    // Halfway between the background and the product.
+    assert_pixel(&image, 48, 8, [64, 96, 120, 255]);
+    assert_pixel(&image, 48, 24, BLACK);
+    assert_pixel(&image, 48, 48, [255, 192, 160, 255]);
+
+    // In a composite, there can be nothing or something translucent behind it.
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    scene.push_composite(1., BlendMode::Normal);
+    scene.insert_primitive(solid_quad(0., 0., 32., 64., color(0x4080c0).opacity(0.5)));
+    scene.push_composite(1., BlendMode::Multiply);
+    scene.insert_primitive(solid_quad(0., 0., 64., 32., color(0xff8040)));
+    scene.pop_composite();
+    scene.pop_composite();
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    // Halfway between the color on its own and the product.
+    assert_pixel(&image, 16, 16, [160, 96, 56, 255]);
+    assert_pixel(&image, 48, 16, [255, 128, 64, 255]);
+    assert_pixel(&image, 16, 48, [160, 192, 224, 255]);
+    assert_pixel(&image, 48, 48, WHITE);
+    Ok(())
+}
+
+#[test]
+fn composites_of_changing_sizes_are_redrawn() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    for (index, length) in [100., 40., 41., 130., 40.].into_iter().enumerate() {
+        let color = if index % 2 == 0 {
+            gpui::red()
+        } else {
+            gpui::blue()
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 140., 140., gpui::white()));
+        // Three that need textures of the same size at once.
+        for (x, y, color) in [(5., 5., color), (7., 9., gpui::green()), (9., 13., color)] {
+            scene.push_composite(1., BlendMode::Normal);
+            scene.insert_primitive(solid_quad(x, y, length, 2., color));
+            scene.insert_primitive(solid_quad(x, y, 2., length / 2., color));
+            scene.pop_composite();
+        }
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(140, 140))?;
+        let color = if index % 2 == 0 { RED } else { BLUE };
+        let end = length as usize;
+        assert_pixel(&image, 5 + end - 1, 5, color);
+        assert_pixel(&image, 5 + end, 5, WHITE);
+        assert_pixel(&image, 7 + end - 1, 9, [0, 128, 0, 255]);
+        assert_pixel(&image, 7 + end, 9, WHITE);
+        assert_pixel(&image, 9 + end - 1, 13, color);
+        // Nothing is left of the previous frame.
+        assert_pixel(&image, 30, 18, WHITE);
+        assert_pixel(&image, 11 + end / 4, 13 + end / 4, WHITE);
+    }
     Ok(())
 }
 

@@ -284,3 +284,12 @@ fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
         read_corners(&cursor),
     );
 }
+
+fn load_composite(instance_id: u32) -> Composite {
+    var cursor = instance_cursor(instance_id * 6u);
+    return Composite(
+        read_bounds(&cursor),
+        read_f32(&cursor),
+        read_word(&cursor),
+    );
+}

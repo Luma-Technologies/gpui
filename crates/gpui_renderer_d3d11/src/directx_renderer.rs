@@ -10,9 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, BlendMode, Bounds, CompositeTargets, DevicePixels, GpuSpecs, MonochromeSprite,
+    PaintComposite, PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas,
+    PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite,
+    Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -28,23 +29,24 @@ use windows::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
-                D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
-                D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND, D3D11_BLEND_DESC, D3D11_BLEND_DEST_COLOR,
+                D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC1_COLOR,
+                D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR,
+                D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH,
+                D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
                 D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
                 D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
                 D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID,
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
-                D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
-                D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
-                D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
-                ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
-                ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
-                ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
-                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
-                ID3DUserDefinedAnnotation,
+                D3D11_RASTERIZER_DESC, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+                D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC, D3D11_STENCIL_OP_KEEP,
+                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
+                ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
+                ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RasterizerState,
+                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+                ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
             },
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -104,6 +106,7 @@ pub struct D3D11Renderer {
     target: RenderTargetKind,
     atlas: Rc<DirectXAtlas>,
     resources: Option<DirectXResources>,
+    composite_targets: CompositeTargets<CompositeTarget>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
@@ -148,6 +151,21 @@ struct DirectXResources {
     viewport: D3D11_VIEWPORT,
 }
 
+/// What a scene is drawn into.
+struct DrawTarget {
+    render_target_view: Option<ID3D11RenderTargetView>,
+    depth_stencil_view: Option<ID3D11DepthStencilView>,
+    viewport: D3D11_VIEWPORT,
+}
+
+/// The textures that a composite is drawn into before it is drawn into its scene.
+#[derive(Clone)]
+struct CompositeTarget {
+    render_target_view: Option<ID3D11RenderTargetView>,
+    depth_stencil_view: Option<ID3D11DepthStencilView>,
+    shader_resource_view: Option<ID3D11ShaderResourceView>,
+}
+
 struct DirectXRenderPipelines {
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
@@ -159,6 +177,16 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    composite_pipeline: PipelineState<CompositeInstance>,
+    /// See `create_multiply_blend_states`.
+    multiply_blend_states: [ID3D11BlendState; 2],
+}
+
+#[repr(C)]
+struct CompositeInstance {
+    bounds: Bounds<ScaledPixels>,
+    opacity: f32,
+    pad: u32,
 }
 
 struct DirectXGlobalElements {
@@ -294,6 +322,7 @@ impl D3D11Renderer {
             atlas,
             devices: Some(devices),
             resources: Some(resources),
+            composite_targets: CompositeTargets::default(),
             globals,
             pipelines,
             direct_composition,
@@ -340,8 +369,12 @@ impl D3D11Renderer {
         self.resources.as_ref()?.render_target.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
-        let resources = self.resources.as_ref().expect("resources missing");
+    fn pre_draw(
+        &self,
+        target: &DrawTarget,
+        clear_color: &[f32; 4],
+        depth_scale: f32,
+    ) -> Result<()> {
         let device_context = &self
             .devices
             .as_ref()
@@ -358,7 +391,7 @@ impl D3D11Renderer {
             self.globals.global_params_buffer.as_ref().unwrap(),
             &[GlobalParams {
                 gamma_ratios,
-                viewport_size: [resources.viewport.Width, resources.viewport.Height],
+                viewport_size: [target.viewport.Width, target.viewport.Height],
                 grayscale_enhanced_contrast,
                 subpixel_enhanced_contrast,
                 is_bgr: is_bgr as u32,
@@ -368,14 +401,14 @@ impl D3D11Renderer {
         )?;
         unsafe {
             device_context.ClearRenderTargetView(
-                resources
+                target
                     .render_target_view
                     .as_ref()
                     .context("missing render target view")?,
                 clear_color,
             );
             device_context.ClearDepthStencilView(
-                resources
+                target
                     .depth_stencil_view
                     .as_ref()
                     .context("missing depth stencil view")?,
@@ -384,11 +417,11 @@ impl D3D11Renderer {
                 0,
             );
             device_context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.render_target_view)),
-                resources.depth_stencil_view.as_ref(),
+                Some(slice::from_ref(&target.render_target_view)),
+                target.depth_stencil_view.as_ref(),
             );
             device_context.RSSetState(&self.globals.rasterizer);
-            device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+            device_context.RSSetViewports(Some(slice::from_ref(&target.viewport)));
             device_context
                 .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
             device_context
@@ -399,9 +432,9 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn discard_depth_buffer(&self) -> Option<()> {
+    fn discard_depth_buffer(&self, target: &DrawTarget) -> Option<()> {
         let context1 = self.devices.as_ref()?.device_context1.as_ref()?;
-        let depth_stencil_view = self.resources.as_ref()?.depth_stencil_view.as_ref()?;
+        let depth_stencil_view = target.depth_stencil_view.as_ref()?;
         unsafe { context1.DiscardView(depth_stencil_view) };
         Some(())
     }
@@ -439,6 +472,7 @@ impl D3D11Renderer {
         }
 
         self.resources.take();
+        self.composite_targets.clear();
         self.direct_composition.take();
         self.devices.take();
 
@@ -500,18 +534,60 @@ impl D3D11Renderer {
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
-        let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(&clear_color, depth_scale)?;
-        self.upload_scene_buffers(scene)?;
-
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let target = DrawTarget {
+            render_target_view: resources.render_target_view.clone(),
+            depth_stencil_view: resources.depth_stencil_view.clone(),
+            viewport: resources.viewport,
+        };
         let annotation = self
             .devices
             .as_ref()
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
+        let result = self.draw_scene(scene, &target, &clear_color, annotation.as_ref());
+        self.composite_targets.finish_frame();
+        result
+    }
+
+    /// Draws what the scene composites into textures first, then the scene itself.
+    fn draw_scene(
+        &mut self,
+        scene: &Scene,
+        target: &DrawTarget,
+        clear_color: &[f32; 4],
+        annotation: Option<&ID3DUserDefinedAnnotation>,
+    ) -> Result<()> {
+        let mut composite_targets = Vec::with_capacity(scene.composites.len());
+        for composite in &scene.composites {
+            let device = &self.devices.as_ref().context("devices missing")?.device;
+            let (size, composite_target) = self.composite_targets.acquire(
+                composite,
+                D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as i32,
+                |size| create_composite_target(device, size),
+            )?;
+            let _annotation = annotation
+                .map(|annotation| Annotation::new(annotation, HSTRING::from("composite")));
+            self.draw_scene(
+                scene.composited_scene(composite),
+                &DrawTarget {
+                    render_target_view: composite_target.render_target_view,
+                    depth_stencil_view: composite_target.depth_stencil_view,
+                    viewport: full_viewport(size.width.0 as f32, size.height.0 as f32),
+                },
+                &[0.0; 4],
+                annotation,
+            )?;
+            composite_targets.push(composite_target.shader_resource_view);
+        }
+
+        let depth_scale = quad_depth_scale(scene.quads.len());
+        self.pre_draw(target, clear_color, depth_scale)?;
+        self.upload_scene_buffers(scene)?;
+
         if !scene.quads.is_empty() {
-            let _annotation = annotation.as_ref().map(|annotation| {
+            let _annotation = annotation.map(|annotation| {
                 Annotation::new(
                     annotation,
                     HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
@@ -524,16 +600,15 @@ impl D3D11Renderer {
         let mut path_tile_cursor = 0;
         for batch in scene.batches() {
             let _annotation = annotation
-                .as_ref()
                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
 
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
             if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                self.set_viewport_depth_range(0.0, 1.0)?;
+                self.set_viewport_depth_range(target, 0.0, 1.0)?;
             } else {
                 let depth = quad_depth(quad_cursor, depth_scale);
-                self.set_viewport_depth_range(depth, depth)?;
+                self.set_viewport_depth_range(target, depth, depth)?;
             }
 
             match batch {
@@ -563,11 +638,16 @@ impl D3D11Renderer {
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
+                PrimitiveBatch::Composites(range) => self.draw_composites(
+                    &scene.composites[range.clone()],
+                    &composite_targets[range.clone()],
+                    range.start,
+                ),
             }
             .with_context(|| {
                 format!(
                     "scene too large:\
-                    {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
+                    {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces, {} composites",
                     scene.paths.len(),
                     scene.shadows.len(),
                     scene.quads.len(),
@@ -576,10 +656,11 @@ impl D3D11Renderer {
                     scene.subpixel_sprites.len(),
                     scene.polychrome_sprites.len(),
                     scene.surfaces.len(),
+                    scene.composites.len(),
                 )
             })?;
         }
-        self.discard_depth_buffer();
+        self.discard_depth_buffer(target);
         Ok(())
     }
 
@@ -668,14 +749,18 @@ impl D3D11Renderer {
         }
     }
 
-    fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
+    fn set_viewport_depth_range(
+        &self,
+        target: &DrawTarget,
+        minimum_depth: f32,
+        maximum_depth: f32,
+    ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
         // Equal endpoints collapse every shader depth to the same value.
         let viewport = D3D11_VIEWPORT {
             MinDepth: minimum_depth,
             MaxDepth: maximum_depth,
-            ..resources.viewport
+            ..target.viewport
         };
         unsafe {
             devices
@@ -837,6 +922,23 @@ impl D3D11Renderer {
             )?;
         }
 
+        if !scene.composites.is_empty() {
+            let composites = scene
+                .composites
+                .iter()
+                .map(|composite| CompositeInstance {
+                    bounds: composite.content_mask.bounds,
+                    opacity: composite.opacity,
+                    pad: 0,
+                })
+                .collect::<Vec<_>>();
+            self.pipelines.composite_pipeline.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &composites,
+            )?;
+        }
+
         Ok(())
     }
 
@@ -980,6 +1082,37 @@ impl D3D11Renderer {
             start as u32,
             len as u32,
         )
+    }
+
+    fn draw_composites(
+        &self,
+        composites: &[PaintComposite],
+        textures: &[Option<ID3D11ShaderResourceView>],
+        first_composite: usize,
+    ) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let pipeline = &self.pipelines.composite_pipeline;
+        for (index, (composite, texture)) in composites.iter().zip(textures).enumerate() {
+            let blend_states = match composite.blend_mode {
+                BlendMode::Normal => slice::from_ref(&pipeline.blend_state),
+                BlendMode::Multiply => &self.pipelines.multiply_blend_states,
+            };
+            for blend_state in blend_states {
+                pipeline.draw_range_with_texture_and_blend_state(
+                    &devices.device_context,
+                    slice::from_ref(texture),
+                    self.globals
+                        .batch_params_buffer
+                        .as_ref()
+                        .context("batch params buffer missing")?,
+                    slice::from_ref(&self.globals.sampler),
+                    blend_state,
+                    (first_composite + index) as u32,
+                    1,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
@@ -1155,6 +1288,18 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device)?,
         )?;
+        let composite_pipeline = PipelineState::new(
+            device,
+            "composite_pipeline",
+            ShaderModule::Composite,
+            4,
+            create_blend_state_with(
+                device,
+                [D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA],
+                D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            )?,
+        )?;
+        let multiply_blend_states = create_multiply_blend_states(device)?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
         Ok(Self {
@@ -1168,6 +1313,8 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            composite_pipeline,
+            multiply_blend_states,
         })
     }
 }
@@ -1377,6 +1524,27 @@ impl<T> PipelineState<T> {
         first_instance: u32,
         instance_count: u32,
     ) -> Result<()> {
+        self.draw_range_with_texture_and_blend_state(
+            device_context,
+            texture,
+            batch_params_buffer,
+            sampler,
+            &self.blend_state,
+            first_instance,
+            instance_count,
+        )
+    }
+
+    fn draw_range_with_texture_and_blend_state(
+        &self,
+        device_context: &ID3D11DeviceContext,
+        texture: &[Option<ID3D11ShaderResourceView>],
+        batch_params_buffer: &ID3D11Buffer,
+        sampler: &[Option<ID3D11SamplerState>],
+        blend_state: &ID3D11BlendState,
+        first_instance: u32,
+        instance_count: u32,
+    ) -> Result<()> {
         self.ensure_range(first_instance, instance_count)?;
         update_batch_start(device_context, batch_params_buffer, first_instance)?;
         set_pipeline_state(
@@ -1385,7 +1553,7 @@ impl<T> PipelineState<T> {
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             &self.vertex,
             &self.fragment,
-            &self.blend_state,
+            blend_state,
             &self.depth_stencil_state,
         );
         unsafe {
@@ -1611,44 +1779,86 @@ fn create_render_target_and_its_view(
 ) -> Result<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)> {
     let render_target: ID3D11Texture2D = match swap_chain {
         Some(swap_chain) => unsafe { swap_chain.GetBuffer(0) }?,
-        None => {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: RENDER_TARGET_FORMAT,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut texture = None;
-            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
-            texture.context("creating offscreen render target")?
-        }
+        None => create_color_texture(device, width, height, D3D11_BIND_RENDER_TARGET.0 as u32)?,
     };
-    let mut render_target_view = None;
-    unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
+    let render_target_view = create_render_target_view(device, &render_target)?;
     Ok((render_target, render_target_view))
 }
 
-#[inline]
-fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -> D3D11_VIEWPORT {
-    let viewport = [D3D11_VIEWPORT {
+fn create_composite_target(
+    device: &ID3D11Device,
+    size: Size<DevicePixels>,
+) -> Result<CompositeTarget> {
+    let width = size.width.0 as u32;
+    let height = size.height.0 as u32;
+    let bind_flags = D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0;
+    let texture = create_color_texture(device, width, height, bind_flags as u32)?;
+    let mut shader_resource_view = None;
+    // SAFETY: the texture belongs to this device, and the output slot is valid during the call.
+    unsafe {
+        device.CreateShaderResourceView(&texture, None, Some(&mut shader_resource_view))?;
+    }
+    let (_, depth_stencil_view) = create_depth_stencil_texture_and_view(device, width, height)?;
+    Ok(CompositeTarget {
+        render_target_view: create_render_target_view(device, &texture)?,
+        depth_stencil_view,
+        shader_resource_view,
+    })
+}
+
+fn create_color_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    bind_flags: u32,
+) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: RENDER_TARGET_FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: bind_flags,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    // SAFETY: the descriptor and output slot are valid for the duration of the call.
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+    texture.context("creating offscreen render target")
+}
+
+fn create_render_target_view(
+    device: &ID3D11Device,
+    texture: &ID3D11Texture2D,
+) -> Result<Option<ID3D11RenderTargetView>> {
+    let mut view = None;
+    // SAFETY: the texture belongs to this device, and the output slot is valid during the call.
+    unsafe { device.CreateRenderTargetView(texture, None, Some(&mut view))? };
+    Ok(view)
+}
+
+fn full_viewport(width: f32, height: f32) -> D3D11_VIEWPORT {
+    D3D11_VIEWPORT {
         TopLeftX: 0.0,
         TopLeftY: 0.0,
         Width: width,
         Height: height,
         MinDepth: 0.0,
         MaxDepth: 1.0,
-    }];
-    unsafe { device_context.RSSetViewports(Some(&viewport)) };
-    viewport[0]
+    }
+}
+
+#[inline]
+fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -> D3D11_VIEWPORT {
+    let viewport = full_viewport(width, height);
+    unsafe { device_context.RSSetViewports(Some(slice::from_ref(&viewport))) };
+    viewport
 }
 
 #[inline]
@@ -1719,6 +1929,53 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
         device.CreateBlendState(&desc, Some(&mut state))?;
         Ok(state.unwrap())
     }
+}
+
+/// Mixes with the color of the target by `color_factors`, which are for the source and the target.
+/// The source has premultiplied alpha, which is always added up like for [`BlendMode::Normal`].
+fn create_blend_state_with(
+    device: &ID3D11Device,
+    color_factors: [D3D11_BLEND; 2],
+    write_mask: u8,
+) -> Result<ID3D11BlendState> {
+    let [source, target] = color_factors;
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = source;
+    desc.RenderTarget[0].DestBlend = target;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = write_mask;
+    let mut state = None;
+    // SAFETY: the descriptor and output slot are valid for the duration of the call.
+    unsafe { device.CreateBlendState(&desc, Some(&mut state))? };
+    state.context("creating a blend state returned no state")
+}
+
+/// Multiplying `source` with `target`, both premultiplied, gives
+///
+/// ```text
+/// source * target
+///     + target * (1 - source.a)
+///     + source * (1 - target.a)
+/// ```
+///
+/// Drawing with the first of these adds up the first two terms. It has to leave the alpha alone,
+/// because the second one needs it to add the last term. That one has no effect on an opaque
+/// target.
+fn create_multiply_blend_states(device: &ID3D11Device) -> Result<[ID3D11BlendState; 2]> {
+    let all = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    let color = all & !D3D11_COLOR_WRITE_ENABLE_ALPHA.0 as u8;
+    Ok([
+        create_blend_state_with(
+            device,
+            [D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA],
+            color,
+        )?,
+        create_blend_state_with(device, [D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_ONE], all)?,
+    ])
 }
 
 #[inline]
@@ -1932,6 +2189,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        Composite,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1976,6 +2234,8 @@ pub(crate) mod shader_resources {
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
             }
+            (ShaderModule::Composite, ShaderStage::Vertex) => compiled_shader!("composite_vs"),
+            (ShaderModule::Composite, ShaderStage::Fragment) => compiled_shader!("composite_ps"),
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
         anyhow::ensure!(

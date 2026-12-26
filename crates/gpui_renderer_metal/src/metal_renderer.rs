@@ -1,11 +1,12 @@
-use crate::metal_atlas::MetalAtlas;
+use crate::metal_atlas::{MAX_TEXTURE_SIZE, MetalAtlas};
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, BlendMode, Bounds, CompositeTargets, ContentMask, DevicePixels, PaintComposite,
+    PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth,
+    quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -21,13 +22,13 @@ use objc2_metal::MTLCommandBufferStatus;
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
-    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
-    MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
+    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLColorWriteMask,
+    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction,
+    MTLCreateSystemDefaultDevice, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
+    MTLDrawable, MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(test, feature = "headless-renderer"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
@@ -137,9 +138,12 @@ pub struct MetalRenderer {
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    composites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    multiply_pipeline_states: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 2],
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    composite_targets: CompositeTargets<CompositeTarget>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
@@ -147,6 +151,21 @@ pub struct MetalRenderer {
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "headless-renderer"))]
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+}
+
+/// The textures that a composite is drawn into before it is drawn into its scene.
+#[derive(Clone)]
+struct CompositeTarget {
+    color: Retained<ProtocolObject<dyn MTLTexture>>,
+    depth: Retained<ProtocolObject<dyn MTLTexture>>,
+}
+
+/// What drawing the scenes of one frame adds to.
+struct FrameEncoder {
+    command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    instances: InstanceBufferWriter,
+    /// Kept until the GPU has read them.
+    surface_textures: Vec<CFRetained<CVMetalTexture>>,
 }
 
 impl MetalRenderer {
@@ -281,8 +300,7 @@ impl MetalRenderer {
             "path_tiles",
             "path_tile_vertex",
             "path_tile_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(Blending::STRAIGHT_ALPHA),
         )?;
         let shadows_pipeline_state = build_pipeline_state(
             &device,
@@ -290,8 +308,7 @@ impl MetalRenderer {
             "shadows",
             "shadow_vertex",
             "shadow_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(Blending::STRAIGHT_ALPHA),
         )?;
         let quads_pipeline_state = build_pipeline_state(
             &device,
@@ -299,8 +316,7 @@ impl MetalRenderer {
             "quads",
             "quad_vertex",
             "quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(Blending::STRAIGHT_ALPHA),
         )?;
         let opaque_quads_pipeline_state = build_pipeline_state(
             &device,
@@ -308,8 +324,7 @@ impl MetalRenderer {
             "opaque_quads",
             "opaque_quad_vertex",
             "opaque_quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            false,
+            None,
         )?;
         let underlines_pipeline_state = build_pipeline_state(
             &device,
@@ -317,8 +332,7 @@ impl MetalRenderer {
             "underlines",
             "underline_vertex",
             "underline_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(Blending::STRAIGHT_ALPHA),
         )?;
         let monochrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -326,8 +340,7 @@ impl MetalRenderer {
             "monochrome_sprites",
             "monochrome_sprite_vertex",
             "monochrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(Blending::STRAIGHT_ALPHA),
         )?;
         let polychrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -335,8 +348,7 @@ impl MetalRenderer {
             "polychrome_sprites",
             "polychrome_sprite_vertex",
             "polychrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(Blending::STRAIGHT_ALPHA),
         )?;
         let surfaces_pipeline_state = build_pipeline_state(
             &device,
@@ -344,8 +356,7 @@ impl MetalRenderer {
             "surfaces",
             "surface_vertex",
             "surface_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(Blending::STRAIGHT_ALPHA),
         )?;
         // Blending is off so that the transparent output replaces what was drawn beneath it.
         let native_views_pipeline_state = build_pipeline_state(
@@ -354,9 +365,25 @@ impl MetalRenderer {
             "native_views",
             "native_view_vertex",
             "native_view_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            false,
+            None,
         )?;
+        let composite_pipeline_state = |label, blending| {
+            build_pipeline_state(
+                &device,
+                &library,
+                label,
+                "composite_vertex",
+                "composite_fragment",
+                Some(blending),
+            )
+        };
+        let composites_pipeline_state =
+            composite_pipeline_state("composites", Blending::PREMULTIPLIED_ALPHA)?;
+        let [multiplied, unmultiplied] = Blending::MULTIPLY;
+        let multiply_pipeline_states = [
+            composite_pipeline_state("multiplied_composites", multiplied)?,
+            composite_pipeline_state("unmultiplied_composites", unmultiplied)?,
+        ];
 
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
@@ -395,9 +422,12 @@ impl MetalRenderer {
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             native_views_pipeline_state,
+            composites_pipeline_state,
+            multiply_pipeline_states,
             depth_write_state,
             depth_test_state,
             depth_texture: None,
+            composite_targets: CompositeTargets::default(),
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -543,35 +573,40 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        let mut writer = InstanceBufferWriter::new(
-            &self.device,
-            &self.instance_buffer_pool,
-            self.is_unified_memory,
-        )?;
-        let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
-            format!(
-                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
-                scene.paths.len(),
-                scene.shadows.len(),
-                scene.quads.len(),
-                scene.underlines.len(),
-                scene.monochrome_sprites.len(),
-                scene.polychrome_sprites.len(),
-                scene.surfaces.len(),
-            )
-        })?;
-        let mut surface_textures = Vec::new();
-        let command_buffer = self.draw_primitives_to_texture(
+        let command_buffer = self
+            .command_queue
+            .commandBuffer()
+            .context("creating command buffer")?;
+        let mut frame = FrameEncoder {
+            command_buffer: command_buffer.clone(),
+            instances: InstanceBufferWriter::new(
+                &self.device,
+                &self.instance_buffer_pool,
+                self.is_unified_memory,
+            )?,
+            surface_textures: Vec::new(),
+        };
+        let depth_texture = self.depth_texture_matching(texture)?;
+        let clear_alpha = if self.opaque { 1. } else { 0. };
+        let result = self.draw_scene_to_texture(
             scene,
-            &instance_bindings,
+            &mut frame,
             texture,
+            &depth_texture,
             viewport_size,
-            &mut surface_textures,
-        )?;
+            clear_alpha,
+        );
+        self.composite_targets.finish_frame();
+        result?;
 
+        let FrameEncoder {
+            command_buffer: _,
+            instances,
+            surface_textures,
+        } = frame;
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let atlas_frame = self.sprite_atlas.begin_frame();
-        let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
+        let frame_resources = Cell::new(Some((instances.finish(), surface_textures, atlas_frame)));
         let block = RcBlock::new(
             move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 if let Some((instance_buffer, _surface_textures, atlas_frame)) =
@@ -724,31 +759,59 @@ impl MetalRenderer {
         })
     }
 
-    fn draw_primitives_to_texture(
+    /// Draws what the scene composites into textures first, then the scene itself.
+    fn draw_scene_to_texture(
         &mut self,
         scene: &Scene,
-        instance_bindings: &InstanceBindings,
+        frame: &mut FrameEncoder,
         texture: &ProtocolObject<dyn MTLTexture>,
+        depth_texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
-        surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        let command_queue = self.command_queue.clone();
-        let command_buffer = command_queue
-            .commandBuffer()
-            .context("creating command buffer")?;
-        let alpha = if self.opaque { 1. } else { 0. };
-        let depth_texture = self.depth_texture_matching(texture)?;
+        clear_alpha: f64,
+    ) -> Result<()> {
+        let mut composited_textures = Vec::with_capacity(scene.composites.len());
+        for composite in &scene.composites {
+            let (device, is_apple_gpu) = (&self.device, self.is_apple_gpu);
+            let (size, target) =
+                self.composite_targets
+                    .acquire(composite, MAX_TEXTURE_SIZE.width.0, |size| {
+                        CompositeTarget::new(device, is_apple_gpu, size)
+                    })?;
+            self.draw_scene_to_texture(
+                scene.composited_scene(composite),
+                frame,
+                &target.color,
+                &target.depth,
+                size,
+                0.,
+            )?;
+            composited_textures.push(target.color);
+        }
 
+        let instance_bindings =
+            &write_instances(scene, &mut frame.instances).with_context(|| {
+                format!(
+                    "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces, {} composites",
+                    scene.paths.len(),
+                    scene.shadows.len(),
+                    scene.quads.len(),
+                    scene.underlines.len(),
+                    scene.monochrome_sprites.len(),
+                    scene.polychrome_sprites.len(),
+                    scene.surfaces.len(),
+                    scene.composites.len(),
+                )
+            })?;
         let command_encoder = new_command_encoder_for_texture(
-            &command_buffer,
+            &frame.command_buffer,
             texture,
-            &depth_texture,
+            depth_texture,
             viewport_size,
             MTLClearColor {
                 red: 0.,
                 green: 0.,
                 blue: 0.,
-                alpha,
+                alpha: clear_alpha,
             },
         )?;
         let depth_scale = quad_depth_scale(scene.quads.len());
@@ -833,7 +896,7 @@ impl MetalRenderer {
                         range.start,
                         instance_bindings,
                         &command_encoder,
-                        surface_textures,
+                        &mut frame.surface_textures,
                     ) {
                         command_encoder.endEncoding();
                         return Err(error);
@@ -842,13 +905,20 @@ impl MetalRenderer {
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
+                PrimitiveBatch::Composites(range) => self.draw_composites(
+                    &scene.composites[range.clone()],
+                    &composited_textures[range.clone()],
+                    range.start,
+                    instance_bindings,
+                    &command_encoder,
+                ),
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
         }
 
         command_encoder.endEncoding();
 
-        Ok(command_buffer)
+        Ok(())
     }
 
     fn depth_texture_matching(
@@ -861,25 +931,12 @@ impl MetalRenderer {
         {
             return Ok(depth_texture.clone());
         }
-        let descriptor = MTLTextureDescriptor::new();
-        // SAFETY: The size is the size of an existing render target, which the device supports.
-        unsafe {
-            descriptor.setWidth(target.width());
-            descriptor.setHeight(target.height());
-        }
-        descriptor.setPixelFormat(MTLPixelFormat::Depth32Float);
-        descriptor.setUsage(MTLTextureUsage::RenderTarget);
-        // The depth buffer never leaves its render pass, so Apple GPUs can keep
-        // it in tile memory without allocating any backing store.
-        descriptor.setStorageMode(if self.is_apple_gpu {
-            MTLStorageMode::Memoryless
-        } else {
-            MTLStorageMode::Private
-        });
-        let depth_texture = self
-            .device
-            .newTextureWithDescriptor(&descriptor)
-            .context("allocating depth texture")?;
+        let depth_texture = new_depth_texture(
+            &self.device,
+            self.is_apple_gpu,
+            target.width(),
+            target.height(),
+        )?;
         self.depth_texture = Some(depth_texture.clone());
         Ok(depth_texture)
     }
@@ -946,6 +1003,57 @@ impl MetalRenderer {
                 native_views.len(),
                 native_views.start,
             );
+        }
+    }
+
+    fn draw_composites(
+        &self,
+        composites: &[PaintComposite],
+        textures: &[Retained<ProtocolObject<dyn MTLTexture>>],
+        first_composite: usize,
+        instance_bindings: &InstanceBindings,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        // SAFETY: The composite instances match the shader layout and slots.
+        // Metal retains the buffer, and writer.finish publishes its writes.
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.composites.buffer),
+                instance_bindings.composites.offset,
+                CompositeInputIndex::Composites as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.composites.buffer),
+                instance_bindings.composites.offset,
+                CompositeInputIndex::Composites as usize,
+            );
+        }
+        for (index, (composite, texture)) in composites.iter().zip(textures).enumerate() {
+            let pipeline_states = match composite.blend_mode {
+                BlendMode::Normal => slice::from_ref(&self.composites_pipeline_state),
+                BlendMode::Multiply => &self.multiply_pipeline_states,
+            };
+            // SAFETY: The texture matches the shader slot, and Metal retains it.
+            unsafe {
+                command_encoder.setFragmentTexture_atIndex(
+                    Some(texture),
+                    CompositeInputIndex::Texture as usize,
+                );
+            }
+            for pipeline_state in pipeline_states {
+                command_encoder.setRenderPipelineState(pipeline_state);
+                // SAFETY: This draws one instance within the uploaded scene's composite range.
+                unsafe {
+                    command_encoder
+                        .drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            MTLPrimitiveType::TriangleStrip,
+                            0,
+                            4,
+                            1,
+                            first_composite + index,
+                        );
+                }
+            }
         }
     }
 
@@ -1306,6 +1414,58 @@ impl MetalRenderer {
     }
 }
 
+impl CompositeTarget {
+    fn new(
+        device: &ProtocolObject<dyn MTLDevice>,
+        is_apple_gpu: bool,
+        size: Size<DevicePixels>,
+    ) -> Result<Self> {
+        let (width, height) = (size.width.0 as usize, size.height.0 as usize);
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: `CompositeTargets` keeps the size positive and within the device's limit.
+        unsafe {
+            descriptor.setWidth(width);
+            descriptor.setHeight(height);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        Ok(Self {
+            color: device
+                .newTextureWithDescriptor(&descriptor)
+                .context("allocating composite texture")?,
+            depth: new_depth_texture(device, is_apple_gpu, width, height)?,
+        })
+    }
+}
+
+/// Creates a depth texture for a render target of the given size, which the device supports.
+fn new_depth_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    is_apple_gpu: bool,
+    width: usize,
+    height: usize,
+) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    let descriptor = MTLTextureDescriptor::new();
+    // SAFETY: The size is that of a render target, which the device supports.
+    unsafe {
+        descriptor.setWidth(width);
+        descriptor.setHeight(height);
+    }
+    descriptor.setPixelFormat(MTLPixelFormat::Depth32Float);
+    descriptor.setUsage(MTLTextureUsage::RenderTarget);
+    // The depth buffer never leaves its render pass, so Apple GPUs can keep
+    // it in tile memory without allocating any backing store.
+    descriptor.setStorageMode(if is_apple_gpu {
+        MTLStorageMode::Memoryless
+    } else {
+        MTLStorageMode::Private
+    });
+    device
+        .newTextureWithDescriptor(&descriptor)
+        .context("allocating depth texture")
+}
+
 fn new_command_encoder_for_texture(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     texture: &ProtocolObject<dyn MTLTexture>,
@@ -1380,14 +1540,58 @@ fn read_texture_to_image(
     }
 }
 
+/// How a pipeline mixes its output with what was drawn before it.
+#[derive(Clone, Copy)]
+struct Blending {
+    source_color: MTLBlendFactor,
+    destination_color: MTLBlendFactor,
+    write_mask: MTLColorWriteMask,
+}
+
+impl Blending {
+    const STRAIGHT_ALPHA: Self = Self {
+        source_color: MTLBlendFactor::SourceAlpha,
+        destination_color: MTLBlendFactor::OneMinusSourceAlpha,
+        write_mask: MTLColorWriteMask::All,
+    };
+    const PREMULTIPLIED_ALPHA: Self = Self {
+        source_color: MTLBlendFactor::One,
+        destination_color: MTLBlendFactor::OneMinusSourceAlpha,
+        write_mask: MTLColorWriteMask::All,
+    };
+    /// Multiplying `source` with `destination`, both premultiplied, gives
+    ///
+    /// ```text
+    /// source * destination
+    ///     + destination * (1 - source.a)
+    ///     + source * (1 - destination.a)
+    /// ```
+    ///
+    /// The first pipeline adds up the first two terms. It leaves the alpha alone, because the
+    /// second one needs it to add the last term. That one has no effect on an opaque destination.
+    const MULTIPLY: [Self; 2] = [
+        Self {
+            source_color: MTLBlendFactor::DestinationColor,
+            destination_color: MTLBlendFactor::OneMinusSourceAlpha,
+            write_mask: MTLColorWriteMask::from_bits_retain(
+                MTLColorWriteMask::All.bits() & !MTLColorWriteMask::Alpha.bits(),
+            ),
+        },
+        Self {
+            source_color: MTLBlendFactor::OneMinusDestinationAlpha,
+            destination_color: MTLBlendFactor::One,
+            write_mask: MTLColorWriteMask::All,
+        },
+    ];
+}
+
 fn build_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
     label: &str,
     vertex_fn_name: &str,
     fragment_fn_name: &str,
-    pixel_format: MTLPixelFormat,
-    blending: bool,
+    blending: Option<Blending>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
     let vertex_fn = library
         .newFunctionWithName(&NSString::from_str(vertex_fn_name))
@@ -1402,14 +1606,17 @@ fn build_pipeline_state(
     descriptor.setFragmentFunction(Some(fragment_fn.as_ref()));
     // SAFETY: Index zero is within the pipeline's color attachment array.
     let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
-    color_attachment.setPixelFormat(pixel_format);
-    color_attachment.setBlendingEnabled(blending);
-    color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
-    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    color_attachment.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    color_attachment.setBlendingEnabled(blending.is_some());
+    if let Some(blending) = blending {
+        color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+        color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+        color_attachment.setSourceRGBBlendFactor(blending.source_color);
+        color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+        color_attachment.setDestinationRGBBlendFactor(blending.destination_color);
+        color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        color_attachment.setWriteMask(blending.write_mask);
+    }
     descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
 
     device
@@ -1446,6 +1653,7 @@ struct InstanceBindings {
     polychrome_sprites: InstanceBinding,
     surfaces: InstanceBinding,
     native_views: InstanceBinding,
+    composites: InstanceBinding,
 }
 
 fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
@@ -1472,6 +1680,12 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
             SurfaceBounds {
                 bounds: native_view.bounds,
                 content_mask: native_view.content_mask,
+            }
+        }))?,
+        composites: writer.write_iter(scene.composites.iter().map(|composite| {
+            CompositeInstance {
+                bounds: composite.content_mask.bounds,
+                opacity: composite.opacity,
             }
         }))?,
     })
@@ -1654,6 +1868,12 @@ enum SurfaceInputIndex {
 }
 
 #[repr(C)]
+enum CompositeInputIndex {
+    Composites = 2,
+    Texture = 3,
+}
+
+#[repr(C)]
 enum PathTileInputIndex {
     Tiles = 2,
     Curves = 3,
@@ -1665,6 +1885,13 @@ enum PathTileInputIndex {
 pub struct SurfaceBounds {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+}
+
+#[derive(Clone, Debug)]
+#[repr(C)]
+pub struct CompositeInstance {
+    pub bounds: Bounds<ScaledPixels>,
+    pub opacity: f32,
 }
 
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -1713,8 +1940,6 @@ impl MetalHeadlessRenderer {
 /// Fails unless Metal can create a render target of `size`.
 #[cfg(any(test, feature = "headless-renderer"))]
 fn check_render_target_size(size: Size<DevicePixels>) -> Result<()> {
-    use crate::metal_atlas::MAX_TEXTURE_SIZE;
-
     let Size { width, height } = size;
     anyhow::ensure!(
         width.0 > 0

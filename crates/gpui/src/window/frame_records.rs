@@ -19,7 +19,7 @@ use crate::{
     MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
-    scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
+    scene::{CompositeStyle, OpenLayer, PaintOperation, Primitive, SpriteAnimation},
 };
 use gpui_util::collections::{FxBuildHasher, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
@@ -792,6 +792,24 @@ impl FrameRecords {
         self.records[current]
             .paint_operations
             .push(PaintOperation::EndLayer);
+    }
+
+    pub(crate) fn push_composite(&mut self, style: CompositeStyle) {
+        let current = self.current;
+        if let Some((record_id, outer)) = self.open_layers.last_mut()
+            && *record_id == current
+        {
+            outer.invalidate();
+        }
+        self.records[current]
+            .paint_operations
+            .push(PaintOperation::StartComposite(style));
+    }
+
+    pub(crate) fn pop_composite(&mut self) {
+        self.records[self.current]
+            .paint_operations
+            .push(PaintOperation::EndComposite);
     }
 
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
