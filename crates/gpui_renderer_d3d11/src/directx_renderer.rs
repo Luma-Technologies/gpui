@@ -566,11 +566,15 @@ impl D3D11Renderer {
         };
         for composite in &scene.composites {
             let device = &self.devices.as_ref().context("devices missing")?.device;
-            let (size, composite_target) =
+            let Some((size, composite_target)) =
                 self.composite_targets
                     .acquire(composite, viewport_size, |size| {
                         create_composite_target(device, size)
-                    })?;
+                    })?
+            else {
+                composite_targets.push(None);
+                continue;
+            };
             let _annotation = annotation
                 .map(|annotation| Annotation::new(annotation, HSTRING::from("composite")));
             self.draw_scene(
@@ -1097,6 +1101,10 @@ impl D3D11Renderer {
         let devices = self.devices.as_ref().context("devices missing")?;
         let pipeline = &self.pipelines.composite_pipeline;
         for (index, (composite, texture)) in composites.iter().zip(textures).enumerate() {
+            // Nothing of it is visible.
+            if texture.is_none() {
+                continue;
+            }
             let blend_states = match composite.blend_mode {
                 BlendMode::Normal => slice::from_ref(&pipeline.blend_state),
                 BlendMode::Multiply => &self.pipelines.multiply_blend_states,
@@ -1861,6 +1869,7 @@ fn full_viewport(width: f32, height: f32) -> D3D11_VIEWPORT {
 #[inline]
 fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -> D3D11_VIEWPORT {
     let viewport = full_viewport(width, height);
+    // SAFETY: the viewport is valid during the call, which copies it.
     unsafe { device_context.RSSetViewports(Some(slice::from_ref(&viewport))) };
     viewport
 }

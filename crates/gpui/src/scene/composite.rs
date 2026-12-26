@@ -6,7 +6,8 @@ use super::{
     Scene, Shadow, SpriteAnimation, SubpixelSprite, Underline,
 };
 use crate::{
-    Bounds, ContentMask, DevicePixels, Point, ScaledPixels, Size, TransformationMatrix, size,
+    AtlasTile, Bounds, ContentMask, DevicePixels, Point, ScaledPixels, Size, TransformationMatrix,
+    size,
 };
 
 /// No graphics API has render targets that are larger than this.
@@ -78,21 +79,26 @@ impl<T: Clone> CompositeTargets<T> {
     /// Returns a texture for `composite` that nothing else in this frame uses, and how much of it
     /// to draw into, which is at most what is visible in the `viewport` that the composite is drawn
     /// into. Only calls `create` if there is none of the right size.
+    ///
+    /// Returns `None` if nothing is visible, so that there is nothing to draw.
     pub fn acquire<E>(
         &mut self,
         composite: &PaintComposite,
         viewport: Size<DevicePixels>,
         create: impl FnOnce(Size<DevicePixels>) -> Result<T, E>,
-    ) -> Result<(Size<DevicePixels>, T), E> {
+    ) -> Result<Option<(Size<DevicePixels>, T)>, E> {
         let Bounds { origin, size } = composite.content_mask.bounds;
         let visible = |origin: ScaledPixels, length: ScaledPixels, viewport: DevicePixels| {
             let visible = length.0.min(viewport.0 as f32 - origin.0);
-            DevicePixels((visible as i32).max(1))
+            DevicePixels(visible as i32)
         };
         let viewport_size = Size {
             width: visible(origin.x, size.width, viewport.width),
             height: visible(origin.y, size.height, viewport.height),
         };
+        if viewport_size.width.0 <= 0 || viewport_size.height.0 <= 0 {
+            return Ok(None);
+        }
         let size = viewport_size
             .map(|length| DevicePixels((length.0 as u32).next_multiple_of(Self::SIZE_STEP) as i32));
         let idle = self.idle.iter().position(|(idle, _)| *idle == size);
@@ -101,7 +107,7 @@ impl<T: Clone> CompositeTargets<T> {
             None => create(size)?,
         };
         self.used.push((size, target.clone()));
-        Ok((viewport_size, target))
+        Ok(Some((viewport_size, target)))
     }
 
     /// Makes the textures of this frame available to the next one, and drops the ones that this
@@ -167,7 +173,7 @@ impl Scene {
         } = style;
         let bounds = scene.drawn_bounds();
         if bounds.is_empty() || opacity.is_nan() || opacity <= 0. {
-            self.spare_scenes.push(scene);
+            self.hidden_scenes.push(scene);
             return;
         }
         scene.move_by(Point::default() - bounds.origin);
@@ -192,6 +198,22 @@ impl Scene {
         visit(self);
         for scene in &self.composited_scenes {
             scene.for_each_scene(visit);
+        }
+    }
+
+    /// Every tile of the atlas that the scene uses, or would use if its composites were visible.
+    pub(crate) fn for_each_tile(&self, visit: &mut impl FnMut(&AtlasTile)) {
+        for sprite in &self.monochrome_sprites {
+            visit(&sprite.tile);
+        }
+        for sprite in &self.subpixel_sprites {
+            visit(&sprite.tile);
+        }
+        for sprite in &self.polychrome_sprites {
+            visit(&sprite.tile);
+        }
+        for scene in self.composited_scenes.iter().chain(&self.hidden_scenes) {
+            scene.for_each_tile(visit);
         }
     }
 
@@ -234,6 +256,7 @@ impl Scene {
             layer_stack: _,
             layers: _,
             native_view_paint_order: _,
+            hidden_scenes: _,
             spare_scenes: _,
             open_composite: _,
             sort_keys: _,
@@ -303,6 +326,7 @@ impl Scene {
             layer_stack: _,
             layers: _,
             native_view_paint_order: _,
+            hidden_scenes: _,
             spare_scenes: _,
             open_composite: _,
             sort_keys: _,
@@ -784,7 +808,9 @@ mod tests {
                 })
                 .unwrap()
         };
-        let mut acquire = |targets: &mut _, width, height| acquire_at(targets, 0., width, height);
+        let mut acquire = |targets: &mut _, width, height| {
+            acquire_at(targets, 0., width, height).expect("visible")
+        };
 
         assert_eq!(acquire(&mut targets, 100., 20.), (pixels(100, 20), 1));
         // Not the same one, even though it has the same size.
@@ -804,8 +830,11 @@ mod tests {
         targets.clear();
         assert_eq!(acquire(&mut targets, 300., 200.).1, 6);
         // Most of it, and all of it, is beyond the right edge.
-        assert_eq!(acquire_at(&mut targets, 290., 100., 20.).0, pixels(10, 20));
-        assert_eq!(acquire_at(&mut targets, 400., 100., 20.).0, pixels(1, 20));
+        let (visible, _) = acquire_at(&mut targets, 290., 100., 20.).expect("visible");
+        assert_eq!(visible, pixels(10, 20));
+        for x in [300., 400.] {
+            assert_eq!(acquire_at(&mut targets, x, 100., 20.), None);
+        }
         assert_eq!(
             created,
             [
@@ -815,7 +844,6 @@ mod tests {
                 pixels(128, 64),
                 pixels(320, 256),
                 pixels(320, 256),
-                pixels(64, 64),
                 pixels(64, 64),
             ]
         );

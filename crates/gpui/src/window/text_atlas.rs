@@ -192,23 +192,18 @@ impl WindowTextAtlasCache {
 
         self.clock += 1;
         let now = self.clock;
-        rendered_scene.for_each_scene(&mut |scene| {
-            let monochrome = scene.monochrome_sprites.iter().map(|s| &s.tile);
-            let subpixel = scene.subpixel_sprites.iter().map(|s| &s.tile);
-            let polychrome = scene.polychrome_sprites.iter().map(|s| &s.tile);
-            for sprite_tile in monochrome.chain(subpixel).chain(polychrome) {
-                // Images are drawn like color glyphs, but aren't tracked here.
-                if let Some(tile) = self.tiles.get_mut(&tile_key(sprite_tile))
-                    && tile.last_used != now
-                    && let Some(texture) = self.textures.get_mut(&sprite_tile.texture_id)
-                {
-                    tile.last_used = now;
-                    if texture.last_used != now {
-                        texture.last_used = now;
-                        texture.used_bytes = 0;
-                    }
-                    texture.used_bytes += tile.bytes;
+        rendered_scene.for_each_tile(&mut |sprite_tile| {
+            // Images are drawn like color glyphs, but aren't tracked here.
+            if let Some(tile) = self.tiles.get_mut(&tile_key(sprite_tile))
+                && tile.last_used != now
+                && let Some(texture) = self.textures.get_mut(&sprite_tile.texture_id)
+            {
+                tile.last_used = now;
+                if texture.last_used != now {
+                    texture.last_used = now;
+                    texture.used_bytes = 0;
                 }
+                texture.used_bytes += tile.bytes;
             }
         });
         let mut unused_bytes: usize = self.textures.values().map(|t| t.unused_bytes(now)).sum();
@@ -285,6 +280,7 @@ mod tests {
 
     const LABEL_SIZE: Pixels = px(10.);
     const FADED_LABEL_SIZE: Pixels = px(11.);
+    const HIDDEN_LABEL_SIZE: Pixels = px(12.);
     /// `CountingTextSystem` draws every glyph into 80 bytes.
     const GLYPH_BYTES: usize = 80;
     const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path d="M0 0h8v8H0z"/></svg>"#;
@@ -293,6 +289,7 @@ mod tests {
         zoom: f32,
         label: Entity<Label>,
         faded_label: Entity<Label>,
+        hidden_label: Entity<Label>,
     }
 
     impl Canvas {
@@ -305,6 +302,7 @@ mod tests {
                 zoom: 1.,
                 label: label(LABEL_SIZE),
                 faded_label: label(FADED_LABEL_SIZE),
+                hidden_label: label(HIDDEN_LABEL_SIZE),
             }
         }
     }
@@ -319,6 +317,7 @@ mod tests {
             div()
                 .child(cached(&self.label))
                 .child(composited(cached(&self.faded_label)).opacity(0.5))
+                .child(composited(cached(&self.hidden_label)).opacity(0.))
                 .child(div().text_size(px(20. * self.zoom)).child("mmmm"))
                 .child(svg().data(SVG).text_color(black()).size(px(2. * self.zoom)))
         }
@@ -388,15 +387,16 @@ mod tests {
                 "{} glyphs and {svgs} SVGs are in the atlas at zoom {zoom}",
                 sizes.len()
             );
-            // The labels' views are cached, so their glyphs are used without being painted again.
-            for size in [LABEL_SIZE, FADED_LABEL_SIZE] {
+            // The labels' views are cached, so their glyphs are used without being painted again. So
+            // are those of the hidden one, as soon as it's shown.
+            for size in [LABEL_SIZE, FADED_LABEL_SIZE, HIDDEN_LABEL_SIZE] {
                 assert!(sizes.contains(&size), "lost a label at zoom {zoom}");
             }
             assert!(sizes.contains(&px(20. * zoom)), "nothing drawn at {zoom}");
             assert!(svgs > 0, "no SVG drawn at {zoom}");
         }
         assert!(most_glyphs > 20, "sizes were removed too eagerly");
-        assert_eq!(renders.get(), 2);
+        assert_eq!(renders.get(), 3);
 
         // A removed size is rasterized again rather than drawn from its old place in the atlas.
         assert!(!atlas_contents(cx).0.contains(&px(20.)));

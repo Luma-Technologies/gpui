@@ -1302,7 +1302,7 @@ impl WgpuRenderer {
             .observe_error(&mut self.observed_error_generation)
         {
             if let Some(core) = self.core_mut() {
-                core.discard_targets_after_error();
+                core.discard_reused_resources();
             }
             anyhow::bail!("GPU error while rendering to an image: {error}");
         }
@@ -1343,7 +1343,7 @@ impl WgpuRenderer {
                 "GPU error during frame (failure {} of 10): {error}",
                 self.failed_frame_count
             );
-            core.discard_targets_after_error();
+            core.discard_reused_resources();
 
             // TBD. Does retrying more actually help?
             if self.failed_frame_count > 10 {
@@ -1542,11 +1542,14 @@ impl WgpuRendererCore {
         self.resources.composite_pipelines = composite_pipelines;
     }
 
-    /// Call this when the GPU reported an error, because one of the textures may not have been
-    /// created, such as when out of memory. Reusing it would fail every frame after that.
-    fn discard_targets_after_error(&mut self) {
+    /// Drops what is reused between frames and can be created again by the next one.
+    ///
+    /// Call this when the GPU reported an error, because some of it may not have been created, such
+    /// as when out of memory. Reusing that would fail every frame after this one.
+    fn discard_reused_resources(&mut self) {
         self.depth_texture = None;
         self.composite_targets.clear();
+        self.resources.pass_globals.clear();
     }
 
     fn pipelines(&self, for_composite: bool) -> &WgpuPipelines {
@@ -1664,7 +1667,10 @@ impl WgpuRendererCore {
                 anyhow::Ok(self.create_composite_target(size))
             });
             self.composite_targets = targets;
-            let (size, target) = acquired?;
+            let Some((size, target)) = acquired? else {
+                composite_targets.push(None);
+                continue;
+            };
             self.record_scene(
                 scene.composited_scene(composite),
                 frame,
@@ -1676,7 +1682,7 @@ impl WgpuRendererCore {
                     is_composite: true,
                 },
             )?;
-            composite_targets.push(target);
+            composite_targets.push(Some(target));
         }
 
         let instance_bindings = self
@@ -1851,10 +1857,14 @@ impl WgpuRendererCore {
                     PrimitiveBatch::NativeViews(_) => {}
                     PrimitiveBatch::Composites(range) => {
                         for index in range {
+                            // Nothing of it is visible.
+                            let Some(target) = &composite_targets[index] else {
+                                continue;
+                            };
                             Self::draw_composite(
                                 pipelines,
                                 &scene.composites[index],
-                                &composite_targets[index],
+                                target,
                                 &instance_bindings.composites,
                                 index as u32,
                                 &mut pass,
@@ -3101,7 +3111,8 @@ impl WgpuHeadlessRenderer {
             .errors()
             .observe_error(&mut self.observed_error_generation)
         {
-            self.core.discard_targets_after_error();
+            self.core.discard_reused_resources();
+            self.render_target = None;
             anyhow::bail!("GPU error during headless rendering: {error}");
         }
         Ok(())

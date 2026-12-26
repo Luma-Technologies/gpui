@@ -105,6 +105,9 @@ pub struct Scene {
     pub composites: Vec<PaintComposite>,
     /// What the composites draw. Each has the coordinates of the composite's own texture.
     composited_scenes: Vec<Scene>,
+    /// What composites that show nothing would draw. Cached views can draw it again later without
+    /// painting it, so the tiles it uses have to stay in the atlas.
+    hidden_scenes: Vec<Scene>,
     /// Scenes that the previous frame composited, to reuse their buffers.
     spare_scenes: Vec<Scene>,
     /// The scene this one will be composited into, while this one is still being painted.
@@ -134,6 +137,7 @@ impl Scene {
         self.native_views.clear();
         self.composites.clear();
         self.spare_scenes = std::mem::take(&mut self.composited_scenes);
+        self.spare_scenes.append(&mut self.hidden_scenes);
         self.animations.clear();
     }
 

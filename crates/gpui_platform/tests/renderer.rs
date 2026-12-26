@@ -557,6 +557,39 @@ fn composites_of_changing_sizes_are_redrawn() -> Result<()> {
 }
 
 #[test]
+fn composites_beyond_the_edges_are_left_out() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    for (x, y, color) in [
+        (64., 0., gpui::black()),
+        (56., 8., gpui::red()),
+        (8., 100., gpui::black()),
+        (8., 56., gpui::blue()),
+    ] {
+        scene.push_composite(1., BlendMode::Multiply);
+        scene.insert_primitive(solid_quad(x, y, 32., 32., color));
+        scene.pop_composite();
+    }
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    for (x, y, color) in [
+        (55, 8, WHITE),
+        (56, 7, WHITE),
+        (56, 8, RED),
+        (63, 39, RED),
+        (63, 40, WHITE),
+        (7, 63, WHITE),
+        (8, 55, WHITE),
+        (8, 56, BLUE),
+        (39, 63, BLUE),
+    ] {
+        assert_pixel(&image, x, y, color);
+    }
+    Ok(())
+}
+
+#[test]
 fn images_have_each_requested_size() -> Result<()> {
     let mut renderer = headless_renderer()?;
     let mut scene = Scene::default();

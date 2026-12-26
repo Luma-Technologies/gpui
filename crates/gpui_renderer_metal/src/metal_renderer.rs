@@ -1,4 +1,4 @@
-use crate::metal_atlas::{MAX_TEXTURE_SIZE, MetalAtlas};
+use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -772,11 +772,15 @@ impl MetalRenderer {
         let mut composited_textures = Vec::with_capacity(scene.composites.len());
         for composite in &scene.composites {
             let (device, is_apple_gpu) = (&self.device, self.is_apple_gpu);
-            let (size, target) =
+            let Some((size, target)) =
                 self.composite_targets
                     .acquire(composite, viewport_size, |size| {
                         CompositeTarget::new(device, is_apple_gpu, size)
-                    })?;
+                    })?
+            else {
+                composited_textures.push(None);
+                continue;
+            };
             self.draw_scene_to_texture(
                 scene.composited_scene(composite),
                 frame,
@@ -785,7 +789,7 @@ impl MetalRenderer {
                 size,
                 0.,
             )?;
-            composited_textures.push(target.color);
+            composited_textures.push(Some(target.color));
         }
 
         let instance_bindings =
@@ -1009,7 +1013,7 @@ impl MetalRenderer {
     fn draw_composites(
         &self,
         composites: &[PaintComposite],
-        textures: &[Retained<ProtocolObject<dyn MTLTexture>>],
+        textures: &[Option<Retained<ProtocolObject<dyn MTLTexture>>>],
         first_composite: usize,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
@@ -1029,6 +1033,10 @@ impl MetalRenderer {
             );
         }
         for (index, (composite, texture)) in composites.iter().zip(textures).enumerate() {
+            // Nothing of it is visible.
+            let Some(texture) = texture else {
+                continue;
+            };
             let pipeline_states = match composite.blend_mode {
                 BlendMode::Normal => slice::from_ref(&self.composites_pipeline_state),
                 BlendMode::Multiply => &self.multiply_pipeline_states,
@@ -1941,6 +1949,8 @@ impl MetalHeadlessRenderer {
 /// Fails unless Metal can create a render target of `size`.
 #[cfg(any(test, feature = "headless-renderer"))]
 fn check_render_target_size(size: Size<DevicePixels>) -> Result<()> {
+    use crate::metal_atlas::MAX_TEXTURE_SIZE;
+
     let Size { width, height } = size;
     anyhow::ensure!(
         width.0 > 0
