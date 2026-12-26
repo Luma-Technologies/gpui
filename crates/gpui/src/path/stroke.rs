@@ -1,10 +1,9 @@
 //! Strokes with round caps and joins, by distance.
 //!
 //! Such a stroke covers everything within half of its width of the line through its middle. So
-//! instead of outlining it, we split the line into straight segments, and the GPU computes the
-//! distance from each pixel to the nearest one. That also is why the segments that overlap don't
-//! show through each other in translucent strokes. At edges, a few others beside it count too,
-//! because parts of a line that are side by side or cross can cover a pixel together.
+//! instead of outlining it, we split the line into straight segments, and the GPU calculates which
+//! parts of each pixel are that close to any of them. Parts that several segments cover count once,
+//! so they don't show through each other in translucent strokes.
 //!
 //! The segments are binned into tiles like the curves of a fill; see [`winding`](super::winding).
 
@@ -12,8 +11,9 @@ use super::{CenterCurve, winding::DIAGONAL_MARGIN};
 use crate::{Bounds, PathCurve, Point, point};
 use lyon_path::geom::{Box2D, CubicBezierSegment, QuadraticBezierSegment};
 
-/// How far a segment may be from the curve it replaces, in device pixels.
-const FLATNESS: f64 = 0.1;
+/// How far a segment may be from the curve it replaces, in device pixels. Pixels at edges are off by up
+/// to this share.
+const FLATNESS: f64 = 0.02;
 
 impl CenterCurve {
     fn is_point(&self) -> bool {

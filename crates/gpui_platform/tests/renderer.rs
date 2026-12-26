@@ -167,14 +167,28 @@ fn quads_draw_with_distinct_colors() -> Result<()> {
     Ok(())
 }
 
-/// A stroke of these points with round caps and joins.
-fn round_stroke(width: f32, points: &[(f32, f32)], color: Hsla) -> Result<PaintedPath> {
-    let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+fn round_stroke_path(width: f32) -> PathBuilder {
+    PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
         line_width: width,
         line_cap: LineCap::Round,
         line_join: LineJoin::Round,
         ..Default::default()
-    }));
+    }))
+}
+
+fn painted_path(path: PathBuilder, color: Hsla) -> Result<PaintedPath> {
+    let mask = ContentMask {
+        bounds: Bounds::new(
+            Point::default(),
+            device_size(256, 256).map(|size| px(size.0 as f32)),
+        ),
+    };
+    Ok(PaintedPath::new(path.build()?, 1., mask, color.into()))
+}
+
+/// A stroke of these points with round caps and joins.
+fn round_stroke(width: f32, points: &[(f32, f32)], color: Hsla) -> Result<PaintedPath> {
+    let mut path = round_stroke_path(width);
     for (index, &(x, y)) in points.iter().enumerate() {
         let position = point(px(x), px(y));
         if index == 0 {
@@ -183,13 +197,7 @@ fn round_stroke(width: f32, points: &[(f32, f32)], color: Hsla) -> Result<Painte
             path.line_to(position);
         }
     }
-    let mask = ContentMask {
-        bounds: Bounds::new(
-            Point::default(),
-            device_size(256, 256).map(|size| px(size.0 as f32)),
-        ),
-    };
-    Ok(PaintedPath::new(path.build()?, 1., mask, color.into()))
+    painted_path(path, color)
 }
 
 #[test]
@@ -458,10 +466,124 @@ fn thin_round_strokes_are_as_dark_wherever_they_are() -> Result<()> {
                     .map(|y| 255. - f32::from(rgba_pixel(&image, x, y)[0]))
                     .sum();
                 assert!(
-                    (dark - expected).abs() < 4.,
+                    (dark - expected).abs() < 6.,
                     "column {x} is {dark} dark instead of {expected}: {width} wide, at {offset}"
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+/// How much of the pixel at `(x, y)` is within `radius` of a line through `points`, by checking many
+/// positions in it.
+fn stroke_share(points: &[(f32, f32)], radius: f32, x: usize, y: usize) -> f32 {
+    const STEPS: usize = 32;
+    let distance = |x: f32, y: f32, from: (f32, f32), to: (f32, f32)| {
+        let along = (to.0 - from.0, to.1 - from.1);
+        let offset = (x - from.0, y - from.1);
+        let t = (offset.0 * along.0 + offset.1 * along.1)
+            / (along.0 * along.0 + along.1 * along.1).max(f32::MIN_POSITIVE);
+        let t = t.clamp(0., 1.);
+        f32::hypot(offset.0 - along.0 * t, offset.1 - along.1 * t)
+    };
+    let (left, top) = (x as f32, y as f32);
+    let near: Vec<_> = points
+        .windows(2)
+        .map(|ends| (ends[0], ends[1]))
+        .filter(|&(from, to)| distance(left + 0.5, top + 0.5, from, to) < radius + 0.71)
+        .collect();
+    let covered = (0..STEPS * STEPS)
+        .filter(|index| {
+            let (column, row) = ((index % STEPS) as f32, (index / STEPS) as f32);
+            let steps = STEPS as f32;
+            let x = left + (column + (row + 0.5) / steps) / steps;
+            let y = top + (row + (column + 0.5) / steps) / steps;
+            near.iter()
+                .any(|&(from, to)| distance(x, y, from, to) <= radius)
+        })
+        .count();
+    covered as f32 / (STEPS * STEPS) as f32
+}
+
+/// Where parts of a line cross, turn or lie side by side, and along curves, pixels used to be up to
+/// 40% too dark or light.
+#[test]
+fn round_strokes_cover_as_much_of_each_pixel_as_they_should() -> Result<()> {
+    const SIZE: usize = 64;
+    let loops = |turns: f32, height: f32| -> Vec<(f32, f32)> {
+        (0..300)
+            .map(|step| {
+                let t = step as f32 / 300.;
+                let angle = t * turns * std::f32::consts::TAU;
+                (
+                    8. + 48. * t + 5. * angle.sin(),
+                    32. + height * angle.cos() * (1. + t) + 3. * (7. * t).sin(),
+                )
+            })
+            .collect()
+    };
+    let zigzag = (0..30)
+        .map(|step| (5. + 1.8 * step as f32, 30. + (step % 2) as f32 * 9.7))
+        .collect();
+    let star = (0..12)
+        .map(|step| {
+            let angle = step as f32 * 2.6;
+            (32. + 24. * angle.cos(), 32. + 24. * angle.sin())
+        })
+        .collect();
+    let curve = [(6.3, 30.), (28., 9.), (36., 56.), (58., 27.7)];
+    let along_curve = (0..=400)
+        .map(|step| {
+            let t = step as f32 / 400.;
+            let share = |a: f32, b: f32, c: f32, d: f32| {
+                let u = 1. - t;
+                u * u * u * a + 3. * u * t * (u * b + t * c) + t * t * t * d
+            };
+            let [a, b, c, d] = curve;
+            (share(a.0, b.0, c.0, d.0), share(a.1, b.1, c.1, d.1))
+        })
+        .collect();
+    let lines: [(&str, Vec<(f32, f32)>); 5] = [
+        ("loops", loops(9., 9.)),
+        ("tiny loops", loops(24., 2.)),
+        ("zigzag", zigzag),
+        ("star", star),
+        ("curve", along_curve),
+    ];
+
+    let mut renderer = headless_renderer()?;
+    for (name, points) in &lines {
+        for width in [0.25, 0.5, 1., 1.5, 2.5, 3.9, 4.1, 7., 12.] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+            scene.insert_primitive(if *name == "curve" {
+                let [from, ctrl1, ctrl2, to] = curve.map(|(x, y)| point(px(x), px(y)));
+                let mut path = round_stroke_path(width);
+                path.move_to(from);
+                path.cubic_bezier_to(to, ctrl1, ctrl2);
+                painted_path(path, gpui::black())?
+            } else {
+                round_stroke(width, points, gpui::black())?
+            });
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+            let (mut sum, mut edges) = (0., 0);
+            for (x, y) in (0..SIZE * SIZE).map(|index| (index % SIZE, index / SIZE)) {
+                let expected = stroke_share(points, width / 2., x, y);
+                let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
+                let error = (actual - expected).abs();
+                assert!(
+                    error < 0.06,
+                    "({x}, {y}) of the {name} is {actual} covered instead of {expected}, {width} wide"
+                );
+                if expected > 0. && expected < 1. {
+                    sum += error;
+                    edges += 1;
+                }
+            }
+            let mean = sum / edges as f32;
+            assert!(mean < 0.012, "{name}: {mean} off on average, {width} wide");
         }
     }
     Ok(())

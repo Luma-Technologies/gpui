@@ -257,6 +257,7 @@ fn cell_size(curves: f32, length: f32, size: Point<f32>, radius: f32) -> f32 {
     // larger cells, which cost far more GPU time than it saved on the CPU.
     const LISTING_CPU_COST: f32 = 320.0;
     const EMPTY_CELL_CPU_COST: f32 = 95.0;
+    const STROKE_GPU_COST: f32 = 2.0;
     // Smaller cells save GPU time, but on realistic paths they measured
     // costing more CPU time than they saved, on both machines.
     const MIN_CELL_SIZE: f32 = 16.0;
@@ -288,6 +289,11 @@ fn cell_size(curves: f32, length: f32, size: Point<f32>, radius: f32) -> f32 {
             }
         };
         let mut area = cell_size.fast_min(size.x) * cell_size.fast_min(size.y) / 2.0;
+        // The GPU calculates more for a segment of a stroke. This measured best on an Apple GPU, for
+        // wide strokes; it makes little difference for others.
+        if radius > 0.0 {
+            area *= STROKE_GPU_COST;
+        }
         // Wide strokes fill most cells that are much smaller than them, which then don't evaluate
         // any curves.
         if cell_size < radius {
