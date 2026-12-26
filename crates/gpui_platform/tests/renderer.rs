@@ -682,6 +682,64 @@ fn composites_fade_as_one_picture() -> Result<()> {
     Ok(())
 }
 
+/// Its bounds as a whole are rounded to 32 pixels.
+#[test]
+fn huge_fills_are_drawn_up_to_their_edges() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mask = ContentMask {
+        bounds: Bounds::new(
+            point(px(98.), px(8.)),
+            device_size(100, 48).map(|size| px(size.0 as f32)),
+        ),
+    };
+    for is_composited in [false, true] {
+        let mut path = PathBuilder::fill();
+        path.add_polygon(
+            &[
+                (-536870784., 10.),
+                (140., 10.),
+                (140., 40.),
+                (-536870784., 40.),
+            ]
+            .map(|(x, y)| point(px(x), px(y))),
+            true,
+        );
+        let path = PaintedPath::new(path.build()?, 1., mask, gpui::red().into());
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 256., 64., gpui::white()));
+        if is_composited {
+            scene.push_composite(0.5, BlendMode::Normal);
+        }
+        scene.insert_primitive(path);
+        if is_composited {
+            scene.pop_composite();
+        }
+        // Covers a part of the fill.
+        scene.insert_primitive(solid_quad(130., 20., 8., 10., gpui::blue()));
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(256, 64))?;
+        let red = if is_composited {
+            [255, 128, 128, 255]
+        } else {
+            [255, 0, 0, 255]
+        };
+        for (x, y, color) in [
+            (97, 25, WHITE),
+            (98, 25, red),
+            (127, 25, red),
+            (129, 25, red),
+            (132, 25, [0, 0, 255, 255]),
+            (139, 25, red),
+            (139, 11, red),
+            (140, 25, WHITE),
+            (139, 40, WHITE),
+        ] {
+            assert_pixel(&image, x, y, color);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn composites_multiply_what_is_behind_them() -> Result<()> {
     let mut renderer = headless_renderer()?;

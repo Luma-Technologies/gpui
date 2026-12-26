@@ -1460,7 +1460,7 @@ impl PaintedPath {
         };
         Self {
             order: 0,
-            bounds: tiles.painted_bounds(),
+            bounds: tiles.painted_bounds(content_mask.bounds),
             tiles: Rc::new(tiles),
             offset: Point::default(),
             paint,

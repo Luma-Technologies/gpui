@@ -82,14 +82,25 @@ impl PathTiles {
         self.bounds
     }
 
-    /// The box around the tiles. Unlike `bounds`, it is exact even for huge paths, and it is empty
-    /// if nothing is visible.
-    pub(crate) fn painted_bounds(&self) -> Bounds<ScaledPixels> {
-        let boxes = self
-            .tiles
-            .iter()
-            .map(|tile| device_bounds(tile.top_left, tile.bottom_right));
-        boxes.reduce(|a, b| a.union(&b)).unwrap_or_default()
+    /// The box around what the tiles cover within `mask`, or an empty one if that is nothing.
+    /// Unlike `bounds`, it is exact even for huge paths.
+    pub(crate) fn painted_bounds(&self, mask: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        let mut min = point(f32::INFINITY, f32::INFINITY);
+        let mut max = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for tile in &self.tiles {
+            // Clipped before a size is calculated from them, which could round huge ones.
+            min.x = min.x.fast_min(tile.top_left.x.fast_max(mask.left().0));
+            min.y = min.y.fast_min(tile.top_left.y.fast_max(mask.top().0));
+            max.x = max.x.fast_max(tile.bottom_right.x.fast_min(mask.right().0));
+            max.y = max
+                .y
+                .fast_max(tile.bottom_right.y.fast_min(mask.bottom().0));
+        }
+        if min.x < max.x && min.y < max.y {
+            device_bounds(min, max)
+        } else {
+            Bounds::default()
+        }
     }
 
     pub(crate) fn tiles(&self) -> &[PathTile] {
