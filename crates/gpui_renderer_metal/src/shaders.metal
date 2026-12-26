@@ -880,6 +880,31 @@ void correct_for_endpoint(float2 endpoint, float step, float2 reference,
   }
 }
 
+// How much of a pixel is within `radius` of the nearest of the tile's segments. The pixel is
+// treated as a pixel-wide line across the stroke, so strokes thinner than a pixel fade.
+float stroke_coverage(PathTile tile, constant PathCurve *segments, float radius,
+                      float2 center) {
+  float nearest = 1e20;
+  for (uint i = 0u; i < tile.curve_count; i++) {
+    PathCurve segment = segments[tile.curve_start + i];
+    float2 p0 = float2(segment.p0.x, segment.p0.y);
+    float2 direction = float2(segment.b.x, segment.b.y);
+    if (min(segment.p0.x, segment.p1.x) - radius >= center.x + 0.5) {
+      break;
+    }
+    float2 offset = center - p0;
+    float length_squared = dot(direction, direction);
+    float t = length_squared > 0.0
+                  ? saturate(dot(offset, direction) / length_squared)
+                  : 0.0;
+    float2 to_segment = offset - direction * t;
+    nearest = min(nearest, dot(to_segment, to_segment));
+  }
+  float distance = sqrt(nearest);
+  return clamp(distance + 0.5, -radius, radius) -
+         clamp(distance - 0.5, -radius, radius);
+}
+
 fragment float4 path_tile_fragment(
     PathTileFragmentInput input [[stage_in]],
     constant PathTile *tiles [[buffer(PathTileInputIndex_Tiles)]],
@@ -892,6 +917,13 @@ fragment float4 path_tile_fragment(
   }
   PathTile tile = tiles[input.tile_id];
   PathPaint paint = paints[tile.paint];
+  if (paint.stroke_radius > 0.0 && tile.curve_count > 0u) {
+    float coverage =
+        stroke_coverage(tile, curves, paint.stroke_radius, center);
+    float4 color = background_color(input.background, paint.color,
+                                    paint.bounds, input.position.xy);
+    return float4(color.rgb, color.a * coverage);
+  }
   float2 reference = float2(tile.reference.x, tile.reference.y);
 
   float2 winding = float2(float(tile.backdrop));

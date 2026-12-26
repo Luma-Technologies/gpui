@@ -1316,7 +1316,9 @@ pub struct PathPaint {
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Background,
     pub even_odd: PaddedBool32,
-    pub pad: u32, // align to 8 bytes
+    /// If this isn't zero, the curves are straight segments, and the path covers everything
+    /// within this distance of them.
+    pub stroke_radius: ScaledPixels,
 }
 
 #[derive(Clone, Debug)]
@@ -1346,7 +1348,7 @@ impl PaintedPath {
             content_mask,
             color,
             even_odd: path.even_odd().into(),
-            pad: 0,
+            stroke_radius: ScaledPixels(path.stroke_radius() * scale_factor),
         };
         Self {
             order: 0,

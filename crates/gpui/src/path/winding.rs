@@ -24,7 +24,12 @@
 //! rectangular [`PathTile`]s, which are uploaded to and drawn by the GPU. For
 //! example, a large rectangle can become nine tiles: four corners, four edges,
 //! and an interior.
+//!
+//! Strokes that are drawn by their distance from a line (see [`stroke`](super::stroke)) are binned
+//! in the same way, but have no winding. A cell lists the segments that some pixel in it could be
+//! within the stroke's radius of, or none if the stroke fills it.
 
+use super::{CenterCurve, stroke};
 use crate::{Bounds, PathCurve, PathTile, Point, ScaledPixels, point};
 use std::cell::RefCell;
 
@@ -62,6 +67,7 @@ impl FastFloat for f32 {
 #[derive(Debug, Default)]
 #[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct PathTiles {
+    /// What the path covers, without its antialiased edges.
     bounds: Bounds<ScaledPixels>,
     tiles: Vec<PathTile>,
     /// Every tile's curve list, concatenated.
@@ -99,23 +105,69 @@ impl PathTiles {
     }
 }
 
-pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {
-    debug_assert!(scale > 0.0 && scale.is_finite(), "invalid scale {scale}");
-    if curves.is_empty() {
-        return PathTiles::default();
+/// What the curves of a path mean.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// They enclose the area to fill.
+    Fill { even_odd: bool },
+    /// They are straight segments of a line, and the area to fill is within `radius` of them.
+    Stroke { radius: f32 },
+}
+
+impl Shape {
+    /// How far from a curve its pixels can be, in device pixels.
+    fn radius(self) -> f32 {
+        match self {
+            Shape::Fill { .. } => 0.,
+            Shape::Stroke { radius } => radius,
+        }
     }
+
+    /// A tile lists every curve within this distance of its bounds.
+    fn margin(self) -> f32 {
+        self.radius() + MARGIN
+    }
+}
+
+pub(super) fn bin_fill(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {
+    bin(Shape::Fill { even_odd }, scale, |input| {
+        input.extend(curves.iter().map(|curve| curve.scaled(scale)));
+    })
+}
+
+/// Bins a stroke that covers everything within `radius` of `line`, in logical pixels.
+pub(super) fn bin_stroke(line: &[CenterCurve], radius: f32, scale: f32) -> PathTiles {
+    let shape = Shape::Stroke {
+        radius: radius * scale,
+    };
+    bin(shape, scale, |input| {
+        for curve in line {
+            stroke::flatten(curve, scale, input);
+        }
+    })
+}
+
+/// Bins the curves that `add_curves` adds, in device pixels.
+fn bin(shape: Shape, scale: f32, add_curves: impl FnOnce(&mut Vec<PathCurve>)) -> PathTiles {
+    debug_assert!(scale > 0.0 && scale.is_finite(), "invalid scale {scale}");
     BINNER.with_borrow_mut(|binner| {
-        let (min, max, length) = binner.scale(curves, scale);
-        let Some(grid) = Grid::covering(min, max, curves.len(), length) else {
+        binner.input.clear();
+        add_curves(&mut binner.input);
+        if binner.input.is_empty() {
+            return PathTiles::default();
+        }
+        let (min, max, length) = binner.extent();
+        let Some(grid) = Grid::covering(min, max, binner.input.len(), length, shape) else {
             log::warn!("path spanning {min:?} to {max:?} device pixels overflows; skipping");
             return PathTiles::default();
         };
-        binner.find_spans(&grid);
+        binner.find_spans(&grid, shape);
         binner.fill_cells();
-        let (tiles, curves) = binner.merge_cells(&grid, even_odd);
+        let (tiles, curves) = binner.merge_cells(&grid, shape);
         let device = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
         PathTiles {
-            bounds: Bounds::from_corners(device(min), device(max)),
+            bounds: Bounds::from_corners(device(min), device(max))
+                .dilate(ScaledPixels(shape.radius())),
             tiles,
             curves,
         }
@@ -133,7 +185,9 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
 /// ```text
 /// cost = listings * (LISTING_CPU_COST + area) + empty_cells * EMPTY_CELL_CPU_COST
 /// ```
-fn cell_size(curves: f32, length: f32, size: Point<f32>) -> f32 {
+///
+/// A curve is listed in every cell within `radius` of it.
+fn cell_size(curves: f32, length: f32, size: Point<f32>, radius: f32) -> f32 {
     // The CPU time of a listing and an empty cell, in shader evaluations,
     // measured about 634 and 207 on a desktop (RX 6600) and 68 and 21 on an
     // integrated GPU (HD 4600). Of the values in between, these lost the least
@@ -163,7 +217,9 @@ fn cell_size(curves: f32, length: f32, size: Point<f32>) -> f32 {
             curves
         } else {
             // Since curves are monotone, each crosses about `(w + h) / cell_size` grid lines.
-            curves + length / cell_size
+            // The radius widens what each covers, by the same number of cells in both directions.
+            let widening = 2.0 * radius / cell_size;
+            (curves * (1.0 + widening) + length / cell_size) * (1.0 + widening)
         };
         let area = cell_size.fast_min(size.x) * cell_size.fast_min(size.y) / 2.0;
         let empty_cells = (grid_cells(cell_size) - listings).fast_max(0.0);
@@ -219,25 +275,24 @@ struct Span {
 }
 
 impl Binner {
-    fn scale(&mut self, curves: &[PathCurve], scale: f32) -> (Point<f32>, Point<f32>, f32) {
+    /// The corners of the curves' bounds, and their length along both axes.
+    fn extent(&self) -> (Point<f32>, Point<f32>, f32) {
         let mut min = point(f32::INFINITY, f32::INFINITY);
         let mut max = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
         let mut length = 0.0;
-        self.input.clear();
-        self.input.extend(curves.iter().map(|curve| {
-            let curve = curve.scaled(scale);
+        for curve in &self.input {
             // The extents of a monotone curve can be computed from its endpoints.
             min.x = min.x.fast_min(curve.min_x());
             max.x = max.x.fast_max(curve.max_x());
             min.y = min.y.fast_min(curve.p0.y);
             max.y = max.y.fast_max(curve.p1.y);
             length += curve.max_x() - curve.min_x() + curve.p1.y - curve.p0.y;
-            curve
-        }));
+        }
         (min, max, length)
     }
 
-    fn find_spans(&mut self, grid: &Grid) {
+    fn find_spans(&mut self, grid: &Grid, shape: Shape) {
+        let margin = shape.margin();
         let cells = grid.rows * grid.columns;
         self.spans.clear();
         self.cell_ends.clear();
@@ -248,11 +303,11 @@ impl Binner {
             // This key sorts curves by leftmost x, which is used by the shader's early exit;
             // then by index, so that curves are totally ordered.
             let key = u64::from(ordered_bits(curve.min_x())) << 32 | index as u64;
-            for row in grid.row_of(curve.p0.y - MARGIN)..=grid.row_of(curve.p1.y + MARGIN) {
+            for row in grid.row_of(curve.p0.y - margin)..=grid.row_of(curve.p1.y + margin) {
                 let row_top = grid.y(row);
-                let (low, high) = curve.x_range(row_top - MARGIN, grid.y(row + 1) + MARGIN);
-                let first = grid.column_of(low - MARGIN);
-                let last = grid.column_of(high + MARGIN);
+                let (low, high) = curve.x_range(row_top - margin, grid.y(row + 1) + margin);
+                let first = grid.column_of(low - margin);
+                let last = grid.column_of(high + margin);
                 let cell = row * grid.columns + first;
                 let count = last + 1 - first;
                 self.spans.push(Span { cell, count, key });
@@ -266,7 +321,8 @@ impl Binner {
 
                 // If this curve contributes to cell backdrops, record its contribution
                 // in the first cell to the right of its span.
-                if curve.crosses(row_top)
+                if matches!(shape, Shape::Fill { .. })
+                    && curve.crosses(row_top)
                     && last + 1 < grid.columns
                     && let Some(step) = self.steps.get_mut(cell + count)
                 {
@@ -307,7 +363,7 @@ impl Binner {
         }
     }
 
-    fn merge_cells(&mut self, grid: &Grid, even_odd: bool) -> (Vec<PathTile>, Vec<PathCurve>) {
+    fn merge_cells(&mut self, grid: &Grid, shape: Shape) -> (Vec<PathTile>, Vec<PathCurve>) {
         let Binner {
             input,
             steps,
@@ -329,18 +385,33 @@ impl Binner {
                 let index = row * grid.columns + column;
                 backdrop += steps.get(index).copied().unwrap_or(0);
                 let cell_end = cell_ends.get(index).copied().unwrap_or(cell_start);
-                let list = (cell_start, cell_end);
+                let mut list = (cell_start, cell_end);
                 cell_start = cell_end;
 
                 let cell = grid.cell(column, row);
-                let quad = if list.0 == list.1 {
-                    fills(backdrop, even_odd).then(|| (cell.top_left(), cell.bottom_right()))
-                } else {
-                    let mut measure = Measure::new(cell, backdrop);
-                    for curve in listed(keys, input, list) {
-                        measure.add(curve);
+                let mut winding = backdrop;
+                let quad = match shape {
+                    Shape::Fill { even_odd } if list.0 == list.1 => {
+                        fills(backdrop, even_odd).then(|| (cell.top_left(), cell.bottom_right()))
                     }
-                    measure.quad(even_odd)
+                    Shape::Fill { even_odd } => {
+                        let mut measure = Measure::new(cell, backdrop);
+                        for curve in listed(keys, input, list) {
+                            measure.add(curve);
+                        }
+                        measure.quad(even_odd)
+                    }
+                    Shape::Stroke { radius } => {
+                        if listed(keys, input, list).any(|segment| cell.is_within(radius, segment))
+                        {
+                            // Like the inside of a fill, which lists nothing either.
+                            list = (cell_start, cell_start);
+                            winding = 1;
+                            Some((cell.top_left(), cell.bottom_right()))
+                        } else {
+                            cell.near(radius + MARGIN, listed(keys, input, list))
+                        }
+                    }
                 };
                 let Some((top_left, bottom_right)) = quad else {
                     continue;
@@ -348,7 +419,7 @@ impl Binner {
                 let run = Run {
                     start: column,
                     end: column + 1,
-                    backdrop,
+                    backdrop: winding,
                     list,
                     top_left,
                     bottom_right,
@@ -382,26 +453,9 @@ impl Binner {
                     }
                     None => {
                         let curve_start = curves.len();
-                        // Tiles are trimmed to their curves' extents, so the path is known to be
-                        // filled for pixels outside this box.
-                        let mut curves_top_left = point(f32::INFINITY, f32::INFINITY);
-                        let mut curves_bottom_right = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
-                        for curve in listed(keys, input, run.list) {
-                            // The rasterizer snaps tile edges to its subpixel grid, so it can
-                            // shade a pixel just outside a tile. Where the tile is trimmed, that
-                            // pixel would also be outside the box, and be wrongly filled. Dilate
-                            // the box by more than the largest snapping error to prevent this.
-                            const BOX_MARGIN: f32 = MARGIN + 1.0 / 16.0;
-
-                            curves_top_left.x =
-                                curves_top_left.x.fast_min(curve.min_x() - BOX_MARGIN);
-                            curves_top_left.y = curves_top_left.y.fast_min(curve.p0.y - BOX_MARGIN);
-                            curves_bottom_right.x =
-                                curves_bottom_right.x.fast_max(curve.max_x() + BOX_MARGIN);
-                            curves_bottom_right.y =
-                                curves_bottom_right.y.fast_max(curve.p1.y + BOX_MARGIN);
-                            curves.push(*curve);
-                        }
+                        curves.extend(listed(keys, input, run.list));
+                        let (curves_top_left, curves_bottom_right) =
+                            curve_box(shape, &curves[curve_start..]);
                         tiles.push(PathTile {
                             paint: 0,
                             curve_start: curve_start as u32,
@@ -421,6 +475,30 @@ impl Binner {
         }
         (tiles, curves)
     }
+}
+
+/// The corners of a box that contains every pixel a tile's curves affect. The path is known to fill
+/// the tile outside of it.
+fn curve_box(shape: Shape, curves: &[PathCurve]) -> (Point<f32>, Point<f32>) {
+    // Tiles are trimmed to their curves' extents, but the rasterizer snaps tile edges to its
+    // subpixel grid, so it can shade a pixel just outside a tile. Where the tile is trimmed, that
+    // pixel would also be outside the box, and be wrongly filled. Dilate the box by more than the
+    // largest snapping error to prevent this.
+    const BOX_MARGIN: f32 = MARGIN + 1.0 / 16.0;
+
+    let mut min = point(f32::INFINITY, f32::INFINITY);
+    let mut max = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
+    // A stroke doesn't fill a tile outside of the segments the tile lists.
+    if matches!(shape, Shape::Stroke { .. }) && !curves.is_empty() {
+        return (max, min);
+    }
+    for curve in curves {
+        min.x = min.x.fast_min(curve.min_x() - BOX_MARGIN);
+        min.y = min.y.fast_min(curve.p0.y - BOX_MARGIN);
+        max.x = max.x.fast_max(curve.max_x() + BOX_MARGIN);
+        max.y = max.y.fast_max(curve.p1.y + BOX_MARGIN);
+    }
+    (min, max)
 }
 
 /// Maps finite floats to integers in the same order.
@@ -484,14 +562,21 @@ struct Grid {
 }
 
 impl Grid {
-    fn covering(min: Point<f32>, max: Point<f32>, curves: usize, length: f32) -> Option<Self> {
-        let left = (min.x - MARGIN).floor();
-        let top = (min.y - MARGIN).floor();
-        let size = point(max.x + MARGIN - left, max.y + MARGIN - top);
+    fn covering(
+        min: Point<f32>,
+        max: Point<f32>,
+        curves: usize,
+        length: f32,
+        shape: Shape,
+    ) -> Option<Self> {
+        let margin = shape.margin();
+        let left = (min.x - margin).floor();
+        let top = (min.y - margin).floor();
+        let size = point(max.x + margin - left, max.y + margin - top);
         if !(size.x.is_finite() && size.y.is_finite()) {
             return None;
         }
-        let cell_size = cell_size(curves as f32, length, size);
+        let cell_size = cell_size(curves as f32, length, size, shape.radius());
         Some(Self {
             left,
             top,
@@ -544,6 +629,43 @@ impl Cell {
 
     fn bottom_right(self) -> Point<f32> {
         point(self.right, self.bottom)
+    }
+
+    /// Whether every pixel is entirely within `radius` of the same segment.
+    fn is_within(self, radius: f32, segment: &PathCurve) -> bool {
+        // The rasterizer can shade pixels whose centers are just outside of the cell.
+        let radius = radius - MARGIN;
+        // What is within a distance of a segment is convex, so checking the corners is enough.
+        radius > 0.0
+            && [
+                self.top_left(),
+                point(self.right, self.top),
+                point(self.left, self.bottom),
+                self.bottom_right(),
+            ]
+            .into_iter()
+            .all(|corner| segment.distance_squared(corner) <= radius * radius)
+    }
+
+    /// The part of the cell that is within `margin` of the bounds of `segments`, if any.
+    fn near<'a>(
+        self,
+        margin: f32,
+        segments: impl Iterator<Item = &'a PathCurve>,
+    ) -> Option<(Point<f32>, Point<f32>)> {
+        let mut min = point(f32::INFINITY, f32::INFINITY);
+        let mut max = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for segment in segments {
+            min.x = min.x.fast_min(segment.min_x());
+            max.x = max.x.fast_max(segment.max_x());
+            min.y = min.y.fast_min(segment.p0.y);
+            max.y = max.y.fast_max(segment.p1.y);
+        }
+        let left = (min.x - margin).fast_max(self.left);
+        let top = (min.y - margin).fast_max(self.top);
+        let right = (max.x + margin).fast_min(self.right);
+        let bottom = (max.y + margin).fast_min(self.bottom);
+        (left < right && top < bottom).then(|| (point(left, top), point(right, bottom)))
     }
 }
 
@@ -644,6 +766,19 @@ impl PathCurve {
         self.p0.x.fast_max(self.p1.x)
     }
 
+    /// The square of how far `position` is from a straight segment.
+    pub(super) fn distance_squared(&self, position: Point<f32>) -> f32 {
+        let offset = position - self.p0;
+        let length_squared = self.b.x * self.b.x + self.b.y * self.b.y;
+        let t = if length_squared > 0.0 {
+            ((offset.x * self.b.x + offset.y * self.b.y) / length_squared).fast_clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let nearest = offset - self.b * t;
+        nearest.x * nearest.x + nearest.y * nearest.y
+    }
+
     fn step(&self) -> i32 {
         if self.sign < 0.0 { -1 } else { 1 }
     }
@@ -707,7 +842,9 @@ fn monotone_quadratic_root(a: f32, b: f32, c: f32, direction: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::{
-        ContentMask, PaintedPath, Path, PathBuilder, Pixels, Scene, black, path::Outline, px, size,
+        ContentMask, PaintedPath, Path, PathBuilder, Pixels, Scene, black,
+        path::{Outline, PathShape},
+        px, size,
     };
     use gpui_util::collections::FxHashMap;
 
@@ -811,9 +948,11 @@ mod tests {
             ("stroke", stroke),
             ("dashed stroke", dashed),
         ] {
-            let (curves, _) = builder.outline().unwrap();
+            let PathShape::Fill { curves, .. } = builder.build().unwrap().shape else {
+                panic!("{name} isn't filled");
+            };
             let mut balance = FxHashMap::<(u32, u32), i32>::default();
-            for curve in &curves {
+            for curve in curves.iter() {
                 for (endpoint, step) in curve.endpoints() {
                     *balance
                         .entry((endpoint.x.to_bits(), endpoint.y.to_bits()))

@@ -1018,7 +1018,7 @@ struct PathPaint {
     Bounds content_mask;
     Background color;
     uint even_odd;
-    uint pad;
+    float stroke_radius;
 };
 
 StructuredBuffer<PathTile> path_tiles: register(t1);
@@ -1121,6 +1121,27 @@ void correct_for_endpoint(float2 endpoint, float step, float2 reference, float2 
     }
 }
 
+// How much of a pixel is within `radius` of the nearest of the tile's segments. The pixel is
+// treated as a pixel-wide line across the stroke, so strokes thinner than a pixel fade.
+float stroke_coverage(PathTile tile, float radius, float2 center) {
+    float nearest = 1e20;
+    [loop]
+    for (uint i = 0u; i < tile.curve_count; i++) {
+        PathCurve segment = path_curves[tile.curve_start + i];
+        if (min(segment.p0.x, segment.p1.x) - radius >= center.x + 0.5) {
+            break;
+        }
+        float2 offset = center - segment.p0;
+        float length_squared = dot(segment.b, segment.b);
+        float t = length_squared > 0.0 ? saturate(dot(offset, segment.b) / length_squared) : 0.0;
+        float2 to_segment = offset - segment.b * t;
+        nearest = min(nearest, dot(to_segment, to_segment));
+    }
+    float distance_to_line = sqrt(nearest);
+    return clamp(distance_to_line + 0.5, -radius, radius)
+        - clamp(distance_to_line - 0.5, -radius, radius);
+}
+
 float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
     float2 center = floor(input.position.xy) + 0.5;
     if (input.background.tag == 0u
@@ -1129,6 +1150,13 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
     }
     PathTile tile = path_tiles[input.tile_id];
     PathPaint paint = path_paints[tile.paint];
+    [branch]
+    if (paint.stroke_radius > 0.0 && tile.curve_count > 0u) {
+        float4 stroke_color =
+            background_color(input.background, paint.color, paint.bounds, input.position.xy);
+        stroke_color.a *= stroke_coverage(tile, paint.stroke_radius, center);
+        return stroke_color;
+    }
 
     float2 winding = float(tile.backdrop);
     float2 weight = float2(0.0, 0.0);

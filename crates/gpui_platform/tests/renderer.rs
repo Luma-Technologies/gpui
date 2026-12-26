@@ -8,10 +8,10 @@ use std::borrow::Cow;
 use anyhow::{Context as _, Result};
 use gpui::{
     AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
-    Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
-    PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
-    ScaledPixels, Scene, SharedString, Size, TransformationMatrix, linear_color_stop,
-    linear_gradient,
+    Corners, DevicePixels, Edges, Hsla, ImageId, LineCap, LineJoin, MonochromeSprite, PaintedPath,
+    PathBuilder, PathStyle, PlatformAtlas, PlatformHeadlessRenderer, Point, PolychromeSprite, Quad,
+    RenderImageParams, RenderSvgParams, ScaledPixels, Scene, SharedString, Size, StrokeOptions,
+    TransformationMatrix, linear_color_stop, linear_gradient, point, px,
 };
 
 /// Channels may differ by this much from the expected value, so the assertions hold across
@@ -163,6 +163,101 @@ fn quads_draw_with_distinct_colors() -> Result<()> {
     assert_pixel(&image, 24, 16, RED);
     assert_pixel(&image, 40, 16, BLUE);
     assert_pixel(&image, 56, 16, BLUE);
+    Ok(())
+}
+
+/// A stroke of these points with round caps and joins.
+fn round_stroke(width: f32, points: &[(f32, f32)], color: Hsla) -> Result<PaintedPath> {
+    let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    }));
+    for (index, &(x, y)) in points.iter().enumerate() {
+        let position = point(px(x), px(y));
+        if index == 0 {
+            path.move_to(position);
+        } else {
+            path.line_to(position);
+        }
+    }
+    let mask = ContentMask {
+        bounds: Bounds::new(
+            Point::default(),
+            device_size(256, 256).map(|size| px(size.0 as f32)),
+        ),
+    };
+    Ok(PaintedPath::new(path.build()?, 1., mask, color.into()))
+}
+
+#[test]
+fn round_strokes_are_even() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 128., 128., gpui::white()));
+    // Crosses itself at (40, 40), and is wide enough for tiles that it fills.
+    let points = [
+        (20., 40.),
+        (100., 40.),
+        (100., 100.),
+        (40., 100.),
+        (40., 10.),
+    ];
+    scene.insert_primitive(round_stroke(36., &points, gpui::black().opacity(0.5))?);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(128, 128))?;
+    let gray = [128, 128, 128, 255];
+    for (x, y) in [
+        (20, 40),
+        (40, 40),
+        (70, 40),
+        (100, 70),
+        (40, 70),
+        (50, 50),
+        (112, 32),
+    ] {
+        assert_pixel(&image, x, y, gray);
+    }
+    // The ends are round, and so are the corners.
+    for (x, y) in [(70, 70), (4, 24), (4, 56), (116, 116), (125, 40)] {
+        assert_pixel(&image, x, y, WHITE);
+    }
+    Ok(())
+}
+
+#[test]
+fn round_strokes_fade_at_their_edges() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    // Covers rows 9 and 10 and half of rows 8 and 11.
+    scene.insert_primitive(round_stroke(3., &[(8., 10.), (56., 10.)], gpui::black())?);
+    // Covers a quarter of row 30.
+    scene.insert_primitive(round_stroke(
+        0.25,
+        &[(8., 30.5), (56., 30.5)],
+        gpui::black(),
+    )?);
+    // Has no length, so it's only a dot.
+    scene.insert_primitive(round_stroke(10., &[(32., 48.), (32., 48.)], gpui::black())?);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    for (y, level) in [
+        (7, 255),
+        (8, 128),
+        (9, 0),
+        (10, 0),
+        (11, 128),
+        (12, 255),
+        (30, 191),
+    ] {
+        assert_pixel(&image, 32, y, [level, level, level, 255]);
+    }
+    assert_pixel(&image, 32, 48, BLACK);
+    assert_pixel(&image, 28, 48, BLACK);
+    assert_pixel(&image, 27, 43, WHITE);
+    assert_pixel(&image, 26, 48, WHITE);
     Ok(())
 }
 

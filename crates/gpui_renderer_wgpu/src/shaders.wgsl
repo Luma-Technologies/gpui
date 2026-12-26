@@ -1197,7 +1197,7 @@ struct PathPaint {
     content_mask: Bounds,
     color: Background,
     even_odd: u32,
-    pad: u32,
+    stroke_radius: f32,
 }
 
 struct PathTileVarying {
@@ -1297,6 +1297,28 @@ fn correct_for_endpoint(endpoint: vec2<f32>, step: f32, reference: vec2<f32>, ce
     }
 }
 
+// How much of a pixel is within `radius` of the nearest of the tile's segments. The pixel is
+// treated as a pixel-wide line across the stroke, so strokes thinner than a pixel fade.
+fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
+    var nearest = 1e20;
+    for (var i = 0u; i < tile.curve_count; i++) {
+        let segment = load_path_curve(tile.curve_start + i);
+        if (min(segment.p0.x, segment.p1.x) - radius >= center.x + 0.5) {
+            break;
+        }
+        let offset = center - segment.p0;
+        let length_squared = dot(segment.b, segment.b);
+        var t = 0.0;
+        if (length_squared > 0.0) {
+            t = saturate(dot(offset, segment.b) / length_squared);
+        }
+        let to_segment = offset - segment.b * t;
+        nearest = min(nearest, dot(to_segment, to_segment));
+    }
+    let distance = sqrt(nearest);
+    return clamp(distance + 0.5, -radius, radius) - clamp(distance - 0.5, -radius, radius);
+}
+
 @fragment
 fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
     let center = floor(input.position.xy) + 0.5;
@@ -1306,6 +1328,12 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
     }
     let tile = load_path_tile(input.tile_id);
     let paint = load_path_paint(tile.paint);
+    let prepared = PreparedBackground(input.background_color0, input.background_color1,
+        input.background_tag);
+    if (paint.stroke_radius > 0.0 && tile.curve_count > 0u) {
+        let color = background_color(prepared, paint.color, paint.bounds, input.position.xy);
+        return blend_color(color, stroke_coverage(tile, paint.stroke_radius, center));
+    }
 
     var winding = vec2<f32>(f32(tile.backdrop));
     var weight = vec2<f32>(0.0);
@@ -1336,8 +1364,6 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let prepared = PreparedBackground(input.background_color0, input.background_color1,
-        input.background_tag);
     let color = background_color(prepared, paint.color, paint.bounds, input.position.xy);
     return blend_color(color, coverage);
 }

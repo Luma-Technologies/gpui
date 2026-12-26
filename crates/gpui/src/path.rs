@@ -1,3 +1,4 @@
+mod stroke;
 mod winding;
 
 pub(crate) use winding::PathTiles;
@@ -21,6 +22,9 @@ pub enum PathStyle {
 }
 
 /// How to stroke a path.
+///
+/// Strokes with both [`LineCap::Round`] and [`LineJoin::Round`] are by far the cheapest to draw,
+/// because they don't need an outline. Prefer them for freehand drawing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StrokeOptions {
     /// Width of the stroke.
@@ -283,67 +287,79 @@ impl PathBuilder {
 
     /// Builds into a [`Path`].
     pub fn build(self) -> Result<Path, Error> {
-        let (curves, fill_rule) = self.outline()?;
-        Ok(Path::from_curves(curves, fill_rule))
-    }
-
-    /// The closed contours to fill, and the rule to fill them by.
-    fn outline(self) -> Result<(Vec<PathCurve>, FillRule), Error> {
         let path = if let Some(transform) = self.transform {
             self.raw.build().transformed(&transform)
         } else {
             self.raw.build()
         };
 
-        Ok(match self.style {
-            PathStyle::Stroke(options) => (
-                Self::stroke_outline(&path, &options, self.dash_array.as_deref())?,
-                FillRule::NonZero,
-            ),
-            PathStyle::Fill(options) => (Self::fill_outline(&path)?, options.fill_rule),
+        let shape = match self.style {
+            PathStyle::Stroke(options) => {
+                let line = Self::dashed_line(&path, self.dash_array.as_deref());
+                let is_round =
+                    options.line_cap == LineCap::Round && options.line_join == LineJoin::Round;
+                if is_round {
+                    PathShape::Stroke {
+                        line: stroke::center_line(line.as_ref(), options.line_width).into(),
+                        width: options.line_width,
+                    }
+                } else {
+                    PathShape::Fill {
+                        curves: Self::stroke_outline(line, &options)?.into(),
+                        even_odd: false,
+                    }
+                }
+            }
+            PathStyle::Fill(options) => PathShape::Fill {
+                curves: Self::fill_outline(&path)?.into(),
+                even_odd: matches!(options.fill_rule, FillRule::EvenOdd),
+            },
+        };
+        Ok(Path { shape })
+    }
+
+    /// The line to stroke, cut into dashes. Returns [`None`] for empty geometry.
+    fn dashed_line(
+        path: &lyon_path::Path,
+        dash_array: Option<&[Pixels]>,
+    ) -> Option<tiny_skia_path::Path> {
+        let line = skia_path(path)?;
+        let Some(dash_array) = dash_array else {
+            return Some(line);
+        };
+        let array = dash_array.iter().map(|length| length.0).collect();
+        Some(match tiny_skia_path::StrokeDash::new(array, 0.0) {
+            Some(dash) => line.dash(&dash, STROKE_RESOLUTION_SCALE).unwrap_or(line),
+            // An invalid dash array strokes undashed, as in SVG.
+            None => line,
         })
     }
 
     fn stroke_outline(
-        path: &lyon_path::Path,
+        line: Option<tiny_skia_path::Path>,
         options: &StrokeOptions,
-        dash_array: Option<&[Pixels]>,
     ) -> Result<Vec<PathCurve>, Error> {
-        let outline = skia_path(path)
-            .map(|skia_path| match dash_array {
-                Some(dash_array) => {
-                    let array = dash_array.iter().map(|length| length.0).collect();
-                    match tiny_skia_path::StrokeDash::new(array, 0.0) {
-                        Some(dash) => skia_path
-                            .dash(&dash, STROKE_RESOLUTION_SCALE)
-                            .unwrap_or(skia_path),
-                        // An invalid dash array strokes undashed, as in SVG.
-                        None => skia_path,
-                    }
-                }
-                None => skia_path,
-            })
-            .and_then(|skia_path| {
-                skia_path.stroke(
-                    &tiny_skia_path::Stroke {
-                        width: options.line_width,
-                        miter_limit: options.miter_limit,
-                        line_cap: match options.line_cap {
-                            LineCap::Butt => tiny_skia_path::LineCap::Butt,
-                            LineCap::Square => tiny_skia_path::LineCap::Square,
-                            LineCap::Round => tiny_skia_path::LineCap::Round,
-                        },
-                        line_join: match options.line_join {
-                            LineJoin::Miter => tiny_skia_path::LineJoin::Miter,
-                            LineJoin::MiterClip => tiny_skia_path::LineJoin::MiterClip,
-                            LineJoin::Round => tiny_skia_path::LineJoin::Round,
-                            LineJoin::Bevel => tiny_skia_path::LineJoin::Bevel,
-                        },
-                        dash: None,
+        let outline = line.and_then(|line| {
+            line.stroke(
+                &tiny_skia_path::Stroke {
+                    width: options.line_width,
+                    miter_limit: options.miter_limit,
+                    line_cap: match options.line_cap {
+                        LineCap::Butt => tiny_skia_path::LineCap::Butt,
+                        LineCap::Square => tiny_skia_path::LineCap::Square,
+                        LineCap::Round => tiny_skia_path::LineCap::Round,
                     },
-                    STROKE_RESOLUTION_SCALE,
-                )
-            });
+                    line_join: match options.line_join {
+                        LineJoin::Miter => tiny_skia_path::LineJoin::Miter,
+                        LineJoin::MiterClip => tiny_skia_path::LineJoin::MiterClip,
+                        LineJoin::Round => tiny_skia_path::LineJoin::Round,
+                        LineJoin::Bevel => tiny_skia_path::LineJoin::Bevel,
+                    },
+                    dash: None,
+                },
+                STROKE_RESOLUTION_SCALE,
+            )
+        });
         let Some(outline) = outline else {
             return Ok(Vec::new());
         };
@@ -410,47 +426,96 @@ pub struct PathTile {
     pub curves_bottom_right: Point<f32>,
 }
 
-/// A filled path, ready to paint. Build one with [`PathBuilder`].
+/// A filled or stroked path, ready to paint. Build one with [`PathBuilder`].
 #[derive(Clone, Debug)]
 pub struct Path {
-    /// Closed contours of monotone curves, in logical pixels.
-    curves: Arc<[PathCurve]>,
-    even_odd: bool,
+    shape: PathShape,
+}
+
+/// What a path covers, in logical pixels.
+#[derive(Clone, Debug)]
+enum PathShape {
+    /// The inside of closed contours of monotone curves.
+    Fill {
+        curves: Arc<[PathCurve]>,
+        even_odd: bool,
+    },
+    /// Everything within half of `width` of the line.
+    Stroke {
+        line: Arc<[CenterCurve]>,
+        width: f32,
+    },
+}
+
+/// A piece of the line through the middle of a stroke: a quadratic Bézier curve, or a straight
+/// line if the control point is one of the ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CenterCurve {
+    from: Point<f32>,
+    ctrl: Point<f32>,
+    to: Point<f32>,
 }
 
 impl Path {
-    fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
-        Self {
-            curves: curves.into(),
-            even_odd: matches!(fill_rule, FillRule::EvenOdd),
-        }
-    }
-
     /// Scales the path around the zero point, then moves it by `offset`.
     pub(crate) fn scaled(&self, scale: f32, offset: Point<Pixels>) -> Self {
         let offset = offset.map(|offset| offset.0);
-        let curves = self.curves.iter().map(|curve| {
-            let curve = curve.scaled(scale);
-            PathCurve {
-                p0: curve.p0 + offset,
-                p1: curve.p1 + offset,
-                ..curve
+        let shape = match &self.shape {
+            PathShape::Fill { curves, even_odd } => PathShape::Fill {
+                curves: curves
+                    .iter()
+                    .map(|curve| {
+                        let curve = curve.scaled(scale);
+                        PathCurve {
+                            p0: curve.p0 + offset,
+                            p1: curve.p1 + offset,
+                            ..curve
+                        }
+                    })
+                    .collect(),
+                even_odd: *even_odd,
+            },
+            PathShape::Stroke { line, width } => {
+                let transform = |p: Point<f32>| p * scale + offset;
+                PathShape::Stroke {
+                    line: line
+                        .iter()
+                        .map(|curve| CenterCurve {
+                            from: transform(curve.from),
+                            ctrl: transform(curve.ctrl),
+                            to: transform(curve.to),
+                        })
+                        .collect(),
+                    width: width * scale,
+                }
             }
-        });
-        Self {
-            curves: curves.collect(),
-            even_odd: self.even_odd,
-        }
+        };
+        Self { shape }
     }
 
     pub(crate) fn even_odd(&self) -> bool {
-        self.even_odd
+        match self.shape {
+            PathShape::Fill { even_odd, .. } => even_odd,
+            PathShape::Stroke { .. } => false,
+        }
     }
 
-    /// Bin the curves into tiles in device pixels, for painting at the given
+    /// Half of the width of a stroke that is painted from its center line, in logical pixels, or
+    /// zero for anything else.
+    pub(crate) fn stroke_radius(&self) -> f32 {
+        match self.shape {
+            PathShape::Fill { .. } => 0.,
+            PathShape::Stroke { width, .. } => width / 2.,
+        }
+    }
+
+    /// Bin the path into tiles in device pixels, for painting at the given
     /// display scale.
     pub(crate) fn bin(&self, scale: f32) -> PathTiles {
-        winding::bin(&self.curves, self.even_odd, scale)
+        match &self.shape {
+            PathShape::Fill { curves, even_odd } => winding::bin_fill(curves, *even_odd, scale),
+            PathShape::Stroke { line, width } => winding::bin_stroke(line, width / 2., scale),
+        }
     }
 }
 

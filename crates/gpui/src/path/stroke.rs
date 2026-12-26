@@ -1,0 +1,384 @@
+//! Strokes with round caps and joins, by distance.
+//!
+//! Such a stroke covers everything within half of its width of the line through its middle. So
+//! instead of outlining it, we split the line into straight segments, and the GPU computes the
+//! distance from each pixel to the nearest one. Since only the nearest segment counts, the ones
+//! that overlap don't show through each other in translucent strokes.
+//!
+//! The segments are binned into tiles like the curves of a fill; see [`winding`](super::winding).
+
+use super::CenterCurve;
+use crate::{PathCurve, Point, point};
+
+/// How far a segment may be from the curve it replaces, in device pixels.
+const FLATNESS: f32 = 0.1;
+
+/// How far a quadratic curve may be from the cubic one it replaces, in logical pixels.
+const CUBIC_TOLERANCE: f32 = 1. / 16.;
+
+/// The line through the middle of a stroke of `path`, or nothing if it can't be stroked.
+pub(super) fn center_line(path: Option<&tiny_skia_path::Path>, width: f32) -> Vec<CenterCurve> {
+    let Some(path) = path.filter(|_| width > 0. && width.is_finite()) else {
+        return Vec::new();
+    };
+    let at = |p: tiny_skia_path::Point| point(p.x, p.y);
+    let mut line = Vec::with_capacity(path.len());
+    let mut start = Point::default();
+    let mut from = start;
+    let mut is_empty = true;
+    for segment in path.segments() {
+        match segment {
+            tiny_skia_path::PathSegment::MoveTo(to) => {
+                start = at(to);
+                from = start;
+                is_empty = true;
+                continue;
+            }
+            tiny_skia_path::PathSegment::LineTo(to) => line.push(CenterCurve {
+                from,
+                ctrl: from,
+                to: at(to),
+            }),
+            tiny_skia_path::PathSegment::QuadTo(ctrl, to) => line.push(CenterCurve {
+                from,
+                ctrl: at(ctrl),
+                to: at(to),
+            }),
+            tiny_skia_path::PathSegment::CubicTo(ctrl1, ctrl2, to) => {
+                let lyon_point = |p: Point<f32>| lyon_path::math::point(p.x, p.y);
+                let cubic = lyon_path::geom::CubicBezierSegment {
+                    from: lyon_point(from),
+                    ctrl1: lyon_point(at(ctrl1)),
+                    ctrl2: lyon_point(at(ctrl2)),
+                    to: lyon_point(at(to)),
+                };
+                cubic.for_each_quadratic_bezier(CUBIC_TOLERANCE, &mut |quadratic| {
+                    line.push(CenterCurve {
+                        from: point(quadratic.from.x, quadratic.from.y),
+                        ctrl: point(quadratic.ctrl.x, quadratic.ctrl.y),
+                        to: point(quadratic.to.x, quadratic.to.y),
+                    });
+                });
+            }
+            // Closing a contour without length draws a dot.
+            tiny_skia_path::PathSegment::Close => {
+                if is_empty || from != start {
+                    line.push(CenterCurve {
+                        from,
+                        ctrl: from,
+                        to: start,
+                    });
+                }
+            }
+        }
+        is_empty = false;
+        from = line.last().map_or(start, |curve| curve.to);
+    }
+    line
+}
+
+/// Adds the straight segments that `curve` is drawn as at `scale`, in device pixels.
+pub(super) fn flatten(curve: &CenterCurve, scale: f32, segments: &mut Vec<PathCurve>) {
+    let CenterCurve { from, ctrl, to } = *curve;
+    let (from, ctrl, to) = (from * scale, ctrl * scale, to * scale);
+    if ctrl == from || ctrl == to {
+        segments.push(PathCurve::line(from, to));
+        return;
+    }
+    // Splitting a quadratic curve evenly into `n` segments leaves them `bend / 4n²` away.
+    let bend = from - ctrl * 2. + to;
+    let count = (bend.x.hypot(bend.y) / (4. * FLATNESS)).sqrt().ceil();
+    let count = count.clamp(1., MAX_SEGMENTS) as usize;
+    let mut previous = from;
+    for index in 1..=count {
+        let next = if index == count {
+            to
+        } else {
+            let t = index as f32 / count as f32;
+            bend * (t * t) + (ctrl - from) * (2. * t) + from
+        };
+        segments.push(PathCurve::line(previous, next));
+        previous = next;
+    }
+}
+
+/// Only reached by curves that are far larger than any window.
+const MAX_SEGMENTS: f32 = 1024.;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Background, Bounds, ContentMask, PaintedPath, PathBuilder, PathStyle, Pixels, Scene,
+        StrokeOptions, black, path::PathShape, px, size,
+    };
+    use lyon_path::{LineCap, LineJoin};
+
+    fn round(width: f32) -> StrokeOptions {
+        StrokeOptions {
+            line_width: width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        }
+    }
+
+    fn at(x: f32, y: f32) -> Point<Pixels> {
+        point(px(x), px(y))
+    }
+
+    type Draw = fn(&mut PathBuilder);
+
+    /// Lines with everything a stroke can have, within 100 by 100 pixels.
+    const LINES: [(&str, Draw); 9] = [
+        ("polyline", |path| {
+            path.move_to(at(20., 20.));
+            path.line_to(at(80., 30.));
+            path.line_to(at(25., 45.));
+            path.line_to(at(25., 80.));
+        }),
+        ("dense", |path| {
+            path.move_to(at(20., 50.));
+            for step in 1..=200 {
+                let t = step as f32 / 200.;
+                path.line_to(at(20. + 60. * t, 50. + 25. * (t * 11.).sin()));
+            }
+        }),
+        ("back over itself", |path| {
+            path.move_to(at(20., 50.));
+            path.line_to(at(80., 50.));
+            path.line_to(at(30., 50.));
+            path.line_to(at(50., 20.));
+            path.line_to(at(50., 80.));
+        }),
+        ("quadratic", |path| {
+            path.move_to(at(20., 80.));
+            path.curve_to(at(80., 80.), at(50., -20.));
+        }),
+        ("cubic", |path| {
+            path.move_to(at(20., 50.));
+            path.cubic_bezier_to(at(80., 50.), at(90., -10.), at(10., 110.));
+        }),
+        ("closed", |path| {
+            path.move_to(at(30., 30.));
+            path.line_to(at(70., 35.));
+            path.line_to(at(50., 75.));
+            path.close();
+        }),
+        ("dots", |path| {
+            path.move_to(at(30., 30.));
+            path.line_to(at(30., 30.));
+            path.move_to(at(70., 70.));
+            path.line_to(at(70., 70.));
+            path.close();
+        }),
+        ("only moved to", |path| {
+            path.move_to(at(30., 30.));
+            path.move_to(at(70., 70.));
+        }),
+        ("several", |path| {
+            path.move_to(at(20., 20.));
+            path.line_to(at(40., 80.));
+            path.close();
+            path.line_to(at(60., 20.));
+            path.move_to(at(80., 20.));
+            path.line_to(at(80., 80.));
+        }),
+    ];
+
+    fn build(draw: Draw, options: StrokeOptions, dashes: &[Pixels]) -> PathBuilder {
+        let mut path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+        if !dashes.is_empty() {
+            path = path.dash_array(dashes);
+        }
+        draw(&mut path);
+        path
+    }
+
+    /// Whether the outline that other strokes are drawn with contains a position.
+    fn outline(draw: Draw, width: f32, dashes: &[Pixels]) -> impl Fn(Point<f32>) -> bool {
+        let options = round(width);
+        let path = build(draw, options, dashes).raw.build();
+        let line = PathBuilder::dashed_line(&path, (!dashes.is_empty()).then_some(dashes));
+        let curves = PathBuilder::stroke_outline(line, &options).unwrap();
+        move |position| {
+            let winding: f32 = curves
+                .iter()
+                .filter(|curve| curve.p0.y <= position.y && position.y < curve.p1.y)
+                .filter(|curve| {
+                    // The curves are monotone, so bisecting finds where they cross.
+                    let (mut low, mut high) = (0., 1.);
+                    for _ in 0..24 {
+                        let t = (low + high) / 2.;
+                        if (curve.a.y * t + curve.b.y) * t + curve.p0.y < position.y {
+                            low = t;
+                        } else {
+                            high = t;
+                        }
+                    }
+                    (curve.a.x * low + curve.b.x) * low + curve.p0.x < position.x
+                })
+                .map(|curve| curve.sign)
+                .sum();
+            winding != 0.
+        }
+    }
+
+    /// The coverage that the shader computes for a pixel, in every tile that has it.
+    fn coverages(path: &crate::Path, scale: f32, center: Point<f32>) -> Vec<f32> {
+        let tiles = path.bin(scale);
+        let radius = path.stroke_radius() * scale;
+        tiles
+            .tiles()
+            .iter()
+            .filter(|tile| {
+                tile.top_left.x <= center.x
+                    && tile.top_left.y <= center.y
+                    && center.x < tile.bottom_right.x
+                    && center.y < tile.bottom_right.y
+            })
+            .map(|tile| {
+                if tile.curve_count == 0 {
+                    return if tile.backdrop != 0 { 1. } else { 0. };
+                }
+                let start = tile.curve_start as usize;
+                let mut nearest = f32::INFINITY;
+                for segment in &tiles.curves()[start..start + tile.curve_count as usize] {
+                    if segment.p0.x.min(segment.p1.x) - radius >= center.x + 0.5 {
+                        break;
+                    }
+                    nearest = nearest.min(segment.distance_squared(center));
+                }
+                let distance = nearest.sqrt();
+                (distance + 0.5).clamp(-radius, radius) - (distance - 0.5).clamp(-radius, radius)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn round_strokes_cover_what_their_outlines_do() {
+        let dashes = [px(9.), px(14.)];
+        for (name, draw) in LINES {
+            for (width, dashes) in [(3., &[][..]), (14., &[]), (45., &[]), (6., &dashes)] {
+                let path = build(draw, round(width), dashes).build().unwrap();
+                assert!(matches!(path.shape, PathShape::Stroke { .. }));
+                let covers = outline(draw, width, dashes);
+                for scale in [0.5, 1.25, 4.] {
+                    // Beyond the pixel's corners by as much as the outline can be off.
+                    let reach = 0.75 + 0.2 * scale;
+                    let mut covered = 0;
+                    for index in 0..1500 {
+                        // Spread out evenly, at centers of pixels.
+                        let x = (index as f32 * 0.618_034).fract() * 140. - 20.;
+                        let y = (index as f32 * 0.414_214).fract() * 140. - 20.;
+                        let center = point(x * scale, y * scale).map(|c| c.floor() + 0.5);
+                        let near = [
+                            (reach, 0.),
+                            (-reach, 0.),
+                            (0., reach),
+                            (0., -reach),
+                            (0., 0.),
+                        ]
+                        .map(|(x, y)| covers(point(center.x + x, center.y + y) / scale));
+                        let coverages = coverages(&path, scale, center);
+                        assert!(coverages.len() <= 1, "{name} has overlapping tiles");
+                        let coverage = coverages.into_iter().sum::<f32>();
+                        let what = || format!("{name}, {width} wide, {scale}x, {center:?}");
+                        if near.iter().all(|&is_covered| is_covered) {
+                            covered += 1;
+                            // Where two parts of the line are side by side, each can cover half.
+                            assert!(coverage >= 0.5, "{coverage} for {}", what());
+                        } else if near.iter().all(|&is_covered| !is_covered) {
+                            assert!(coverage < 0.05, "{coverage} for {}", what());
+                        }
+                    }
+                    let is_empty = name == "only moved to";
+                    let is_thin = width * scale < 10. || name == "dots";
+                    assert!(covered > 0 || is_empty || is_thin, "{name} covers nothing");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strokes_thinner_than_a_pixel_fade() {
+        let draw: Draw = |path| {
+            path.move_to(at(0., 10.5));
+            path.line_to(at(20., 10.5));
+        };
+        for width in [0.25, 0.5, 1.] {
+            let path = build(draw, round(width), &[]).build().unwrap();
+            let rows = [9.5, 10.5, 11.5].map(|y| coverages(&path, 1., point(10.5, y)));
+            assert!((rows.concat().iter().sum::<f32>() - width).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn wide_strokes_are_solid_inside() {
+        let draw: Draw = |path| {
+            path.move_to(at(0., 0.));
+            for step in 1..=1000 {
+                path.line_to(at(2. * step as f32, 0.));
+            }
+        };
+        let tiles = build(draw, round(400.), &[]).build().unwrap().bin(1.);
+        let solid = tiles.tiles().iter().filter(|tile| tile.curve_count == 0);
+        let area: f32 = solid
+            .map(|tile| tile.bottom_right - tile.top_left)
+            .map(|size| size.x * size.y)
+            .sum();
+        assert!(area > 0.75 * 2000. * 400., "only {area} pixels are solid");
+    }
+
+    #[test]
+    fn strokes_that_cannot_be_drawn_are_empty() {
+        let draw = LINES[0].1;
+        for width in [0., -1., f32::NAN, f32::INFINITY] {
+            let path = build(draw, round(width), &[]).build().unwrap();
+            assert!(path.bin(2.).tiles().is_empty(), "{width} wide");
+        }
+        let path = build(draw, round(f32::MAX), &[]).build().unwrap();
+        assert!(path.bin(4.).tiles().is_empty());
+    }
+
+    #[test]
+    fn scaled_strokes_are_the_same_as_ones_drawn_at_that_scale() {
+        for (name, draw) in LINES {
+            let path = build(draw, round(6.), &[]).build().unwrap();
+            let scaled = path.scaled(3., at(5., 7.));
+            let mut builder = build(draw, round(18.), &[]);
+            builder.scale(3.);
+            builder.translate(at(5., 7.));
+            let expected = builder.build().unwrap();
+            for index in 0..300 {
+                let x = (index as f32 * 0.618_034).fract() * 330.;
+                let y = (index as f32 * 0.414_214).fract() * 330.;
+                let center = point(x.floor() + 0.5, y.floor() + 0.5);
+                let [actual, expected] = [&scaled, &expected]
+                    .map(|path| coverages(path, 1., center).into_iter().sum::<f32>());
+                assert!((actual - expected).abs() < 0.2, "{name} at {center:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn painted_bounds_contain_the_whole_stroke() {
+        let draw: Draw = |path| {
+            path.move_to(at(50., 50.));
+            path.line_to(at(80., 50.));
+        };
+        let mask = Bounds::new(at(0., 0.), size(px(200.), px(200.)));
+        let path = PaintedPath::new(
+            build(draw, round(20.), &[]).build().unwrap(),
+            2.,
+            ContentMask { bounds: mask },
+            Background::from(black()),
+        );
+        let mut scene = Scene::default();
+        scene.insert_primitive(path);
+        scene.finish();
+        let bounds = scene.paths[0].bounds;
+        assert!(bounds.origin.x.0 <= 80. && bounds.origin.y.0 <= 80.);
+        assert!(bounds.right().0 >= 180. && bounds.bottom().0 >= 120.);
+    }
+}
