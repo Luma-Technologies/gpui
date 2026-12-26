@@ -134,6 +134,9 @@ impl Scene {
     /// first, and then draws that with `opacity` and `blend_mode`.
     ///
     /// Layers that are open stay open around the composite.
+    ///
+    /// Don't insert subpixel sprites in between. They have an alpha for each color, which the
+    /// texture has no place for. [`Window`](crate::Window) paints monochrome sprites instead.
     pub fn push_composite(&mut self, opacity: f32, blend_mode: BlendMode) {
         let mut scene = self.spare_scenes.pop().unwrap_or_default();
         scene.clear();

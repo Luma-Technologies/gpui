@@ -434,8 +434,8 @@ impl Scene {
         self.native_view_paint_order = first_painted;
     }
 
-    /// Finishes the scene and what it composites, keeping only the occurrences of native views
-    /// that are in `first_painted`.
+    /// Finishes the scene and what it composites, keeping only the occurrences of the native views
+    /// in `first_painted` that are in there.
     fn finish_with_native_views(&mut self, first_painted: &[(NativeViewId, HitboxId)]) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
         let keys = &mut self.sort_keys;
@@ -478,8 +478,13 @@ impl Scene {
     /// isn't always the first in the drawing order, which depends on what each
     /// occurrence overlaps.
     fn keep_first_painted_native_views(&mut self, first_painted: &[(NativeViewId, HitboxId)]) {
-        self.native_views
-            .retain(|native_view| first_painted.contains(&(native_view.id, native_view.hitbox_id)));
+        self.native_views.retain(|native_view| {
+            first_painted
+                .iter()
+                .find(|(id, _)| *id == native_view.id)
+                // It isn't in there if it was added to the scene without painting it.
+                .is_none_or(|(_, hitbox_id)| *hitbox_id == native_view.hitbox_id)
+        });
     }
 
     #[cfg_attr(
@@ -1635,6 +1640,23 @@ mod tests {
             .map(|native_view| native_view.bounds)
             .collect::<Vec<_>>();
         assert_eq!(shown, [square(0.)]);
+    }
+
+    #[test]
+    fn a_native_view_added_without_painting_it_is_kept() {
+        let native_view = |id: u64| PaintNativeView {
+            order: 0,
+            id: NativeViewId::for_test(id),
+            hitbox_id: HitboxId::placeholder(),
+            bounds: square(0.),
+            content_mask: ContentMask { bounds: square(0.) },
+            background: Hsla::default(),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(native_view(1));
+        scene.native_views.push(native_view(2));
+        scene.finish();
+        assert_eq!(scene.native_views.len(), 2);
     }
 
     #[test]

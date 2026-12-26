@@ -1554,6 +1554,7 @@ impl WgpuRendererCore {
         self.depth_texture = None;
         self.composite_targets.clear();
         self.resources.pass_globals.clear();
+        self.resources.atlas_texture_bind_groups.clear();
         self.replace_instance_data(INITIAL_INSTANCE_DATA_SIZE.min(self.max_instance_data_size));
     }
 
@@ -2884,6 +2885,17 @@ impl GpuFrameProfiler {
         })
     }
 
+    /// Makes room again for the queries of a frame that failed, and so was never submitted.
+    fn discard_last_frame(&mut self) {
+        let passes = self.passes_per_frame.pop().unwrap_or_default();
+        if let Some(timestamps) = &mut self.timestamps {
+            timestamps.reserved -= passes * 2;
+        }
+        if let Some(pass_statistics) = &mut self.pass_statistics {
+            pass_statistics.reserved -= passes;
+        }
+    }
+
     fn take_stats(&mut self, queue: &wgpu::Queue) -> anyhow::Result<gpui::GpuStats> {
         let mut stats = gpui::GpuStats::default();
         let passes_per_frame = std::mem::take(&mut self.passes_per_frame);
@@ -3152,7 +3164,7 @@ impl WgpuHeadlessRenderer {
         #[cfg(feature = "bench-support")]
         if result.is_err() && recorded_frame {
             if let Some(profiler) = &mut self.gpu_frame_profiler {
-                profiler.passes_per_frame.pop();
+                profiler.discard_last_frame();
             }
         }
         result?;
