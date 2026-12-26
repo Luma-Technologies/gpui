@@ -1267,6 +1267,10 @@ impl WindowGlyphCache {
         sprite_atlas: &dyn PlatformAtlas,
         text_atlas_cache: &mut WindowTextAtlasCache,
     ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        // An empty mask can still lie within the glyph, which would then be rasterized for nothing.
+        if mask.is_empty() {
+            return Ok(None);
+        }
         let entry = match self.entries.get_mut(&params) {
             Some(entry) => entry,
             None => {
@@ -1328,9 +1332,6 @@ pub struct Window {
     sprite_atlas: Rc<dyn PlatformAtlas>,
     image_atlas_cache: WindowImageAtlasCache,
     text_atlas_cache: WindowTextAtlasCache,
-    /// The original dimensions of the SVGs painted so far, by their path in the atlas. They tell
-    /// whether an SVG is clipped without loading it again.
-    svg_sizes: FxHashMap<SharedString, Size<f32>>,
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
@@ -2519,7 +2520,6 @@ impl Window {
             sprite_atlas,
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
             text_atlas_cache: WindowTextAtlasCache::new(MAX_UNUSED_TEXT_ATLAS_BYTES),
-            svg_sizes: FxHashMap::default(),
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
@@ -4043,18 +4043,23 @@ impl Window {
             .as_mut()
             .unwrap()
             .clear_if_scale_factor_changed(self.scale_factor);
+        // Nothing else removes glyphs between frames, so this means the atlas was cleared.
+        if self.sprite_atlas.take_glyphs_invalidated() {
+            self.glyph_cache.clear();
+            self.text_atlas_cache.clear();
+        }
         if self.scale_factor != self.last_atlas_scale_factor && full_refresh {
             let scale_factor = self.scale_factor;
-            self.sprite_atlas.remove_where(&mut |key| match key {
+            let is_outdated = |key: &AtlasKey| match key {
                 AtlasKey::Glyph(params) => params.scale_factor != scale_factor,
                 AtlasKey::Svg(_) => true,
                 AtlasKey::Image(_) => false,
-            });
+            };
+            self.sprite_atlas.remove_where(&mut |key| is_outdated(key));
             self.sprite_atlas.take_glyphs_invalidated();
             self.glyph_cache.clear();
+            self.text_atlas_cache.remove_where(is_outdated);
             self.last_atlas_scale_factor = scale_factor;
-        } else if self.sprite_atlas.take_glyphs_invalidated() {
-            self.glyph_cache.clear();
         }
         self.draw_roots(cx);
 
@@ -5937,8 +5942,8 @@ impl Window {
                 .intersect(&content_mask.bounds)
                 .is_empty()
         };
-        let known_size = self.svg_sizes.get(&key.path).copied();
-        if known_size.is_some_and(is_clipped) {
+        let clipped_size = self.text_atlas_cache.clipped_svg_size(&key);
+        if clipped_size.is_some_and(is_clipped) {
             return Ok(());
         }
 
@@ -5957,17 +5962,17 @@ impl Window {
                 })?;
                 Ok(mask.flatten())
             })?;
-        if let Some(intrinsic) = parsed_size {
-            self.svg_sizes.insert(key.path.clone(), intrinsic);
-        }
         let Some(entry) = entry else {
+            if let Some(intrinsic) = parsed_size {
+                self.text_atlas_cache.record_clipped_svg(key, intrinsic);
+            }
             return Ok(());
         };
         if parsed_size.is_some() {
             self.text_atlas_cache
                 .record_rasterized(key.into(), &entry.tile);
         }
-        let intrinsic = match entry.svg_size.or(parsed_size).or(known_size) {
+        let intrinsic = match entry.svg_size.or(parsed_size) {
             Some(size) => size,
             None => {
                 let Some(size) = cx
@@ -10339,6 +10344,23 @@ mod tests {
             resolve(&mut cache, params, origin);
         }
         assert!(cache.entries.len() <= super::MAX_GLYPH_CACHE_ENTRIES);
+
+        // A collapsed clip can lie within a glyph, which isn't visible all the same.
+        let rasterized = platform.rasterize_calls.load(Ordering::SeqCst);
+        cache.clear();
+        atlas.clear();
+        let inside = point(ScaledPixels(5.), ScaledPixels(5.));
+        let collapsed = Bounds::new(inside, size(ScaledPixels(0.), ScaledPixels(20.)));
+        let glyph = cache.resolve_glyph(
+            visible_glyph,
+            origin,
+            collapsed,
+            &text_system,
+            &atlas,
+            &mut tiles,
+        );
+        assert!(glyph.unwrap().is_none());
+        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), rasterized);
     }
 
     struct EmptyView;

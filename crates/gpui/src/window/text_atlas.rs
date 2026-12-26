@@ -1,14 +1,20 @@
-use crate::{AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, PlatformAtlas, Scene};
-use gpui_util::collections::{FxHashMap, FxHashSet};
+use crate::{
+    AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, PlatformAtlas, RenderSvgParams, Scene,
+    Size,
+};
+use gpui_util::collections::FxHashMap;
 
 /// As much as for images. Zooming a page of text far in and back out fits, so the sizes on the way
 /// back aren't rasterized twice.
 pub(super) const MAX_UNUSED_TEXT_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 
+/// Far more than a window has at once, so that only sizes that are no longer painted reach it.
+const MAX_CLIPPED_SVGS: usize = 16_384;
+
 type TileKey = (AtlasTextureId, u32);
 
 struct RasterizedTile {
-    key: TileKey,
+    key: AtlasKey,
     bytes: usize,
     /// When the tile was rasterized or last found in use. Higher is later.
     last_used: u64,
@@ -19,60 +25,89 @@ struct RasterizedTile {
 ///
 /// Each size of a glyph or SVG is a tile of its own, so without this, zooming text or icons
 /// fills the atlas with sizes that may never be drawn again.
+///
+/// The atlas can reuse the place of a tile it dropped, so whatever else removes glyphs or SVGs
+/// from it has to be followed by [`Self::remove_where`] or [`Self::clear`].
 pub(super) struct WindowTextAtlasCache {
-    tiles: FxHashMap<AtlasKey, RasterizedTile>,
-    /// Tells color glyphs apart from images, which are drawn the same way.
-    color_glyphs: FxHashSet<TileKey>,
+    tiles: FxHashMap<TileKey, RasterizedTile>,
     bytes: usize,
     max_unused_bytes: usize,
     clock: u64,
+    /// The original dimensions of SVGs that weren't rasterized because they are clipped. They tell
+    /// whether an SVG still is without loading it again.
+    ///
+    /// The keys are those of the atlas, so an SVG whose content changes is loaded again exactly
+    /// when it would be if it had been rasterized.
+    clipped_svgs: FxHashMap<RenderSvgParams, Size<f32>>,
 }
 
 impl WindowTextAtlasCache {
     pub(super) fn new(max_unused_bytes: usize) -> Self {
         Self {
             tiles: FxHashMap::default(),
-            color_glyphs: FxHashSet::default(),
             bytes: 0,
             max_unused_bytes,
             clock: 0,
+            clipped_svgs: FxHashMap::default(),
         }
     }
 
     /// Records a tile that was just added to the atlas.
-    ///
-    /// Entries aren't removed when the atlas drops tiles on its own, such as after device loss.
-    /// They are replaced if the key is rasterized again, and otherwise go with the next sweep.
     pub(super) fn record_rasterized(&mut self, key: AtlasKey, tile: &AtlasTile) {
+        if let AtlasKey::Svg(params) = &key {
+            self.clipped_svgs.remove(params);
+        }
         let bytes = tile_bytes(tile);
         self.clock += 1;
-        let replaced = self.tiles.insert(
-            key,
-            RasterizedTile {
-                key: tile_key(tile),
-                bytes,
-                last_used: self.clock,
-            },
-        );
-        if let Some(replaced) = replaced {
-            self.forget(&replaced);
-        }
         self.bytes += bytes;
-        if tile.texture_id.kind == AtlasTextureKind::Polychrome {
-            self.color_glyphs.insert(tile_key(tile));
+        let rasterized = RasterizedTile {
+            key,
+            bytes,
+            last_used: self.clock,
+        };
+        if let Some(replaced) = self.tiles.insert(tile_key(tile), rasterized) {
+            self.bytes -= replaced.bytes;
         }
     }
 
-    fn forget(&mut self, tile: &RasterizedTile) {
-        self.bytes -= tile.bytes;
-        self.color_glyphs.remove(&tile.key);
+    /// Records that an SVG wasn't rasterized because it is clipped.
+    pub(super) fn record_clipped_svg(&mut self, params: RenderSvgParams, size: Size<f32>) {
+        if self.clipped_svgs.len() >= MAX_CLIPPED_SVGS {
+            self.clipped_svgs.clear();
+        }
+        self.clipped_svgs.insert(params, size);
+    }
+
+    /// The original dimensions of an SVG that was clipped when it was last painted.
+    pub(super) fn clipped_svg_size(&self, params: &RenderSvgParams) -> Option<Size<f32>> {
+        self.clipped_svgs.get(params).copied()
+    }
+
+    /// Forgets everything, after the atlas was cleared.
+    pub(super) fn clear(&mut self) {
+        self.tiles.clear();
+        self.bytes = 0;
+        self.clipped_svgs.clear();
+    }
+
+    /// Forgets tiles that were removed from the atlas, and which SVGs are clipped.
+    pub(super) fn remove_where(&mut self, is_removed: impl Fn(&AtlasKey) -> bool) {
+        self.tiles.retain(|_, tile| {
+            let is_removed = is_removed(&tile.key);
+            if is_removed {
+                self.bytes -= tile.bytes;
+            }
+            !is_removed
+        });
+        self.clipped_svgs.clear();
     }
 
     /// Removes the older tiles that `rendered_scene` doesn't use if those take up more than the
     /// limit. Returns whether any were removed.
     ///
     /// The newer half stays because it is the likeliest to be needed again, such as when zooming
-    /// back out.
+    /// back out. What is in use is only looked up while a window has more than the limit in
+    /// total. A tile that was last used before then counts as old as when it was rasterized.
     ///
     /// The scene is the only complete record of what is in use, because cached views replay their
     /// primitives from it without painting their text again.
@@ -85,33 +120,31 @@ impl WindowTextAtlasCache {
             return false;
         }
 
+        self.clock += 1;
         let monochrome = rendered_scene.monochrome_sprites.iter().map(|s| &s.tile);
         let subpixel = rendered_scene.subpixel_sprites.iter().map(|s| &s.tile);
         let polychrome = rendered_scene.polychrome_sprites.iter().map(|s| &s.tile);
-        let color_glyphs = polychrome.filter(|tile| self.color_glyphs.contains(&tile_key(tile)));
-        let mut used = FxHashSet::default();
-        let used_bytes: usize = monochrome
-            .chain(subpixel)
-            .chain(color_glyphs)
-            .filter(|tile| used.insert(tile_key(tile)))
-            .map(tile_bytes)
-            .sum();
+        let mut unused_bytes = self.bytes;
+        for tile in monochrome.chain(subpixel).chain(polychrome) {
+            // Images are drawn like color glyphs, but aren't tracked here.
+            if let Some(tile) = self.tiles.get_mut(&tile_key(tile))
+                && tile.last_used != self.clock
+            {
+                tile.last_used = self.clock;
+                unused_bytes -= tile.bytes;
+            }
+        }
         // Going through all tiles is slower, so only do it when some have to go.
-        if self.bytes.saturating_sub(used_bytes) <= self.max_unused_bytes {
+        if unused_bytes <= self.max_unused_bytes {
             return false;
         }
 
-        self.clock += 1;
-        let mut unused = Vec::new();
-        let mut unused_bytes = 0;
-        for (key, tile) in &mut self.tiles {
-            if used.contains(&tile.key) {
-                tile.last_used = self.clock;
-            } else {
-                unused_bytes += tile.bytes;
-                unused.push((tile.last_used, key.clone()));
-            }
-        }
+        let mut unused: Vec<_> = self
+            .tiles
+            .iter()
+            .filter(|(_, tile)| tile.last_used != self.clock)
+            .map(|(key, tile)| (tile.last_used, *key))
+            .collect();
         unused.sort_unstable_by_key(|(last_used, _)| *last_used);
 
         let mut removed_any = false;
@@ -120,8 +153,8 @@ impl WindowTextAtlasCache {
                 break;
             }
             if let Some(tile) = self.tiles.remove(&key) {
-                sprite_atlas.remove(&key);
-                self.forget(&tile);
+                sprite_atlas.remove(&tile.key);
+                self.bytes -= tile.bytes;
                 unused_bytes -= tile.bytes;
                 removed_any = true;
             }
@@ -149,8 +182,9 @@ mod tests {
     use crate::{
         AppContext as _, AssetSource, Context, Entity, FontId, GlyphId, IntoElement,
         ParentElement as _, Pixels, Render, RenderImage, SharedString, StyleRefinement,
-        Styled as _, TestAppContext, Transformation, VisualTestContext, Window, black, canvas, div,
-        img, point, px, scaled, svg, text_system::font_resolution_tests::CountingTextSystem,
+        Styled as _, TestAppContext, Transformation, TransformationMatrix, VisualTestContext,
+        Window, black, canvas, div, img, point, px, scaled, svg,
+        text_system::font_resolution_tests::CountingTextSystem,
     };
     use anyhow::Result;
     use image::{Frame, RgbaImage};
@@ -365,8 +399,6 @@ mod tests {
                     window.draw(cx).clear(cx);
                     assert!(!window.rendered_frame.scene.polychrome_sprites.is_empty());
                     let cache = &window.text_atlas_cache;
-                    let color_glyphs = if is_emoji { cache.tiles.len() } else { 0 };
-                    assert_eq!(cache.color_glyphs.len(), color_glyphs);
                     cache.bytes
                 })
             };
@@ -435,6 +467,175 @@ mod tests {
                 "at {top} + {moved}"
             );
             assert_eq!(loads.load(SeqCst), loads_so_far, "at {top} + {moved}");
+        }
+    }
+
+    /// Paints a glyph in each of these sizes.
+    struct Glyphs(Vec<usize>);
+
+    impl Render for Glyphs {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let sizes = self.0.clone();
+            let glyphs = canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    for size in sizes {
+                        let origin = point(px(20.), px(20.));
+                        window
+                            .paint_glyph(origin, FontId(1), GlyphId(1), px(size as f32), black())
+                            .unwrap();
+                    }
+                },
+            );
+            let icon = svg().data(SVG).text_color(black()).size(px(8.));
+            div().child(glyphs.size(px(100.))).child(icon)
+        }
+    }
+
+    fn draw_sizes(sizes: Vec<usize>, view: &Entity<Glyphs>, cx: &mut VisualTestContext) {
+        view.update(cx, |view, cx| {
+            view.0 = sizes;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[test]
+    fn keeps_what_was_in_use_last() {
+        let mut cx = TestAppContext::builder()
+            .with_text_system(Arc::new(CountingTextSystem::new(1)))
+            .build();
+        let (view, mut cx) = cx.add_window_view(|window, _| {
+            window.text_atlas_cache = WindowTextAtlasCache::new(20 * GLYPH_BYTES);
+            Glyphs(Vec::new())
+        });
+        let cx = &mut cx;
+        // The first size is the oldest, but stays in use the longest.
+        draw_sizes((1..=25).collect(), &view, cx);
+        draw_sizes((1..=5).collect(), &view, cx);
+        draw_sizes((101..=125).collect(), &view, cx);
+        let (sizes, _) = atlas_contents(cx);
+        assert!(sizes.contains(&px(1.)), "removed the size used last");
+        assert!(!sizes.contains(&px(6.)), "nothing was removed");
+    }
+
+    #[test]
+    fn tracks_only_what_is_left_after_the_atlas_drops_tiles() {
+        let mut cx = TestAppContext::builder()
+            .with_text_system(Arc::new(CountingTextSystem::new(1)))
+            .build();
+        let (view, mut cx) = cx.add_window_view(|_, _| Glyphs(vec![10, 11, 12]));
+        let cx = &mut cx;
+        let assert_in_sync = |cx: &mut VisualTestContext| {
+            let (sizes, svgs) = atlas_contents(cx);
+            assert_eq!((sizes, svgs), (vec![px(10.)], 1));
+            cx.update(|window, _| {
+                let cache = &window.text_atlas_cache;
+                let bytes: usize = cache.tiles.values().map(|tile| tile.bytes).sum();
+                assert_eq!((cache.tiles.len(), cache.bytes), (2, bytes));
+                assert!(cache.clipped_svgs.is_empty());
+            });
+        };
+        let clip_svg = |cx: &mut VisualTestContext| {
+            let params = RenderSvgParams {
+                path: "clipped".into(),
+                size: Size::default(),
+            };
+            cx.update(|window, _| {
+                window
+                    .text_atlas_cache
+                    .record_clipped_svg(params, Size::new(1., 1.))
+            });
+        };
+
+        // As after the GPU device was lost.
+        clip_svg(cx);
+        cx.update(|window, _| window.sprite_atlas.remove_where(&mut |_| true));
+        draw_sizes(vec![10], &view, cx);
+        assert_in_sync(cx);
+
+        draw_sizes(vec![10, 11, 12], &view, cx);
+        clip_svg(cx);
+        view.update(cx, |view, _| view.0 = vec![10]);
+        cx.simulate_scale_factor_change(1.5);
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert_in_sync(cx);
+    }
+
+    #[test]
+    fn an_svg_whose_content_changed_is_not_mistaken_for_clipped() {
+        const SQUARE: &str = "0 0 8 8";
+        const TALL: &str = "0 0 8 80";
+        struct Icon {
+            view_box: &'static str,
+            top: f32,
+            size: f32,
+        }
+        impl Render for Icon {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (view_box, size) = (self.view_box, px(self.size));
+                let icon = canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        let data = format!(
+                            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{view_box}"><path d="M0 0h8v8H0z"/></svg>"#
+                        );
+                        let (path, data) = ("icon.svg".into(), Some(data.as_bytes()));
+                        let transformation = TransformationMatrix::default();
+                        window
+                            .paint_svg(bounds, path, data, transformation, black(), cx)
+                            .unwrap();
+                    },
+                );
+                div()
+                    .relative()
+                    .size(px(100.))
+                    .overflow_hidden()
+                    .child(icon.absolute().top(px(self.top)).size(size))
+            }
+        }
+        let mut cx = TestAppContext::single();
+        let (view, mut cx) = cx.add_window_view(|_, _| Icon {
+            view_box: SQUARE,
+            top: 120.,
+            size: 10.,
+        });
+        let cx = &mut cx;
+        // At 120, only the tall SVG reaches into the clip.
+        for (view_box, top, size, is_drawn) in [
+            (SQUARE, 120., 10., false),
+            (TALL, 120., 12., true),
+            (TALL, 50., 10., true),
+            (TALL, 120., 10., true),
+        ] {
+            view.update(cx, |view, cx| {
+                *view = Icon {
+                    view_box,
+                    top,
+                    size,
+                };
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let drawn = cx.update(|window, _| window.rendered_frame.scene.monochrome_sprites.len());
+            assert_eq!(drawn, usize::from(is_drawn), "{view_box} at {top}, {size}");
+        }
+    }
+
+    #[test]
+    fn remembers_a_limited_number_of_clipped_svgs() {
+        let mut cache = WindowTextAtlasCache::new(0);
+        for ix in 0..MAX_CLIPPED_SVGS + 10 {
+            let params = RenderSvgParams {
+                path: ix.to_string().into(),
+                size: Size::default(),
+            };
+            cache.record_clipped_svg(params.clone(), Size::new(1., 1.));
+            assert!(cache.clipped_svg_size(&params).is_some());
+            assert!(cache.clipped_svgs.len() <= MAX_CLIPPED_SVGS);
         }
     }
 
