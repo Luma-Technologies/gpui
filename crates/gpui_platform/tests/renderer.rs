@@ -362,6 +362,38 @@ fn crossings_of_a_round_stroke_are_filled() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn thin_round_strokes_meet_evenly() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    // Lines that end at another one, from above and from below. Each goes over itself, too.
+    for (y, end) in [(20.5, 8.), (40.5, 52.)] {
+        let points = [(8., y), (20.625, y), (20.625, end), (20.625, y), (32., y)];
+        scene.insert_primitive(round_stroke(0.5, &points, gpui::black())?);
+    }
+    // The second one goes back over itself.
+    for points in [
+        &[(40., 20.5), (50.625, 20.5)][..],
+        &[(40., 40.5), (50.625, 40.5), (40., 40.5), (50.625, 40.5)],
+    ] {
+        scene.insert_primitive(round_stroke(0.5, points, gpui::black())?);
+    }
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    for (x, y, level) in [
+        (20, 20, 96),
+        (20, 40, 96),
+        (20, 14, 128),
+        (20, 46, 128),
+        (50, 20, 150),
+        (50, 40, 150),
+    ] {
+        assert_pixel(&image, x, y, [level, level, level, 255]);
+    }
+    Ok(())
+}
+
 /// Both parts of the line cover a bit of the row of pixels between them.
 #[test]
 fn parallel_parts_of_a_round_stroke_have_no_seam() -> Result<()> {

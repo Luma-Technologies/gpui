@@ -1345,36 +1345,49 @@ fn offset_from_segment(segment: PathCurve, center: vec2<f32>) -> vec2<f32> {
     return offset - segment.b * t;
 }
 
-// Where the line ends at a segment, along its `direction` and relative to `center`. If the line
-// continues from an end, that one is out of reach.
+// Where the line ends, along the `direction` of its nearest segment and relative to `center`. `side` is
+// where the center is across it.
+//
+// The line continues from an end of the segment if another one reaches from there to beyond it, in
+// about the same place and direction.
 fn line_ends(
     tile: PathTile,
     segment_count: u32,
-    index: u32,
+    nearest_index: u32,
     direction: vec2<f32>,
+    side: f32,
+    radius: f32,
     center: vec2<f32>,
 ) -> vec2<f32> {
-    let segment = load_path_curve(tile.curve_start + index);
-    var ends = vec2<f32>(dot(segment.p0 - center, direction), dot(segment.p1 - center, direction));
+    // The same position can be this much off from one segment to the next.
+    let tolerance = 0.004;
+    let nearest = load_path_curve(tile.curve_start + nearest_index);
+    let ends = vec2<f32>(dot(nearest.p0 - center, direction), dot(nearest.p1 - center, direction));
+    var all_ends = ends;
+    var continues_before = false;
+    var continues_after = false;
     for (var i = 0u; i < segment_count; i++) {
-        let other = load_path_curve(tile.curve_start + i);
-        let to_end = other.p1 - other.p0;
+        let segment = load_path_curve(tile.curve_start + i);
+        let start = segment.p0 - center;
+        let to_end = segment.p1 - center - start;
         let along = dot(to_end, direction);
-        // It doesn't continue where it turns back.
-        let back = -0.5 * length(to_end);
-        if (i == index || back == 0.0) {
+        if (abs(along) <= 0.5 * length(to_end)) {
             continue;
         }
-        if ((all(other.p0 == segment.p0) && -along > back)
-            || (all(other.p1 == segment.p0) && along > back)) {
-            ends.x = -1e20;
+        let first = dot(start, direction);
+        let beside = start + to_end * saturate(-first / along);
+        if (abs(dot(beside, vec2<f32>(-direction.y, direction.x)) - side) > radius) {
+            continue;
         }
-        if ((all(other.p0 == segment.p1) && along > back)
-            || (all(other.p1 == segment.p1) && -along > back)) {
-            ends.y = 1e20;
-        }
+        let before = min(first, first + along);
+        let after = max(first, first + along);
+        all_ends = vec2<f32>(min(all_ends.x, before), max(all_ends.y, after));
+        continues_before = continues_before
+            || (before < ends.x - tolerance && after >= ends.x - tolerance);
+        continues_after = continues_after
+            || (after > ends.y + tolerance && before <= ends.y + tolerance);
     }
-    return ends;
+    return select(ends, all_ends, vec2<bool>(continues_before, continues_after));
 }
 
 // How much of a pixel is within `radius` of the tile's segments. The stroke's edges are treated as
@@ -1389,7 +1402,7 @@ fn line_ends(
 // When zoomed far out, more parts can share a pixel. Each part is where the line crosses the pixel's
 // normal, and sets the bits of the 30ths of the pixel that it covers.
 //
-// A segment across the others covers the same share of what they leave as of the whole pixel.
+// Segments across the others cover the same share of what they leave as of the whole pixel.
 //
 // Thin lines also end within a pixel, where they only cover a part of it.
 fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
@@ -1429,11 +1442,14 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
         nearest_direction /= nearest_length;
     }
     var ends = vec2<f32>(-1e20, 1e20);
-    if (radius <= 0.5) {
-        ends = line_ends(tile, segment_count, nearest_index, nearest_direction, center);
+    var normal = vec2<f32>(nearest_direction.y, -nearest_direction.x);
+    // Wider ones fill the pixel, or are about straight at their ends.
+    if (radius < pixel_reach) {
+        let side = dot(to_nearest, normal);
+        ends = line_ends(
+            tile, segment_count, nearest_index, nearest_direction, side, radius, center);
     }
 
-    var normal = vec2<f32>(nearest_direction.y, -nearest_direction.x);
     // On the line itself and past its end, only its direction tells where the edges are.
     if (distance > 0.01 && ends.x <= 0.0 && ends.y >= 0.0) {
         normal = to_nearest / distance;
@@ -1448,10 +1464,10 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
     var farthest_opposite = 0.0;
     let extent = larger_first(abs(normal));
     var part_count = 0u;
-    var other_coverage = 0.0;
     var covered = 0u;
-    var across = radius + pixel_reach;
-    var across_direction = vec2<f32>(1.0, 0.0);
+    var across_coverage = 0.0;
+    // From where to where it reaches, as shares of the pixel.
+    var across_ends = vec2<f32>(1.0, 0.0);
     for (var i = 0u; i < segment_count; i++) {
         let segment = load_path_curve(tile.curve_start + i);
         let to_segment = offset_from_segment(segment, center);
@@ -1473,12 +1489,24 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
         let to_end = center - segment.p1;
         let direction = to_start - to_end;
         let segment_length = length(direction);
-        // Not past its ends, because the next one may turn there.
-        if (segment_distance < across
-            && abs(dot(direction, normal)) > 0.866 * segment_length
-            && dot(to_start, direction) > 0.0 && dot(to_end, direction) <= 0.0) {
-            across = segment_distance;
-            across_direction = direction / segment_length;
+        let across = dot(direction, normal);
+        if (abs(across) > 0.866 * segment_length) {
+            let across_direction
+                = direction / select(-segment_length, segment_length, across > 0.0);
+            let across_extent = larger_first(abs(across_direction));
+            let from_start = pixel_before_edge(-dot(to_start, across_direction), across_extent);
+            let from_end = pixel_before_edge(-dot(to_end, across_direction), across_extent);
+            if (from_start != from_end) {
+                let side = vec2<f32>(across_direction.y, -across_direction.x);
+                across_coverage = max(
+                    across_coverage,
+                    pixel_in_strip(dot(to_start, side), radius, across_extent),
+                );
+                across_ends = vec2<f32>(
+                    min(across_ends.x, min(from_start, from_end)),
+                    max(across_ends.y, max(from_start, from_end)),
+                );
+            }
         }
 
         // Wider ones leave no room for others in between.
@@ -1490,12 +1518,11 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
             if ((start <= 0.0) != (end <= 0.0)
                 && abs(start - end) > 0.5 * segment_length) {
                 let position = dot(mix(to_start, to_end, start / (start - end)), normal);
-                part_count += 1u;
-                covered |= pixel_bits_before_edge(position + radius, extent)
+                let bits = pixel_bits_before_edge(position + radius, extent)
                     & ~pixel_bits_before_edge(position - radius, extent);
-                if (i != nearest_index) {
-                    other_coverage = max(other_coverage, pixel_in_strip(position, radius, extent));
-                }
+                // Not if it's drawn over another one.
+                part_count += select(0u, 1u, (bits & ~covered) != 0u);
+                covered |= bits;
             }
         }
     }
@@ -1516,7 +1543,6 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
         let shortened = length_share
             * pixel_in_strip(distance, select(radius, cap, is_dot), extent);
         coverage += shortened - pixel_in_strip(distance, radius, extent);
-        coverage = max(coverage, other_coverage);
     }
     if (part_count > 2u) {
         // WebGL 2 can't count bits.
@@ -1526,8 +1552,7 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
         }
         coverage = max(coverage, covered_count / 30.0);
     }
-    let across_extent = larger_first(abs(across_direction));
-    let across_coverage = pixel_in_strip(across, radius, across_extent);
+    across_coverage *= max(across_ends.y - across_ends.x, 0.0);
     return coverage + across_coverage * (1.0 - coverage);
 }
 

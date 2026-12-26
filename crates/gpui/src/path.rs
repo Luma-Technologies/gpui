@@ -459,14 +459,24 @@ enum PathShape {
     },
 }
 
-/// A piece of the line through the middle of a stroke: a cubic Bézier curve, or a straight line if
-/// each control point is the end next to it.
+/// A piece of the line through the middle of a stroke.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct CenterCurve {
-    from: Point<f32>,
-    ctrl1: Point<f32>,
-    ctrl2: Point<f32>,
-    to: Point<f32>,
+enum CenterCurve {
+    Line {
+        from: Point<f32>,
+        to: Point<f32>,
+    },
+    Quadratic {
+        from: Point<f32>,
+        ctrl: Point<f32>,
+        to: Point<f32>,
+    },
+    Cubic {
+        from: Point<f32>,
+        ctrl1: Point<f32>,
+        ctrl2: Point<f32>,
+        to: Point<f32>,
+    },
 }
 
 impl Path {
@@ -491,15 +501,7 @@ impl Path {
             PathShape::Stroke { line, width } => {
                 let transform = |p: Point<f32>| p * scale + offset;
                 PathShape::Stroke {
-                    line: line
-                        .iter()
-                        .map(|curve| CenterCurve {
-                            from: transform(curve.from),
-                            ctrl1: transform(curve.ctrl1),
-                            ctrl2: transform(curve.ctrl2),
-                            to: transform(curve.to),
-                        })
-                        .collect(),
+                    line: line.iter().map(|curve| curve.map(transform)).collect(),
                     width: width * scale,
                 }
             }
