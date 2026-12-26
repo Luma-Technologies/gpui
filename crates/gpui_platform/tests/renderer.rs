@@ -475,9 +475,15 @@ fn thin_round_strokes_are_as_dark_wherever_they_are() -> Result<()> {
     Ok(())
 }
 
-/// How much of the pixel at `(x, y)` is within `radius` of a line through `points`, by checking many
-/// positions in it.
-fn stroke_share(points: &[(f32, f32)], radius: f32, x: usize, y: usize) -> f32 {
+type Segment = [(f32, f32); 2];
+
+fn segments_through(points: &[(f32, f32)]) -> Vec<Segment> {
+    points.windows(2).map(|ends| [ends[0], ends[1]]).collect()
+}
+
+/// How much of the pixel at `(x, y)` is within `radius` of `segments`, by checking many positions in
+/// it.
+fn stroke_share(segments: &[Segment], radius: f32, x: usize, y: usize) -> f32 {
     const STEPS: usize = 32;
     let distance = |x: f32, y: f32, from: (f32, f32), to: (f32, f32)| {
         let along = (to.0 - from.0, to.1 - from.1);
@@ -488,10 +494,9 @@ fn stroke_share(points: &[(f32, f32)], radius: f32, x: usize, y: usize) -> f32 {
         f32::hypot(offset.0 - along.0 * t, offset.1 - along.1 * t)
     };
     let (left, top) = (x as f32, y as f32);
-    let near: Vec<_> = points
-        .windows(2)
-        .map(|ends| (ends[0], ends[1]))
-        .filter(|&(from, to)| distance(left + 0.5, top + 0.5, from, to) < radius + 0.71)
+    let near: Vec<_> = segments
+        .iter()
+        .filter(|&&[from, to]| distance(left + 0.5, top + 0.5, from, to) < radius + 0.71)
         .collect();
     let covered = (0..STEPS * STEPS)
         .filter(|index| {
@@ -500,7 +505,7 @@ fn stroke_share(points: &[(f32, f32)], radius: f32, x: usize, y: usize) -> f32 {
             let x = left + (column + (row + 0.5) / steps) / steps;
             let y = top + (row + (column + 0.5) / steps) / steps;
             near.iter()
-                .any(|&(from, to)| distance(x, y, from, to) <= radius)
+                .any(|&&[from, to]| distance(x, y, from, to) <= radius)
         })
         .count();
     covered as f32 / (STEPS * STEPS) as f32
@@ -554,6 +559,7 @@ fn round_strokes_cover_as_much_of_each_pixel_as_they_should() -> Result<()> {
 
     let mut renderer = headless_renderer()?;
     for (name, points) in &lines {
+        let segments = segments_through(points);
         for width in [0.25, 0.5, 1., 1.5, 2.5, 3.9, 4.1, 7., 12.] {
             let mut scene = Scene::default();
             scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
@@ -570,7 +576,7 @@ fn round_strokes_cover_as_much_of_each_pixel_as_they_should() -> Result<()> {
             let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
             let (mut sum, mut edges) = (0., 0);
             for (x, y) in (0..SIZE * SIZE).map(|index| (index % SIZE, index / SIZE)) {
-                let expected = stroke_share(points, width / 2., x, y);
+                let expected = stroke_share(&segments, width / 2., x, y);
                 let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
                 let error = (actual - expected).abs();
                 assert!(
@@ -584,6 +590,55 @@ fn round_strokes_cover_as_much_of_each_pixel_as_they_should() -> Result<()> {
             }
             let mean = sum / edges as f32;
             assert!(mean < 0.012, "{name}: {mean} off on average, {width} wide");
+        }
+    }
+    Ok(())
+}
+
+/// The slope and the spacing of these hairlines are the same as those of the rows that the GPU
+/// divides pixels into, so all of them can be between rows, or all on one. The line across them is
+/// what makes it use rows in that direction.
+#[test]
+fn hatching_with_hairlines_is_even() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    for (width, slope, spacing) in [
+        (0.06, 1. / 16., 0.125),
+        (0.12, 1. / 16., 0.1875),
+        (0.12, -1. / 16., 0.25),
+        (0.12, 0., 0.25),
+        (0.25, 1. / 16., 0.3125),
+        (0.4, 1. / 16., 0.5),
+    ] {
+        for swaps in [false, true] {
+            let at = |x: f32, y: f32| {
+                if swaps { (y, x) } else { (x, y) }
+            };
+            let mut segments: Vec<_> = (0..(20. / spacing) as usize)
+                .map(|line| 22. + (line as f32 + 0.5) * spacing)
+                .map(|y| [at(20.5, y - 12. * slope), at(44.5, y + 12. * slope)])
+                .collect();
+            for x in [24.5, 32.5, 39.7] {
+                segments.push([at(x, 18.), at(x, 46.)]);
+            }
+            let mut path = round_stroke_path(width);
+            for [from, to] in &segments {
+                path.move_to(point(px(from.0), px(from.1)));
+                path.line_to(point(px(to.0), px(to.1)));
+            }
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+            scene.insert_primitive(painted_path(path, gpui::black())?);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+            for (x, y) in (16..48).flat_map(|y| (16..48).map(move |x| (x, y))) {
+                let expected = stroke_share(&segments, width / 2., x, y);
+                let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
+                assert!(
+                    (actual - expected).abs() < 0.07,
+                    "({x}, {y}) is {actual} covered instead of {expected}: \
+                    {width} wide, {spacing} apart, with a slope of {slope}, swapped: {swaps}"
+                );
+            }
         }
     }
     Ok(())

@@ -966,64 +966,82 @@ float wide_stroke_coverage(PathTile tile, constant PathCurve *segments,
 }
 
 // Like `wide_stroke_coverage`, but both edges can be within the pixel, and so can round ends.
+//
+// Hairlines that are about parallel to the rows can be between them, or on more of them than they
+// cover. So, two more passes subtract what they cover on rows, and add what they cover on columns.
 float thin_stroke_coverage(PathTile tile, constant PathCurve *segments,
                            uint first, uint last, float radius, float reach,
                            float2 center, bool is_flat) {
-  uint4 covered[ROW_GROUPS] = {uint4(0u), uint4(0u), uint4(0u), uint4(0u)};
-  for (uint i = first; i <= last; i++) {
-    PathCurve segment = segments[tile.curve_start + i];
-    float2 to_segment = offset_from_segment(segment, center);
-    if (dot(to_segment, to_segment) >= reach * reach) {
-      continue;
-    }
-    float2 start = float2(segment.p0.x, segment.p0.y) - center;
-    float2 end = float2(segment.p1.x, segment.p1.y) - center;
-    float2 direction = float2(segment.b.x, segment.b.y);
-    float segment_length = length(direction);
-    direction = segment_length > 0.0 ? direction / segment_length
-                                     : float2(1.0, 0.0);
-    if (is_flat) {
-      to_segment = to_segment.yx;
-      start = start.yx;
-      end = end.yx;
-      direction = direction.yx;
-    }
-    // How far a row gets to the side of the segment and along it.
-    float side_slope = direction.x * ROW_SLOPE - direction.y;
-    float along_slope = direction.x + direction.y * ROW_SLOPE;
-    side_slope = abs(side_slope) < 1e-6 ? 1e-6 : side_slope;
-    float side = to_segment.y * direction.x - to_segment.x * direction.y;
-    float half_width = radius / abs(side_slope);
-    float along_start = dot(start, direction);
-    float along_end = dot(end, direction);
-    // The corners of the pixel are 0.7071 away from its center.
-    bool starts = along_start > -0.7072;
-    bool ends = along_end < 0.7072;
-    for (uint row_group = 0u; row_group < ROW_GROUPS; row_group++) {
-      float4 rows = row_middles(row_group);
-      float4 middle = -(side + rows * direction.x) / side_slope;
-      float4 entry = middle - half_width;
-      float4 exit = middle + half_width;
-      // Beyond the ends of the segment, circles around them are covered instead.
-      float4 entry_along = rows * direction.y + entry * along_slope;
-      float4 exit_along = rows * direction.y + exit * along_slope;
-      float4 circle_entry;
-      float4 circle_exit;
-      if (starts) {
-        rows_in_circle(rows, start, radius, circle_entry, circle_exit);
-        entry = select(entry, circle_entry, entry_along < along_start);
-        exit = select(exit, circle_exit, exit_along < along_start);
+  bool is_hairline = radius < 0.25;
+  float coverage = 0.0;
+  uint pass_count = 1u;
+  for (uint pass_index = 0u; pass_index < pass_count; pass_index++) {
+    bool swaps = is_flat != (pass_index == 2u);
+    uint4 covered[ROW_GROUPS] = {uint4(0u), uint4(0u), uint4(0u), uint4(0u)};
+    for (uint i = first; i <= last; i++) {
+      PathCurve segment = segments[tile.curve_start + i];
+      float2 to_segment = offset_from_segment(segment, center);
+      if (dot(to_segment, to_segment) >= reach * reach) {
+        continue;
       }
-      if (ends) {
-        rows_in_circle(rows, end, radius, circle_entry, circle_exit);
-        entry = select(entry, circle_entry, entry_along > along_end);
-        exit = select(exit, circle_exit, exit_along > along_end);
+      float2 start = float2(segment.p0.x, segment.p0.y) - center;
+      float2 end = float2(segment.p1.x, segment.p1.y) - center;
+      float2 direction = float2(segment.b.x, segment.b.y);
+      float segment_length = length(direction);
+      direction = segment_length > 0.0 ? direction / segment_length
+                                       : float2(0.7071, 0.7071);
+      if (is_hairline) {
+        bool is_parallel = abs(is_flat ? direction.x : direction.y) < 0.3;
+        if (is_parallel) {
+          pass_count = 3u;
+        } else if (pass_index > 0u) {
+          continue;
+        }
       }
-      covered[row_group] |=
-          positions_before(rows, exit) & ~positions_before(rows, entry);
+      if (swaps) {
+        to_segment = to_segment.yx;
+        start = start.yx;
+        end = end.yx;
+        direction = direction.yx;
+      }
+      // How far a row gets to the side of the segment and along it.
+      float side_slope = direction.x * ROW_SLOPE - direction.y;
+      float along_slope = direction.x + direction.y * ROW_SLOPE;
+      side_slope = abs(side_slope) < 1e-6 ? 1e-6 : side_slope;
+      float side = to_segment.y * direction.x - to_segment.x * direction.y;
+      float half_width = radius / abs(side_slope);
+      float along_start = dot(start, direction);
+      float along_end = dot(end, direction);
+      // The corners of the pixel are 0.7071 away from its center.
+      bool starts = along_start > -0.7072;
+      bool ends = along_end < 0.7072;
+      for (uint row_group = 0u; row_group < ROW_GROUPS; row_group++) {
+        float4 rows = row_middles(row_group);
+        float4 middle = -(side + rows * direction.x) / side_slope;
+        float4 entry = middle - half_width;
+        float4 exit = middle + half_width;
+        // Beyond the ends of the segment, circles around them are covered instead.
+        float4 entry_along = rows * direction.y + entry * along_slope;
+        float4 exit_along = rows * direction.y + exit * along_slope;
+        float4 circle_entry;
+        float4 circle_exit;
+        if (starts) {
+          rows_in_circle(rows, start, radius, circle_entry, circle_exit);
+          entry = select(entry, circle_entry, entry_along < along_start);
+          exit = select(exit, circle_exit, exit_along < along_start);
+        }
+        if (ends) {
+          rows_in_circle(rows, end, radius, circle_entry, circle_exit);
+          entry = select(entry, circle_entry, entry_along > along_end);
+          exit = select(exit, circle_exit, exit_along > along_end);
+        }
+        covered[row_group] |=
+            positions_before(rows, exit) & ~positions_before(rows, entry);
+      }
     }
+    coverage += (pass_index == 1u ? -1.0 : 1.0) * covered_share(covered);
   }
-  return covered_share(covered);
+  return saturate(coverage);
 }
 
 // How much of a pixel is within `radius` of the tile's segments.

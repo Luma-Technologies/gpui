@@ -1409,6 +1409,9 @@ fn wide_stroke_coverage(
 }
 
 // Like `wide_stroke_coverage`, but both edges can be within the pixel, and so can round ends.
+//
+// Hairlines that are about parallel to the rows can be between them, or on more of them than they
+// cover. So, two more passes subtract what they cover on rows, and add what they cover on columns.
 fn thin_stroke_coverage(
     tile: PathTile,
     first: u32,
@@ -1418,60 +1421,75 @@ fn thin_stroke_coverage(
     center: vec2<f32>,
     is_flat: bool,
 ) -> f32 {
-    var covered: array<vec4<u32>, ROW_GROUPS>;
-    for (var i = first; i <= last; i++) {
-        let segment = load_path_curve(tile.curve_start + i);
-        var to_segment = offset_from_segment(segment, center);
-        if (dot(to_segment, to_segment) >= reach * reach) {
-            continue;
-        }
-        var start = segment.p0 - center;
-        var end = segment.p1 - center;
-        var direction = vec2<f32>(1.0, 0.0);
-        let segment_length = length(segment.b);
-        if (segment_length > 0.0) {
-            direction = segment.b / segment_length;
-        }
-        if (is_flat) {
-            to_segment = to_segment.yx;
-            start = start.yx;
-            end = end.yx;
-            direction = direction.yx;
-        }
-        // How far a row gets to the side of the segment and along it.
-        var side_slope = direction.x * ROW_SLOPE - direction.y;
-        let along_slope = direction.x + direction.y * ROW_SLOPE;
-        side_slope = select(side_slope, 1e-6, abs(side_slope) < 1e-6);
-        let side = to_segment.y * direction.x - to_segment.x * direction.y;
-        let half_width = radius / abs(side_slope);
-        let along_start = dot(start, direction);
-        let along_end = dot(end, direction);
-        // The corners of the pixel are 0.7071 away from its center.
-        let starts = along_start > -0.7072;
-        let ends = along_end < 0.7072;
-        for (var row_group = 0u; row_group < ROW_GROUPS; row_group++) {
-            let rows = row_middles(row_group);
-            let middle = -(side + rows * direction.x) / side_slope;
-            var entry = middle - half_width;
-            var exit = middle + half_width;
-            // Beyond the ends of the segment, circles around them are covered instead.
-            let entry_along = rows * direction.y + entry * along_slope;
-            let exit_along = rows * direction.y + exit * along_slope;
-            if (starts) {
-                let circle = rows_in_circle(rows, start, radius);
-                entry = select(entry, circle.entry, entry_along < vec4<f32>(along_start));
-                exit = select(exit, circle.exit, exit_along < vec4<f32>(along_start));
+    let is_hairline = radius < 0.25;
+    var coverage = 0.0;
+    var pass_count = 1u;
+    for (var pass_index = 0u; pass_index < pass_count; pass_index++) {
+        let swaps = is_flat != (pass_index == 2u);
+        var covered: array<vec4<u32>, ROW_GROUPS>;
+        for (var i = first; i <= last; i++) {
+            let segment = load_path_curve(tile.curve_start + i);
+            var to_segment = offset_from_segment(segment, center);
+            if (dot(to_segment, to_segment) >= reach * reach) {
+                continue;
             }
-            if (ends) {
-                let circle = rows_in_circle(rows, end, radius);
-                entry = select(entry, circle.entry, entry_along > vec4<f32>(along_end));
-                exit = select(exit, circle.exit, exit_along > vec4<f32>(along_end));
+            var start = segment.p0 - center;
+            var end = segment.p1 - center;
+            var direction = vec2<f32>(0.7071, 0.7071);
+            let segment_length = length(segment.b);
+            if (segment_length > 0.0) {
+                direction = segment.b / segment_length;
             }
-            covered[row_group] |= positions_before(rows, exit)
-                & ~positions_before(rows, entry);
+            if (is_hairline) {
+                let is_parallel = abs(select(direction.y, direction.x, is_flat)) < 0.3;
+                if (is_parallel) {
+                    pass_count = 3u;
+                } else if (pass_index > 0u) {
+                    continue;
+                }
+            }
+            if (swaps) {
+                to_segment = to_segment.yx;
+                start = start.yx;
+                end = end.yx;
+                direction = direction.yx;
+            }
+            // How far a row gets to the side of the segment and along it.
+            var side_slope = direction.x * ROW_SLOPE - direction.y;
+            let along_slope = direction.x + direction.y * ROW_SLOPE;
+            side_slope = select(side_slope, 1e-6, abs(side_slope) < 1e-6);
+            let side = to_segment.y * direction.x - to_segment.x * direction.y;
+            let half_width = radius / abs(side_slope);
+            let along_start = dot(start, direction);
+            let along_end = dot(end, direction);
+            // The corners of the pixel are 0.7071 away from its center.
+            let starts = along_start > -0.7072;
+            let ends = along_end < 0.7072;
+            for (var row_group = 0u; row_group < ROW_GROUPS; row_group++) {
+                let rows = row_middles(row_group);
+                let middle = -(side + rows * direction.x) / side_slope;
+                var entry = middle - half_width;
+                var exit = middle + half_width;
+                // Beyond the ends of the segment, circles around them are covered instead.
+                let entry_along = rows * direction.y + entry * along_slope;
+                let exit_along = rows * direction.y + exit * along_slope;
+                if (starts) {
+                    let circle = rows_in_circle(rows, start, radius);
+                    entry = select(entry, circle.entry, entry_along < vec4<f32>(along_start));
+                    exit = select(exit, circle.exit, exit_along < vec4<f32>(along_start));
+                }
+                if (ends) {
+                    let circle = rows_in_circle(rows, end, radius);
+                    entry = select(entry, circle.entry, entry_along > vec4<f32>(along_end));
+                    exit = select(exit, circle.exit, exit_along > vec4<f32>(along_end));
+                }
+                covered[row_group] |= positions_before(rows, exit)
+                    & ~positions_before(rows, entry);
+            }
         }
+        coverage += select(1.0, -1.0, pass_index == 1u) * covered_share(covered);
     }
-    return covered_share(covered);
+    return saturate(coverage);
 }
 
 // How much of a pixel is within `radius` of the tile's segments.
