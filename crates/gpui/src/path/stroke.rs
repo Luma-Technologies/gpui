@@ -237,6 +237,20 @@ mod tests {
         }
     }
 
+    /// Like the shader function with the same name.
+    fn pixel_before_edge(position: f32, normal: Point<f32>) -> f32 {
+        let (larger, smaller) = (normal.x.max(normal.y), normal.x.min(normal.y));
+        let reach = (larger + smaller) / 2. - position.abs();
+        let part = if reach >= smaller {
+            (reach - smaller / 2.) / larger
+        } else if reach > 0. {
+            reach * reach / (2. * larger * smaller)
+        } else {
+            0.
+        };
+        if position > 0. { 1. - part } else { part }
+    }
+
     /// The coverage that the shader computes for a pixel, in every tile that has it.
     fn coverages(path: &crate::Path, scale: f32, center: Point<f32>) -> Vec<f32> {
         let tiles = path.bin(scale);
@@ -255,15 +269,31 @@ mod tests {
                     return if tile.backdrop != 0 { 1. } else { 0. };
                 }
                 let start = tile.curve_start as usize;
-                let mut nearest = f32::INFINITY;
+                let mut nearest = (f32::INFINITY, Point::default(), Point::default());
                 for segment in &tiles.curves()[start..start + tile.curve_count as usize] {
-                    if segment.p0.x.min(segment.p1.x) - radius >= center.x + 0.5 {
+                    if segment.p0.x.min(segment.p1.x) - radius >= center.x + 0.7072 {
                         break;
                     }
-                    nearest = nearest.min(segment.distance_squared(center));
+                    let to_segment = segment.nearest_offset(center);
+                    let distance = to_segment.x.hypot(to_segment.y);
+                    if distance < nearest.0 {
+                        nearest = (distance, to_segment, segment.b);
+                    }
                 }
-                let distance = nearest.sqrt();
-                (distance + 0.5).clamp(-radius, radius) - (distance - 0.5).clamp(-radius, radius)
+                let (distance, to_segment, direction) = nearest;
+                let normal = if distance > 0.01 {
+                    to_segment
+                } else {
+                    point(direction.y, direction.x)
+                };
+                let length = normal.x.hypot(normal.y);
+                let normal = if length > 0. {
+                    normal.map(|component| component.abs() / length)
+                } else {
+                    point(1., 0.)
+                };
+                pixel_before_edge(distance + radius, normal)
+                    - pixel_before_edge(distance - radius, normal)
             })
             .collect()
     }
@@ -343,16 +373,43 @@ mod tests {
         }
     }
 
+    /// Lines used to flicker as they moved, because they were lighter between pixels than on them.
     #[test]
-    fn strokes_thinner_than_a_pixel_fade() {
-        let draw: Draw = |path| {
-            path.move_to(at(0., 10.5));
-            path.line_to(at(20., 10.5));
-        };
-        for width in [0.25, 0.5, 1.] {
-            let path = build(draw, round(width), &[]).build().unwrap();
-            let rows = [9.5, 10.5, 11.5].map(|y| coverages(&path, 1., point(10.5, y)));
-            assert!((rows.concat().iter().sum::<f32>() - width).abs() < 1e-5);
+    fn thin_strokes_cover_the_same_area_wherever_they_are() {
+        for (dx, dy) in [(1., 0.), (0., 1.), (1., 1.), (1., -1.), (3., 1.), (-1., 7.)] {
+            for width in [0.25, 1., 3.] {
+                for step in 0..16 {
+                    let offset = step as f32 / 16.;
+                    let (x, y) = (50. + offset, 50. - 0.3 * offset);
+                    let mut path =
+                        PathBuilder::default().with_style(PathStyle::Stroke(round(width)));
+                    path.move_to(at(x - 40. * dx, y - 40. * dy));
+                    path.line_to(at(x + 40. * dx, y + 40. * dy));
+                    let path = path.build().unwrap();
+                    // The pixels of a few whole rows or columns, whichever the line crosses.
+                    let area = |across: usize| {
+                        (20..80)
+                            .map(|along| {
+                                let [along, across] = [along, across].map(|c| c as f32 + 0.5);
+                                let center = if dx.abs() > dy.abs() {
+                                    point(across, along)
+                                } else {
+                                    point(along, across)
+                                };
+                                coverages(&path, 1., center).into_iter().sum::<f32>()
+                            })
+                            .sum::<f32>()
+                    };
+                    let expected = width * dx.hypot(dy) / dx.abs().max(dy.abs());
+                    for across in 48..52 {
+                        let area = area(across);
+                        assert!(
+                            (area - expected).abs() < 0.01,
+                            "{area} instead of {expected} for ({dx}, {dy}), {width} wide, moved by {offset}"
+                        );
+                    }
+                }
+            }
         }
     }
 

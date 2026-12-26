@@ -76,22 +76,25 @@ impl<T: Clone> CompositeTargets<T> {
     const SIZE_STEP: u32 = 64;
 
     /// Returns a texture for `composite` that nothing else in this frame uses, and how much of it
-    /// to draw into. Only calls `create` if there is none of the right size.
+    /// to draw into, which is at most what is visible in the `viewport` that the composite is drawn
+    /// into. Only calls `create` if there is none of the right size.
     pub fn acquire<E>(
         &mut self,
         composite: &PaintComposite,
-        max_texture_size: i32,
+        viewport: Size<DevicePixels>,
         create: impl FnOnce(Size<DevicePixels>) -> Result<T, E>,
     ) -> Result<(Size<DevicePixels>, T), E> {
-        let viewport_size = composite
-            .content_mask
-            .bounds
-            .size
-            .map(|length| DevicePixels((length.0 as i32).clamp(1, max_texture_size)));
-        let size = viewport_size.map(|length| {
-            let rounded = (length.0 as u32).next_multiple_of(Self::SIZE_STEP);
-            DevicePixels((rounded as i32).min(max_texture_size))
-        });
+        let Bounds { origin, size } = composite.content_mask.bounds;
+        let visible = |origin: ScaledPixels, length: ScaledPixels, viewport: DevicePixels| {
+            let visible = length.0.min(viewport.0 as f32 - origin.0);
+            DevicePixels((visible as i32).max(1))
+        };
+        let viewport_size = Size {
+            width: visible(origin.x, size.width, viewport.width),
+            height: visible(origin.y, size.height, viewport.height),
+        };
+        let size = viewport_size
+            .map(|length| DevicePixels((length.0 as u32).next_multiple_of(Self::SIZE_STEP) as i32));
         let idle = self.idle.iter().position(|(idle, _)| *idle == size);
         let target = match idle {
             Some(index) => self.idle.swap_remove(index).1,
@@ -757,11 +760,11 @@ mod tests {
 
     #[test]
     fn textures_are_reused_and_dropped() {
-        let composite = |width: f32, height: f32| PaintComposite {
+        let composite = |x: f32, width: f32, height: f32| PaintComposite {
             order: 0,
             content_mask: ContentMask {
                 bounds: Bounds {
-                    origin: Point::default(),
+                    origin: point(ScaledPixels(x), ScaledPixels(0.)),
                     size: size(ScaledPixels(width), ScaledPixels(height)),
                 },
             },
@@ -772,20 +775,22 @@ mod tests {
         let pixels = |width, height| size(DevicePixels(width), DevicePixels(height));
         let mut targets = CompositeTargets::default();
         let mut created = Vec::new();
-        let mut acquire = |targets: &mut CompositeTargets<usize>, width: f32, height: f32| {
+        let mut acquire_at = |targets: &mut CompositeTargets<usize>, x, width, height| {
             let created = &mut created;
             targets
-                .acquire(&composite(width, height), 300, |size| {
+                .acquire(&composite(x, width, height), pixels(300, 200), |size| {
                     created.push(size);
                     anyhow::Ok(created.len())
                 })
                 .unwrap()
         };
+        let mut acquire = |targets: &mut _, width, height| acquire_at(targets, 0., width, height);
 
         assert_eq!(acquire(&mut targets, 100., 20.), (pixels(100, 20), 1));
         // Not the same one, even though it has the same size.
         assert_eq!(acquire(&mut targets, 128., 64.), (pixels(128, 64), 2));
-        assert_eq!(acquire(&mut targets, 500., 1.), (pixels(300, 1), 3));
+        // Only as large as what it is drawn into.
+        assert_eq!(acquire(&mut targets, 500., 900.), (pixels(300, 200), 3));
         targets.finish_frame();
 
         let (_, reused) = acquire(&mut targets, 110., 30.);
@@ -795,18 +800,23 @@ mod tests {
         // The other ones weren't needed in the last frame.
         assert_eq!(acquire(&mut targets, 110., 30.).1, reused);
         assert_eq!(acquire(&mut targets, 100., 20.).1, 4);
-        assert_eq!(acquire(&mut targets, 300., 1.).1, 5);
+        assert_eq!(acquire(&mut targets, 300., 200.).1, 5);
         targets.clear();
-        assert_eq!(acquire(&mut targets, 300., 1.).1, 6);
+        assert_eq!(acquire(&mut targets, 300., 200.).1, 6);
+        // Most of it, and all of it, is beyond the right edge.
+        assert_eq!(acquire_at(&mut targets, 290., 100., 20.).0, pixels(10, 20));
+        assert_eq!(acquire_at(&mut targets, 400., 100., 20.).0, pixels(1, 20));
         assert_eq!(
             created,
             [
                 pixels(128, 64),
                 pixels(128, 64),
-                pixels(300, 64),
+                pixels(320, 256),
                 pixels(128, 64),
-                pixels(300, 64),
-                pixels(300, 64),
+                pixels(320, 256),
+                pixels(320, 256),
+                pixels(64, 64),
+                pixels(64, 64),
             ]
         );
     }

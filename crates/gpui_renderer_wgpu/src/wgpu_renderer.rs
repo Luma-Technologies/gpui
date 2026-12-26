@@ -256,6 +256,8 @@ struct WgpuResources {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     pipelines: WgpuPipelines,
+    /// For drawing into the textures of composites, if those have another format than the target.
+    composite_pipelines: Option<WgpuPipelines>,
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
@@ -264,6 +266,16 @@ struct WgpuResources {
     /// submitted.
     pass_globals: Vec<PassGlobals>,
     instance_data: InstanceData,
+}
+
+/// What a scene is drawn into.
+struct PassTarget<'a> {
+    view: &'a wgpu::TextureView,
+    depth_view: &'a wgpu::TextureView,
+    size: Size<DevicePixels>,
+    clear_color: wgpu::Color,
+    /// Whether this is the texture of a composite, whose format can be another one.
+    is_composite: bool,
 }
 
 struct CachedTextureBindGroup {
@@ -320,6 +332,8 @@ pub struct WgpuRenderer {
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
     max_texture_size: u32,
     is_bgr: bool,
+    /// See [`Self::set_opaque`].
+    is_opaque: bool,
     failed_frame_count: u32,
     device_errors: Arc<DeviceErrorState>,
     observed_error_generation: u64,
@@ -335,6 +349,12 @@ pub struct WgpuRenderer {
 struct SurfaceFormats {
     texture: wgpu::TextureFormat,
     view: wgpu::TextureFormat,
+}
+
+/// The format for the textures of composites, if they can't have the same one as the target. They
+/// need as many bits for alpha as for colors, even if a window doesn't.
+fn separate_composite_format(target_format: wgpu::TextureFormat) -> Option<wgpu::TextureFormat> {
+    (target_format == wgpu::TextureFormat::Rgb10a2Unorm).then_some(wgpu::TextureFormat::Rgba8Unorm)
 }
 
 impl SurfaceFormats {
@@ -626,6 +646,7 @@ impl WgpuRenderer {
             opaque_alpha_mode,
             max_texture_size,
             is_bgr: false,
+            is_opaque: !config.transparent,
             failed_frame_count: 0,
             device_errors: Arc::clone(context.errors()),
             observed_error_generation: 0,
@@ -1146,6 +1167,14 @@ impl WgpuRendererCore {
     }
 }
 
+fn clear_color(is_opaque: bool) -> wgpu::Color {
+    if is_opaque {
+        wgpu::Color::BLACK
+    } else {
+        wgpu::Color::TRANSPARENT
+    }
+}
+
 impl WgpuRenderer {
     /// Records the new drawable size and reconfigures the surface when one is present.
     /// The size is kept even without GPU resources so that recovery restores it.
@@ -1181,7 +1210,17 @@ impl WgpuRenderer {
         }
     }
 
+    /// Sets whether the window hides what is behind it, even where nothing is drawn. Those pixels
+    /// are black then, and transparent otherwise.
+    ///
+    /// [`Self::update_transparency`] sets this as well. Only call it after that, for windows that
+    /// can be seen through although their surface is meant to be opaque.
+    pub fn set_opaque(&mut self, opaque: bool) {
+        self.is_opaque = opaque;
+    }
+
     pub fn update_transparency(&mut self, transparent: bool) {
+        self.is_opaque = !transparent;
         let new_alpha_mode = if transparent {
             self.transparent_alpha_mode
         } else {
@@ -1248,11 +1287,7 @@ impl WgpuRenderer {
             "render_to_image unavailable while recovering from a lost device"
         );
         let opaque = background == gpui::WindowBackgroundAppearance::Opaque;
-        let clear_color = if opaque {
-            wgpu::Color::BLACK
-        } else {
-            wgpu::Color::TRANSPARENT
-        };
+        let clear_color = clear_color(opaque);
         let size = self.viewport_size();
         let core = self
             .core_mut()
@@ -1266,6 +1301,9 @@ impl WgpuRenderer {
             .device_errors
             .observe_error(&mut self.observed_error_generation)
         {
+            if let Some(core) = self.core_mut() {
+                core.discard_targets_after_error();
+            }
             anyhow::bail!("GPU error while rendering to an image: {error}");
         }
         let pixels = pixels?;
@@ -1305,8 +1343,7 @@ impl WgpuRenderer {
                 "GPU error during frame (failure {} of 10): {error}",
                 self.failed_frame_count
             );
-            // One of these may not have been created, such as when out of memory.
-            core.composite_targets.clear();
+            core.discard_targets_after_error();
 
             // TBD. Does retrying more actually help?
             if self.failed_frame_count > 10 {
@@ -1352,9 +1389,8 @@ impl WgpuRenderer {
             format: Some(SurfaceFormats::of(&self.surface_config).view),
             ..Default::default()
         });
-        if let Err(error) =
-            core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None)
-        {
+        let clear_color = clear_color(self.is_opaque);
+        if let Err(error) = core.render_frame(scene, &frame_view, size, clear_color, None) {
             log::error!("{error:#}");
             return false;
         }
@@ -1382,14 +1418,18 @@ impl WgpuRendererCore {
         let dual_source_blending = context.supports_dual_source_blending();
         let bind_group_layouts =
             Self::create_bind_group_layouts(&device, uses_texture_instance_data);
-        let pipelines = Self::create_pipelines(
-            &device,
-            &bind_group_layouts,
-            target_format,
-            alpha_mode,
-            dual_source_blending,
-            uses_texture_instance_data,
-        );
+        let create_pipelines = |format| {
+            Self::create_pipelines(
+                &device,
+                &bind_group_layouts,
+                format,
+                alpha_mode,
+                dual_source_blending,
+                uses_texture_instance_data,
+            )
+        };
+        let pipelines = create_pipelines(target_format);
+        let composite_pipelines = separate_composite_format(target_format).map(create_pipelines);
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1448,6 +1488,7 @@ impl WgpuRendererCore {
                 device,
                 queue,
                 pipelines,
+                composite_pipelines,
                 bind_group_layouts,
                 atlas_sampler,
                 atlas_texture_bind_groups: FxHashMap::default(),
@@ -1485,14 +1526,35 @@ impl WgpuRendererCore {
             self.target_format = surface_format;
             self.composite_targets.clear();
         }
-        self.resources.pipelines = Self::create_pipelines(
-            &self.resources.device,
-            &self.resources.bind_group_layouts,
-            surface_format,
-            alpha_mode,
-            self.dual_source_blending,
-            self.uses_texture_instance_data,
-        );
+        let create_pipelines = |format| {
+            Self::create_pipelines(
+                &self.resources.device,
+                &self.resources.bind_group_layouts,
+                format,
+                alpha_mode,
+                self.dual_source_blending,
+                self.uses_texture_instance_data,
+            )
+        };
+        let pipelines = create_pipelines(surface_format);
+        let composite_pipelines = separate_composite_format(surface_format).map(create_pipelines);
+        self.resources.pipelines = pipelines;
+        self.resources.composite_pipelines = composite_pipelines;
+    }
+
+    /// Call this when the GPU reported an error, because one of the textures may not have been
+    /// created, such as when out of memory. Reusing it would fail every frame after that.
+    fn discard_targets_after_error(&mut self) {
+        self.depth_texture = None;
+        self.composite_targets.clear();
+    }
+
+    fn pipelines(&self, for_composite: bool) -> &WgpuPipelines {
+        let resources = self.resources();
+        match &resources.composite_pipelines {
+            Some(pipelines) if for_composite => pipelines,
+            _ => &resources.pipelines,
+        }
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
@@ -1563,10 +1625,13 @@ impl WgpuRendererCore {
         let result = self.record_scene(
             scene,
             &mut frame,
-            frame_view,
-            &depth_view,
-            size,
-            clear_color,
+            PassTarget {
+                view: frame_view,
+                depth_view: &depth_view,
+                size,
+                clear_color,
+                is_composite: false,
+            },
         );
         self.composite_targets.finish_frame();
         self.resources.pass_globals.truncate(frame.pass_count);
@@ -1583,15 +1648,19 @@ impl WgpuRendererCore {
         &mut self,
         scene: &Scene,
         frame: &mut FrameEncoder<'_>,
-        target_view: &wgpu::TextureView,
-        depth_view: &wgpu::TextureView,
-        size: Size<DevicePixels>,
-        clear_color: wgpu::Color,
+        target: PassTarget<'_>,
     ) -> Result<()> {
+        let PassTarget {
+            view: target_view,
+            depth_view,
+            size,
+            clear_color,
+            is_composite,
+        } = target;
         let mut composite_targets = Vec::with_capacity(scene.composites.len());
         for composite in &scene.composites {
             let mut targets = std::mem::take(&mut self.composite_targets);
-            let acquired = targets.acquire(composite, self.max_texture_size as i32, |size| {
+            let acquired = targets.acquire(composite, size, |size| {
                 anyhow::Ok(self.create_composite_target(size))
             });
             self.composite_targets = targets;
@@ -1599,10 +1668,13 @@ impl WgpuRendererCore {
             self.record_scene(
                 scene.composited_scene(composite),
                 frame,
-                &target.view,
-                &target.depth_view,
-                size,
-                wgpu::Color::TRANSPARENT,
+                PassTarget {
+                    view: &target.view,
+                    depth_view: &target.depth_view,
+                    size,
+                    clear_color: wgpu::Color::TRANSPARENT,
+                    is_composite: true,
+                },
             )?;
             composite_targets.push(target);
         }
@@ -1629,7 +1701,7 @@ impl WgpuRendererCore {
             path_curve_base: instance_bindings.path_tiles.curve_base,
             depth_scale,
             quad_count: scene.quads.len() as u32,
-            premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
+            premultiplied_alpha: self.pipelines(is_composite).premultiplied_alpha as u32,
             quad_base: instance_bindings.quads.first_instance,
         };
         if self.resources.pass_globals.len() == frame.pass_count {
@@ -1674,6 +1746,7 @@ impl WgpuRendererCore {
                 queries.pass_began(&mut pass);
             }
             pass.set_bind_group(0, &pass_globals.bind_group, &[]);
+            let pipelines = self.pipelines(is_composite);
 
             // The texture of a composite can be larger than this.
             let viewport_width = size.width.0 as f32;
@@ -1681,7 +1754,7 @@ impl WgpuRendererCore {
             pass.set_viewport(0.0, 0.0, viewport_width, viewport_height, 0.0, 1.0);
             self.draw_instances(
                 &instance_bindings.quads,
-                &self.resources().pipelines.opaque_quads,
+                &pipelines.opaque_quads,
                 instance_range(0..scene.quads.len()),
                 &mut pass,
             );
@@ -1711,14 +1784,14 @@ impl WgpuRendererCore {
                         quad_cursor += range.len() as u32;
                         self.draw_instances(
                             &instance_bindings.quads,
-                            &self.resources().pipelines.quads,
+                            &pipelines.quads,
                             instance_range(range),
                             &mut pass,
                         )
                     }
                     PrimitiveBatch::Shadows(range) => self.draw_instances(
                         &instance_bindings.shadows,
-                        &self.resources().pipelines.shadows,
+                        &pipelines.shadows,
                         instance_range(range),
                         &mut pass,
                     ),
@@ -1730,14 +1803,14 @@ impl WgpuRendererCore {
                             .sum::<usize>();
                         self.draw_instances(
                             &instance_bindings.path_tiles.tiles,
-                            &self.resources().pipelines.path_tiles,
+                            &pipelines.path_tiles,
                             instance_range(tiles_start..path_tile_cursor),
                             &mut pass,
                         )
                     }
                     PrimitiveBatch::Underlines(range) => self.draw_instances(
                         &instance_bindings.underlines,
-                        &self.resources().pipelines.underlines,
+                        &pipelines.underlines,
                         instance_range(range),
                         &mut pass,
                     ),
@@ -1745,21 +1818,19 @@ impl WgpuRendererCore {
                         self.draw_sprites(
                             &instance_bindings.monochrome_sprites,
                             texture_id,
-                            &self.resources().pipelines.mono_sprites,
+                            &pipelines.mono_sprites,
                             instance_range(range),
                             &mut pass,
                         )?;
                     }
                     PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                        let resources = self.resources();
                         self.draw_sprites(
                             &instance_bindings.subpixel_sprites,
                             texture_id,
-                            resources
-                                .pipelines
+                            pipelines
                                 .subpixel_sprites
                                 .as_ref()
-                                .unwrap_or(&resources.pipelines.mono_sprites),
+                                .unwrap_or(&pipelines.mono_sprites),
                             instance_range(range),
                             &mut pass,
                         )?;
@@ -1768,7 +1839,7 @@ impl WgpuRendererCore {
                         self.draw_sprites(
                             &instance_bindings.polychrome_sprites,
                             texture_id,
-                            &self.resources().pipelines.poly_sprites,
+                            &pipelines.poly_sprites,
                             instance_range(range),
                             &mut pass,
                         )?;
@@ -1780,7 +1851,8 @@ impl WgpuRendererCore {
                     PrimitiveBatch::NativeViews(_) => {}
                     PrimitiveBatch::Composites(range) => {
                         for index in range {
-                            self.draw_composite(
+                            Self::draw_composite(
+                                pipelines,
                                 &scene.composites[index],
                                 &composite_targets[index],
                                 &instance_bindings.composites,
@@ -1799,14 +1871,13 @@ impl WgpuRendererCore {
     }
 
     fn draw_composite(
-        &self,
+        pipelines: &WgpuPipelines,
         composite: &PaintComposite,
         target: &CompositeTarget,
         instances: &InstanceBinding,
         index: u32,
         pass: &mut wgpu::RenderPass<'_>,
     ) {
-        let pipelines = &self.resources().pipelines;
         let pipelines = match composite.blend_mode {
             BlendMode::Normal => std::slice::from_ref(&pipelines.composites),
             BlendMode::Multiply => &pipelines.multiplied_composites,
@@ -1848,6 +1919,8 @@ impl WgpuRendererCore {
     }
 
     fn create_composite_target(&self, size: Size<DevicePixels>) -> CompositeTarget {
+        // The size is rounded up, but no pass is larger than the frame, which fits.
+        let size = size.map(|length| length.min(DevicePixels(self.max_texture_size as i32)));
         let texture = self
             .resources()
             .device
@@ -1861,7 +1934,7 @@ impl WgpuRendererCore {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: self.target_format,
+                format: separate_composite_format(self.target_format).unwrap_or(self.target_format),
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
@@ -2458,6 +2531,7 @@ impl WgpuRenderer {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface_config.alpha_mode = alpha_mode;
+        self.is_opaque = !config.transparent;
         if let Some(mode) = config.preferred_present_mode {
             self.surface_config.present_mode = mode;
         }
@@ -2570,6 +2644,7 @@ impl WgpuRenderer {
         self.atlas.handle_device_lost(context);
 
         let is_bgr = self.is_bgr;
+        let is_opaque = self.is_opaque;
         *self = Self::new_internal(
             Some(gpu_context.clone()),
             context,
@@ -2580,6 +2655,7 @@ impl WgpuRenderer {
             self.atlas.clone(),
         )?;
         self.set_subpixel_layout(is_bgr);
+        self.set_opaque(is_opaque);
 
         log::info!("GPU recovery complete");
         Ok(())
@@ -3025,6 +3101,7 @@ impl WgpuHeadlessRenderer {
             .errors()
             .observe_error(&mut self.observed_error_generation)
         {
+            self.core.discard_targets_after_error();
             anyhow::bail!("GPU error during headless rendering: {error}");
         }
         Ok(())
@@ -3517,6 +3594,16 @@ mod tests {
         let chosen = SurfaceFormats::choose(&[Bgra8Unorm], false);
         assert_eq!(chosen.map(SurfaceFormats::view_formats), Some(Vec::new()));
         assert_eq!(SurfaceFormats::choose(&[], true), None);
+    }
+
+    #[test]
+    fn composites_have_as_many_bits_for_alpha_as_for_colors() {
+        use wgpu::TextureFormat::{Bgra8Unorm, Rgb10a2Unorm, Rgba8Unorm, Rgba16Float};
+
+        assert_eq!(separate_composite_format(Rgb10a2Unorm), Some(Rgba8Unorm));
+        for format in [Bgra8Unorm, Rgba8Unorm, Rgba16Float] {
+            assert_eq!(separate_composite_format(format), None);
+        }
     }
 
     #[test]

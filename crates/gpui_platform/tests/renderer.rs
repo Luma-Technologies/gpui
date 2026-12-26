@@ -262,6 +262,34 @@ fn round_strokes_fade_at_their_edges() -> Result<()> {
     Ok(())
 }
 
+/// Between the pixels, thin diagonal lines used to be half as dark as on them.
+#[test]
+fn thin_round_strokes_are_as_dark_wherever_they_are() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    for (slope, width, expected) in [(1., 0.25, 90.), (1., 1., 361.), (0.5, 0.5, 143.)] {
+        for offset in [0., 0.25, 0.5, 0.75] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+            let line = [(2., 10. + offset), (62., 10. + offset + 60. * slope)];
+            scene.insert_primitive(round_stroke(width, &line, gpui::black())?);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+            for x in [20, 21, 35] {
+                // How dark the pixels of this column are together, which is the length of the line
+                // within it times its width.
+                let dark: f32 = (0..64)
+                    .map(|y| 255. - f32::from(rgba_pixel(&image, x, y)[0]))
+                    .sum();
+                assert!(
+                    (dark - expected).abs() < 4.,
+                    "column {x} is {dark} dark instead of {expected}: {width} wide, at {offset}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Overlapping primitives of every kind, away from the origin.
 fn insert_every_primitive(scene: &mut Scene, atlas: &dyn PlatformAtlas) -> Result<()> {
     let bounds = |x: f32, y: f32, width: f32, height: f32| Bounds {

@@ -1298,13 +1298,30 @@ fn correct_for_endpoint(endpoint: vec2<f32>, step: f32, reference: vec2<f32>, ce
     }
 }
 
-// How much of a pixel is within `radius` of the nearest of the tile's segments. The pixel is
-// treated as a pixel-wide line across the stroke, so strokes thinner than a pixel fade.
+// How much of a pixel lies before a straight edge, `position` away from the pixel's center along
+// the edge's normal. `normal` has the larger component of the normal first; both are positive.
+fn pixel_before_edge(position: f32, normal: vec2<f32>) -> f32 {
+    let reach = (normal.x + normal.y) * 0.5 - abs(position);
+    var smaller = 0.0;
+    if (reach >= normal.y) {
+        smaller = (reach - normal.y * 0.5) / normal.x;
+    } else if (reach > 0.0) {
+        smaller = reach * reach / (2.0 * normal.x * normal.y);
+    }
+    return select(smaller, 1.0 - smaller, position > 0.0);
+}
+
+// How much of a pixel is within `radius` of the nearest of the tile's segments. The stroke's edges
+// are treated as straight within the pixel, and it covers what is between them. That way, a thin
+// stroke is as dark between pixels as on them, in any direction.
 fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
     var nearest = 1e20;
+    var to_nearest = vec2<f32>(0.0);
+    var nearest_direction = vec2<f32>(0.0);
     for (var i = 0u; i < tile.curve_count; i++) {
         let segment = load_path_curve(tile.curve_start + i);
-        if (min(segment.p0.x, segment.p1.x) - radius >= center.x + 0.5) {
+        // The corners of a pixel are 0.7071 away from its center.
+        if (min(segment.p0.x, segment.p1.x) - radius >= center.x + 0.7072) {
             break;
         }
         let offset = center - segment.p0;
@@ -1314,10 +1331,25 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
             t = saturate(dot(offset, segment.b) / length_squared);
         }
         let to_segment = offset - segment.b * t;
-        nearest = min(nearest, dot(to_segment, to_segment));
+        let distance_squared = dot(to_segment, to_segment);
+        if (distance_squared < nearest) {
+            nearest = distance_squared;
+            to_nearest = to_segment;
+            nearest_direction = segment.b;
+        }
     }
     let distance = sqrt(nearest);
-    return clamp(distance + 0.5, -radius, radius) - clamp(distance - 0.5, -radius, radius);
+    // On the line itself, only the segment's direction tells where the edges are.
+    var normal = select(nearest_direction.yx, to_nearest, distance > 0.01);
+    let normal_length = length(normal);
+    if (normal_length > 0.0) {
+        normal = abs(normal) / normal_length;
+    } else {
+        normal = vec2<f32>(1.0, 0.0);
+    }
+    normal = vec2<f32>(max(normal.x, normal.y), min(normal.x, normal.y));
+    return pixel_before_edge(distance + radius, normal)
+        - pixel_before_edge(distance - radius, normal);
 }
 
 @fragment

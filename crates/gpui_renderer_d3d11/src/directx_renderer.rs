@@ -26,10 +26,7 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::{
-            Direct3D::{
-                D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY,
-                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-            },
+            Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
                 D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND, D3D11_BLEND_DESC, D3D11_BLEND_DEST_COLOR,
@@ -42,14 +39,14 @@ use windows::{
                 D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
                 D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID,
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
-                D3D11_RASTERIZER_DESC, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION,
-                D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC, D3D11_STENCIL_OP_KEEP,
-                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-                D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
-                ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
-                ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RasterizerState,
-                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-                ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
+                D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
+                D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
+                ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
+                ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
+                ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                ID3DUserDefinedAnnotation,
             },
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -563,11 +560,15 @@ impl D3D11Renderer {
         annotation: Option<&ID3DUserDefinedAnnotation>,
     ) -> Result<()> {
         let mut composite_targets = Vec::with_capacity(scene.composites.len());
+        let viewport_size = Size {
+            width: DevicePixels(target.viewport.Width as i32),
+            height: DevicePixels(target.viewport.Height as i32),
+        };
         for composite in &scene.composites {
             let device = &self.devices.as_ref().context("devices missing")?.device;
             let (size, composite_target) =
                 self.composite_targets
-                    .acquire(composite, max_texture_size(device), |size| {
+                    .acquire(composite, viewport_size, |size| {
                         create_composite_target(device, size)
                     })?;
             let _annotation = annotation
@@ -1786,17 +1787,6 @@ fn create_render_target_and_its_view(
     };
     let render_target_view = create_render_target_view(device, &render_target)?;
     Ok((render_target, render_target_view))
-}
-
-fn max_texture_size(device: &ID3D11Device) -> i32 {
-    // SAFETY: the call has no preconditions.
-    let feature_level = unsafe { device.GetFeatureLevel() };
-    if feature_level.0 >= D3D_FEATURE_LEVEL_11_0.0 {
-        D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as i32
-    } else {
-        // `D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION`, from another version of the API.
-        8192
-    }
 }
 
 fn create_composite_target(

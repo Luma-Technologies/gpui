@@ -447,8 +447,8 @@ enum PathShape {
     },
 }
 
-/// A piece of the line through the middle of a stroke: a quadratic Bézier curve, or a straight
-/// line if the control point is one of the ends.
+/// A piece of the line through the middle of a stroke: a cubic Bézier curve, or a straight line if
+/// each control point is the end next to it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CenterCurve {
     from: Point<f32>,

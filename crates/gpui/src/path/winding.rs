@@ -38,6 +38,9 @@ use std::cell::RefCell;
 /// The extra 1/256 covers the rasterizer snapping tile edges to its subpixel grid.
 const MARGIN: f32 = 0.5 + 1.0 / 256.0;
 
+/// Like `MARGIN`, but in any direction: how far a pixel's corners are from its center.
+const DIAGONAL_MARGIN: f32 = std::f32::consts::FRAC_1_SQRT_2 + 1.0 / 128.0;
+
 /// `f32::min`, `max` and `clamp` without IEEE-compliant NaN handling, which costs a
 /// compare and blend per call on x86-64's baseline target.
 trait FastFloat {
@@ -69,6 +72,8 @@ impl FastFloat for f32 {
 pub(crate) struct PathTiles {
     /// What the path covers, without its antialiased edges.
     bounds: Bounds<ScaledPixels>,
+    /// How far outside of `bounds` the centers of partly covered pixels can be.
+    margin: f32,
     tiles: Vec<PathTile>,
     /// Every tile's curve list, concatenated.
     curves: Vec<PathCurve>,
@@ -83,7 +88,7 @@ impl PathTiles {
         if self.tiles.is_empty() {
             return self.bounds;
         }
-        self.bounds.dilate(ScaledPixels(MARGIN))
+        self.bounds.dilate(ScaledPixels(self.margin))
     }
 
     pub(crate) fn tiles(&self) -> &[PathTile] {
@@ -125,7 +130,15 @@ impl Shape {
 
     /// A tile lists every curve within this distance of its bounds.
     fn margin(self) -> f32 {
-        self.radius() + MARGIN
+        self.radius() + self.pixel_margin()
+    }
+
+    /// How far outside of the shape the centers of partly covered pixels can be.
+    fn pixel_margin(self) -> f32 {
+        match self {
+            Shape::Fill { .. } => MARGIN,
+            Shape::Stroke { .. } => DIAGONAL_MARGIN,
+        }
     }
 }
 
@@ -168,6 +181,7 @@ fn bin(shape: Shape, scale: f32, add_curves: impl FnOnce(&mut Vec<PathCurve>)) -
         PathTiles {
             bounds: Bounds::from_corners(device(min), device(max))
                 .dilate(ScaledPixels(shape.radius())),
+            margin: shape.pixel_margin(),
             tiles,
             curves,
         }
@@ -409,7 +423,7 @@ impl Binner {
                             winding = 1;
                             Some((cell.top_left(), cell.bottom_right()))
                         } else {
-                            cell.near(radius + MARGIN, listed(keys, input, list))
+                            cell.near(shape.margin(), listed(keys, input, list))
                         }
                     }
                 };
@@ -633,8 +647,7 @@ impl Cell {
 
     /// Whether every pixel is entirely within `radius` of the same segment.
     fn is_within(self, radius: f32, segment: &PathCurve) -> bool {
-        // The rasterizer can shade pixels whose centers are just outside of the cell.
-        let radius = radius - MARGIN;
+        let radius = radius - DIAGONAL_MARGIN;
         // What is within a distance of a segment is convex, so checking the corners is enough.
         radius > 0.0
             && [
@@ -768,6 +781,12 @@ impl PathCurve {
 
     /// The square of how far `position` is from a straight segment.
     pub(super) fn distance_squared(&self, position: Point<f32>) -> f32 {
+        let offset = self.nearest_offset(position);
+        offset.x * offset.x + offset.y * offset.y
+    }
+
+    /// Where `position` is relative to the nearest point of a straight segment.
+    pub(super) fn nearest_offset(&self, position: Point<f32>) -> Point<f32> {
         let offset = position - self.p0;
         let length_squared = self.b.x * self.b.x + self.b.y * self.b.y;
         let t = if length_squared > 0.0 {
@@ -775,8 +794,7 @@ impl PathCurve {
         } else {
             0.0
         };
-        let nearest = offset - self.b * t;
-        nearest.x * nearest.x + nearest.y * nearest.y
+        offset - self.b * t
     }
 
     fn step(&self) -> i32 {
@@ -979,5 +997,20 @@ mod tests {
             corners.iter().map(|&(x, y)| point(px(x), px(y))).collect();
         builder.add_polygon(&points, true);
         builder.build().unwrap()
+    }
+
+    #[test]
+    fn strokes_only_fill_cells_whose_pixels_they_cover_to_the_corners() {
+        let cell = Cell {
+            left: 0.,
+            top: 0.,
+            right: 16.,
+            bottom: 16.,
+        };
+        // The farthest pixels can be centered on the bottom edge, 16 away. Their corners are up to
+        // 0.71 farther in the direction of a diagonal line, for which this would be the same.
+        let line = PathCurve::line(point(-100., 0.), point(100., 0.));
+        assert!(!cell.is_within(16.70, &line));
+        assert!(cell.is_within(16.75, &line));
     }
 }

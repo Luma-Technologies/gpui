@@ -774,7 +774,7 @@ impl MetalRenderer {
             let (device, is_apple_gpu) = (&self.device, self.is_apple_gpu);
             let (size, target) =
                 self.composite_targets
-                    .acquire(composite, MAX_TEXTURE_SIZE.width.0, |size| {
+                    .acquire(composite, viewport_size, |size| {
                         CompositeTarget::new(device, is_apple_gpu, size)
                     })?;
             self.draw_scene_to_texture(
@@ -1422,7 +1422,8 @@ impl CompositeTarget {
     ) -> Result<Self> {
         let (width, height) = (size.width.0 as usize, size.height.0 as usize);
         let descriptor = MTLTextureDescriptor::new();
-        // SAFETY: `CompositeTargets` keeps the size positive and within the device's limit.
+        // SAFETY: `CompositeTargets` keeps the size positive, and no larger than the frame's, which
+        // is within the device's limit. The limit is a multiple of what the size is rounded to.
         unsafe {
             descriptor.setWidth(width);
             descriptor.setHeight(height);

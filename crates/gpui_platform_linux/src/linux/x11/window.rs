@@ -343,6 +343,11 @@ impl X11WindowState {
         let is_transparent = self.is_transparent();
         if let Some(renderer) = &mut self.renderer {
             renderer.update_transparency(is_transparent);
+            // The window's visual has an alpha channel, which shows what is behind the shadows and
+            // rounded corners that the client draws around the window.
+            if self.decorations == WindowDecorations::Client {
+                renderer.set_opaque(false);
+            }
         }
     }
 }
