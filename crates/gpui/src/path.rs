@@ -311,8 +311,10 @@ impl PathBuilder {
                 let is_round =
                     options.line_cap == LineCap::Round && options.line_join == LineJoin::Round;
                 if is_round {
+                    let line = stroke::center_line(line.as_ref(), options.line_width);
                     PathShape::Stroke {
-                        line: stroke::center_line(line.as_ref(), options.line_width).into(),
+                        bounds: stroke::line_bounds(&line),
+                        line: line.into(),
                         width: options.line_width,
                     }
                 } else {
@@ -455,6 +457,8 @@ enum PathShape {
     /// Everything within half of `width` of the line.
     Stroke {
         line: Arc<[CenterCurve]>,
+        /// The corners of the box around the line.
+        bounds: [Point<f32>; 2],
         width: f32,
     },
 }
@@ -498,10 +502,15 @@ impl Path {
                     .collect(),
                 even_odd: *even_odd,
             },
-            PathShape::Stroke { line, width } => {
+            PathShape::Stroke {
+                line,
+                bounds,
+                width,
+            } => {
                 let transform = |p: Point<f32>| p * scale + offset;
                 PathShape::Stroke {
                     line: line.iter().map(|curve| curve.map(transform)).collect(),
+                    bounds: bounds.map(transform),
                     width: width * scale,
                 }
             }
@@ -526,13 +535,15 @@ impl Path {
     }
 
     /// Bin the path into tiles in device pixels, for painting at the given
-    /// display scale. Outside of `visible`, the tiles may be less exact.
+    /// display scale. Parts of strokes outside of `visible` are left out.
     pub(crate) fn bin(&self, scale: f32, visible: Bounds<ScaledPixels>) -> PathTiles {
         match &self.shape {
             PathShape::Fill { curves, even_odd } => winding::bin_fill(curves, *even_odd, scale),
-            PathShape::Stroke { line, width } => {
-                winding::bin_stroke(line, width / 2., scale, visible)
-            }
+            PathShape::Stroke {
+                line,
+                bounds,
+                width,
+            } => winding::bin_stroke(line, *bounds, width / 2., scale, visible),
         }
     }
 }

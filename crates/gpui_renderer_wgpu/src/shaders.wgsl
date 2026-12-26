@@ -1408,7 +1408,7 @@ fn line_ends(
 fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
     // The corners of a pixel are 0.7071 away from its center.
     let pixel_reach = 0.7072;
-    var nearest = 1e20;
+    var nearest = 3e38;
     var to_nearest = vec2<f32>(0.0);
     var nearest_index = 0u;
     var segment_count = 0u;

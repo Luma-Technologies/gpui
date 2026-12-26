@@ -987,7 +987,7 @@ float stroke_coverage(PathTile tile, constant PathCurve *segments, float radius,
                       float2 center) {
   // The corners of a pixel are 0.7071 away from its center.
   float pixel_reach = 0.7072;
-  float nearest = 1e20;
+  float nearest = 3e38;
   float2 to_nearest = float2(0.0);
   uint nearest_index = 0u;
   uint segment_count = 0u;

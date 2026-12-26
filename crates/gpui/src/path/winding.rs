@@ -29,7 +29,7 @@
 //! in the same way, but have no winding. A cell lists the segments that some pixel in it could be
 //! within the stroke's radius of, or none if the stroke fills it.
 
-use super::{CenterCurve, stroke};
+use super::{CenterCurve, stroke::Flattener};
 use crate::{Bounds, PathCurve, PathTile, Point, ScaledPixels, point};
 use std::cell::RefCell;
 
@@ -148,24 +148,46 @@ pub(super) fn bin_fill(curves: &[PathCurve], even_odd: bool, scale: f32) -> Path
     })
 }
 
-/// Bins a stroke that covers everything within `radius` of `line`, in logical pixels.
+/// Bins the visible part of a stroke that covers everything within `radius` of `line`, in logical
+/// pixels. `line_bounds` are the corners of the box around the line.
 pub(super) fn bin_stroke(
     line: &[CenterCurve],
+    line_bounds: [Point<f32>; 2],
     radius: f32,
     scale: f32,
     visible: Bounds<ScaledPixels>,
 ) -> PathTiles {
+    if line.is_empty() {
+        return PathTiles::default();
+    }
     let shape = Shape::Stroke {
         radius: radius * scale,
     };
+    let [min, max] = line_bounds.map(|corner| corner * scale);
+    let bounds = device_bounds(min, max).dilate(ScaledPixels(shape.radius()));
+    let Bounds { origin, size } = bounds;
+    let lengths = [origin.x, origin.y, size.width, size.height];
+    if !lengths.iter().all(|length| length.0.is_finite()) {
+        log::warn!("stroke spanning {min:?} to {max:?} device pixels overflows; skipping");
+        return PathTiles::default();
+    }
     let visible = visible
         .dilate(ScaledPixels(shape.margin()))
         .map(|length| length.0);
-    bin(shape, scale, |input| {
-        for curve in line {
-            stroke::flatten(curve, scale, visible, input);
-        }
-    })
+    PathTiles {
+        bounds,
+        ..bin(shape, scale, |input| {
+            let mut flattener = Flattener::new(scale, visible, input);
+            for curve in line {
+                flattener.add(curve);
+            }
+        })
+    }
+}
+
+fn device_bounds(min: Point<f32>, max: Point<f32>) -> Bounds<ScaledPixels> {
+    let device = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
+    Bounds::from_corners(device(min), device(max))
 }
 
 /// Bins the curves that `add_curves` adds, in device pixels.
@@ -185,10 +207,8 @@ fn bin(shape: Shape, scale: f32, add_curves: impl FnOnce(&mut Vec<PathCurve>)) -
         binner.find_spans(&grid, shape);
         binner.fill_cells();
         let (tiles, curves) = binner.merge_cells(&grid, shape);
-        let device = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
         PathTiles {
-            bounds: Bounds::from_corners(device(min), device(max))
-                .dilate(ScaledPixels(shape.radius())),
+            bounds: device_bounds(min, max).dilate(ScaledPixels(shape.radius())),
             margin: shape.pixel_margin(),
             tiles,
             curves,

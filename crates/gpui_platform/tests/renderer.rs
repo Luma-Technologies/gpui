@@ -467,6 +467,36 @@ fn thin_round_strokes_are_as_dark_wherever_they_are() -> Result<()> {
     Ok(())
 }
 
+/// The GPU can't tell pixels apart in relation to where these end.
+#[test]
+fn endless_round_strokes_have_edges() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    let far = 2_f32.powi(28);
+    scene.insert_primitive(round_stroke(
+        4.,
+        &[(-far, -far), (far, far)],
+        gpui::black(),
+    )?);
+    // So wide that it almost reaches the window.
+    scene.insert_primitive(round_stroke(
+        4e10,
+        &[(-4e10, 0.), (0., 4e10)],
+        gpui::black(),
+    )?);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    for position in [1, 20, 40, 60] {
+        assert_pixel(&image, position, position, BLACK);
+        assert_pixel(&image, position + 1, position, BLACK);
+    }
+    for (x, y) in [(24, 20), (20, 24), (50, 60), (60, 50), (1, 60), (60, 1)] {
+        assert_pixel(&image, x, y, WHITE);
+    }
+    Ok(())
+}
+
 /// Overlapping primitives of every kind, away from the origin.
 fn insert_every_primitive(scene: &mut Scene, atlas: &dyn PlatformAtlas) -> Result<()> {
     let bounds = |x: f32, y: f32, width: f32, height: f32| Bounds {

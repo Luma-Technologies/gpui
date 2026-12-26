@@ -10,6 +10,7 @@
 
 use super::CenterCurve;
 use crate::{Bounds, PathCurve, Point, point};
+use lyon_path::geom::{Box2D, CubicBezierSegment, QuadraticBezierSegment};
 
 /// How far a segment may be from the curve it replaces, in device pixels.
 const FLATNESS: f64 = 0.1;
@@ -116,41 +117,46 @@ pub(super) fn center_line(path: Option<&tiny_skia_path::Path>, width: f32) -> Ve
     line
 }
 
-/// Adds the straight segments that `curve` is drawn as at `scale`, in device pixels.
-///
-/// Huge curves are only split where they reach into `visible`.
-pub(super) fn flatten(
-    curve: &CenterCurve,
-    scale: f32,
-    visible: Bounds<f32>,
-    segments: &mut Vec<PathCurve>,
-) {
-    // Points on huge curves can be far closer to zero than the ones that define them.
-    let scaled = |p: Point<f32>| p.map(|length| f64::from(length) * f64::from(scale));
-    let (from, cubic) = match *curve {
-        CenterCurve::Line { from, to } => {
-            segments.push(PathCurve::line(from * scale, to * scale));
-            return;
+/// The corners of the box around `line`, or zero if there is no line.
+pub(super) fn line_bounds(line: &[CenterCurve]) -> [Point<f32>; 2] {
+    let at = |p: Point<f32>| lyon_path::geom::point(f64::from(p.x), f64::from(p.y));
+    let boxes = line.iter().map(|curve| match *curve {
+        CenterCurve::Line { from, to } => Box2D::from_points([at(from), at(to)]),
+        CenterCurve::Quadratic { from, ctrl, to } => QuadraticBezierSegment {
+            from: at(from),
+            ctrl: at(ctrl),
+            to: at(to),
         }
-        CenterCurve::Quadratic { from, ctrl, to } => {
-            let [start, ctrl, end] = [from, ctrl, to].map(scaled);
-            let two_thirds = |p: Point<f64>| p + (ctrl - p) * (2. / 3.);
-            (from, [start, two_thirds(start), two_thirds(end), end])
-        }
+        .bounding_box(),
         CenterCurve::Cubic {
             from,
             ctrl1,
             ctrl2,
             to,
-        } => (from, [from, ctrl1, ctrl2, to].map(scaled)),
-    };
-    Flattener {
-        visible,
-        previous: from * scale,
-        remaining: MAX_SEGMENTS,
-        segments,
-    }
-    .add(cubic, MAX_DEPTH);
+        } => CubicBezierSegment {
+            from: at(from),
+            ctrl1: at(ctrl1),
+            ctrl2: at(ctrl2),
+            to: at(to),
+        }
+        .bounding_box(),
+    });
+    // `Box2D::union` ignores boxes without an area, such as the one around a vertical line.
+    let bounds = boxes.reduce(|a, b| Box2D::new(a.min.min(b.min), a.max.max(b.max)));
+    let bounds = bounds.unwrap_or_default();
+    [bounds.min, bounds.max].map(|corner| point(corner.x as f32, corner.y as f32))
+}
+
+/// Splits a line into the straight segments that it is drawn as, in device pixels.
+pub(super) struct Flattener<'a> {
+    scale: f32,
+    /// Segments that are entirely outside of it are left out.
+    visible: Box2D<f64>,
+    /// Segments end here if they would go on for much longer.
+    nearby: Box2D<f64>,
+    /// How much of the current curve can still be split.
+    remaining: usize,
+    segments: &'a mut Vec<PathCurve>,
 }
 
 /// How many segments a curve is split into evenly, and at most.
@@ -161,65 +167,130 @@ const MAX_SEGMENTS: usize = 32 * MAX_EVEN_SEGMENTS;
 /// rounding prevents that.
 const MAX_DEPTH: u32 = 64;
 
-struct Flattener<'a> {
-    visible: Bounds<f32>,
-    /// Where the last segment ended.
-    previous: Point<f32>,
-    remaining: usize,
-    segments: &'a mut Vec<PathCurve>,
-}
+/// How far outside of the visible area segments can end. With ends that are much farther away, the
+/// GPU could not tell neighboring pixels apart, because it calculates in `f32`.
+const NEARBY: f64 = 4096.;
 
-impl Flattener<'_> {
-    fn add(&mut self, curve: [Point<f64>; 4], depth: u32) {
+impl<'a> Flattener<'a> {
+    /// `visible` is the area where a segment can cover a pixel, in device pixels.
+    pub(super) fn new(scale: f32, visible: Bounds<f32>, segments: &'a mut Vec<PathCurve>) -> Self {
+        let Bounds { origin, size } = visible.map(f64::from);
+        let origin = lyon_path::geom::point(origin.x, origin.y);
+        let visible = Box2D::new(
+            origin,
+            origin + lyon_path::geom::vector(size.width, size.height),
+        );
+        Self {
+            scale,
+            visible,
+            nearby: visible.inflate(NEARBY, NEARBY),
+            remaining: 0,
+            segments,
+        }
+    }
+
+    pub(super) fn add(&mut self, curve: &CenterCurve) {
+        // Points on huge curves can be far closer to zero than the ones that define them.
+        let scale = f64::from(self.scale);
+        let scaled = |p: Point<f32>| p.map(|length| f64::from(length) * scale);
+        self.remaining = MAX_SEGMENTS;
+        match *curve {
+            CenterCurve::Line { from, to } => self.add_segment(scaled(from), scaled(to)),
+            CenterCurve::Quadratic { from, ctrl, to } => {
+                let [from, ctrl, to] = [from, ctrl, to].map(scaled);
+                let two_thirds = |p: Point<f64>| p + (ctrl - p) * (2. / 3.);
+                self.add_cubic([from, two_thirds(from), two_thirds(to), to], MAX_DEPTH);
+            }
+            CenterCurve::Cubic {
+                from,
+                ctrl1,
+                ctrl2,
+                to,
+            } => self.add_cubic([from, ctrl1, ctrl2, to].map(scaled), MAX_DEPTH),
+        }
+    }
+
+    fn add_cubic(&mut self, curve: [Point<f64>; 4], depth: u32) {
+        // It stays between its control points.
+        if self.is_hidden(&curve) {
+            self.remaining = self.remaining.saturating_sub(1);
+            return;
+        }
         let [from, ctrl1, ctrl2, to] = curve;
         // Splitting a cubic curve evenly into `n` segments leaves them at most `3 bend / 4n²` away
         // (Wang's formula).
         let bends = [from - ctrl1 * 2. + ctrl2, ctrl1 - ctrl2 * 2. + to];
         let [first, second] = bends.map(|bend| bend.x.hypot(bend.y));
         let count = (0.75 * first.max(second) / FLATNESS).sqrt().ceil().max(1.);
-        if count > MAX_EVEN_SEGMENTS as f64 {
-            if depth == 0 || self.remaining == 0 || self.is_hidden(&curve) {
-                self.line_to(to);
-                return;
-            }
+        if count > MAX_EVEN_SEGMENTS as f64 && depth > 0 && self.remaining > 0 {
             let middle = |a: Point<f64>, b: Point<f64>| (a + b) * 0.5;
             let (start, center, end) =
                 (middle(from, ctrl1), middle(ctrl1, ctrl2), middle(ctrl2, to));
             let (before, after) = (middle(start, center), middle(center, end));
             let split = middle(before, after);
-            self.add([from, start, before, split], depth - 1);
-            self.add([split, after, end, to], depth - 1);
+            self.add_cubic([from, start, before, split], depth - 1);
+            self.add_cubic([split, after, end, to], depth - 1);
             return;
         }
 
-        let count = (count as usize).min(self.remaining);
+        let count = (count as usize).min(MAX_EVEN_SEGMENTS).min(self.remaining);
         let cubed = to - from + (ctrl1 - ctrl2) * 3.;
         let squared = bends[0] * 3.;
         let linear = (ctrl1 - from) * 3.;
+        let mut previous = from;
         for index in 1..count {
             let t = index as f64 / count as f64;
-            self.line_to(((cubed * t + squared) * t + linear) * t + from);
+            let next = ((cubed * t + squared) * t + linear) * t + from;
+            self.add_segment(previous, next);
+            previous = next;
         }
-        self.line_to(to);
+        self.add_segment(previous, to);
     }
 
-    fn line_to(&mut self, to: Point<f64>) {
-        let to = to.map(|length| length as f32);
-        self.segments.push(PathCurve::line(self.previous, to));
-        self.previous = to;
+    fn add_segment(&mut self, from: Point<f64>, to: Point<f64>) {
         self.remaining = self.remaining.saturating_sub(1);
+        if self.is_hidden(&[from, to]) {
+            return;
+        }
+        let Some([from, to]) = self.shortened(from, to) else {
+            return;
+        };
+        let [from, to] = [from, to].map(|p| p.map(|length| length as f32));
+        self.segments.push(PathCurve::line(from, to));
     }
 
-    /// Whether `curve` can't reach into the visible area. It stays between its control points.
-    fn is_hidden(&self, curve: &[Point<f64>; 4]) -> bool {
-        let is_outside = |lengths: [f64; 4], start: f32, size: f32| {
-            let (start, end) = (f64::from(start), f64::from(start) + f64::from(size));
-            lengths.iter().all(|length| *length < start)
-                || lengths.iter().all(|length| *length > end)
-        };
-        let Bounds { origin, size } = self.visible;
-        is_outside(curve.map(|p| p.x), origin.x, size.width)
-            || is_outside(curve.map(|p| p.y), origin.y, size.height)
+    /// The part of a segment that is nearby.
+    fn shortened(&self, from: Point<f64>, to: Point<f64>) -> Option<[Point<f64>; 2]> {
+        let Box2D { min, max } = self.nearby;
+        let is_nearby =
+            |p: Point<f64>| p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y;
+        if is_nearby(from) && is_nearby(to) {
+            return Some([from, to]);
+        }
+        let along = to - from;
+        let (mut start, mut end) = (0_f64, 1_f64);
+        for (from, along, min, max) in [
+            (from.x, along.x, min.x, max.x),
+            (from.y, along.y, min.y, max.y),
+        ] {
+            // Otherwise, it's between them all the way, because it isn't hidden.
+            if along != 0. {
+                let (first, second) = ((min - from) / along, (max - from) / along);
+                start = start.max(first.min(second));
+                end = end.min(first.max(second));
+            }
+        }
+        // The ends stay the same if they are nearby, so that they still meet other segments.
+        let at = |t: f64| if t == 1. { to } else { from + along * t };
+        (start <= end).then(|| [at(start), at(end)])
+    }
+
+    fn is_hidden(&self, points: &[Point<f64>]) -> bool {
+        let Box2D { min, max } = self.visible;
+        points.iter().all(|p| p.x < min.x)
+            || points.iter().all(|p| p.x > max.x)
+            || points.iter().all(|p| p.y < min.y)
+            || points.iter().all(|p| p.y > max.y)
     }
 }
 
@@ -227,8 +298,8 @@ impl Flattener<'_> {
 mod tests {
     use super::*;
     use crate::{
-        Background, ContentMask, PaintedPath, PathBuilder, PathStyle, Pixels, Scene, StrokeOptions,
-        black,
+        Background, ContentMask, PaintedPath, PathBuilder, PathStyle, Pixels, ScaledPixels, Scene,
+        StrokeOptions, black,
         path::{EVERYWHERE, PathShape},
         px, size,
     };
@@ -313,6 +384,12 @@ mod tests {
         }
         draw(&mut path);
         path
+    }
+
+    fn flatten(curve: &CenterCurve, scale: f32, visible: Bounds<f32>) -> Vec<PathCurve> {
+        let mut segments = Vec::new();
+        Flattener::new(scale, visible, &mut segments).add(curve);
+        segments
     }
 
     /// Whether the outline that other strokes are drawn with contains a position.
@@ -529,7 +606,16 @@ mod tests {
 
     /// The coverage that the shader computes for a pixel, in every tile that has it.
     fn coverages(path: &crate::Path, scale: f32, center: Point<f32>) -> Vec<f32> {
-        let tiles = path.bin(scale, EVERYWHERE);
+        coverages_within(path, scale, center, EVERYWHERE)
+    }
+
+    fn coverages_within(
+        path: &crate::Path,
+        scale: f32,
+        center: Point<f32>,
+        visible: Bounds<ScaledPixels>,
+    ) -> Vec<f32> {
+        let tiles = path.bin(scale, visible);
         let radius = path.stroke_radius() * scale;
         tiles
             .tiles()
@@ -614,13 +700,7 @@ mod tests {
         };
         for curve in [cubic, quadratic] {
             for scale in [0.1, 1., 16., 128.] {
-                let mut segments = Vec::new();
-                flatten(
-                    &curve,
-                    scale,
-                    EVERYWHERE.map(|length| length.0),
-                    &mut segments,
-                );
+                let segments = flatten(&curve, scale, EVERYWHERE.map(|length| length.0));
                 for step in 0..=999 {
                     let t = step as f32 / 999.;
                     let u = 1. - t;
@@ -883,8 +963,7 @@ mod tests {
         // Both are parabolas.
         for (curve, bend) in [(cubic, 4. / 786432.), (quadratic, 1e-6)] {
             for scale in [1., 8., 1000.] {
-                let mut segments = Vec::new();
-                flatten(&curve, scale, visible, &mut segments);
+                let segments = flatten(&curve, scale, visible);
                 assert!(segments.len() < 5000, "{} segments", segments.len());
                 for x in 0..192 {
                     let x = f64::from(x * 10) + 0.3;
@@ -918,9 +997,116 @@ mod tests {
             },
             EVERYWHERE.map(|length| length.0),
         ] {
-            let mut segments = Vec::new();
-            flatten(&curve, 1., visible, &mut segments);
+            let segments = flatten(&curve, 1., visible);
             assert!(segments.len() < 2 * MAX_SEGMENTS, "{}", segments.len());
+        }
+    }
+
+    const WINDOW: Bounds<ScaledPixels> = Bounds {
+        origin: Point {
+            x: ScaledPixels(0.),
+            y: ScaledPixels(0.),
+        },
+        size: crate::Size {
+            width: ScaledPixels(1920.),
+            height: ScaledPixels(1080.),
+        },
+    };
+
+    /// Large drawings would need gigabytes for them.
+    #[test]
+    fn hidden_parts_are_left_out() {
+        let draw: Draw = |path| {
+            path.move_to(at(20000., 20000.));
+            for _ in 0..1000 {
+                path.cubic_bezier_to(at(20100., 20000.), at(20000., 1e5), at(20100., 1e5));
+                path.line_to(at(20000., 20000.));
+            }
+        };
+        let path = build(draw, round(2.), &[]).build().unwrap();
+        let tiles = path.bin(1., WINDOW);
+        assert_eq!((tiles.tiles().len(), tiles.curves().len()), (0, 0));
+
+        // A spiral around the window, and one line through it.
+        let draw: Draw = |path| {
+            path.move_to(at(-100., 500.));
+            path.line_to(at(3000., 500.));
+            for step in 0..10000 {
+                let angle = step as f32 / 100.;
+                path.line_to(at(960. + 3000. * angle.cos(), 540. + 3000. * angle.sin()));
+            }
+        };
+        let path = build(draw, round(2.), &[]).build().unwrap();
+        let visible = path.bin(1., WINDOW);
+        assert!(visible.curves().len() < 500, "{}", visible.curves().len());
+        // The same as without leaving anything out, for gradients.
+        assert_eq!(visible.bounds(), path.bin(1., EVERYWHERE).bounds());
+        for x in 0..20 {
+            for y in 495..505 {
+                let center = point(x as f32 * 100. + 0.5, y as f32 + 0.5);
+                let expected = coverages(&path, 1., center);
+                assert_eq!(
+                    coverages_within(&path, 1., center, WINDOW),
+                    expected,
+                    "{center:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_fit_around_curves() {
+        for (name, draw) in LINES {
+            let path = build(draw, round(2.), &[]).build().unwrap();
+            let bounds = path.bin(2., WINDOW).bounds();
+            let segments = path.bin(2., EVERYWHERE);
+            let [mut min, mut max] = [f32::INFINITY, f32::NEG_INFINITY].map(|x| point(x, x));
+            for end in segments
+                .curves()
+                .iter()
+                .flat_map(|curve| [curve.p0, curve.p1])
+            {
+                min = point(min.x.min(end.x), min.y.min(end.y));
+                max = point(max.x.max(end.x), max.y.max(end.y));
+            }
+            if segments.curves().is_empty() {
+                assert_eq!(bounds, Bounds::default(), "{name}");
+                continue;
+            }
+            let corners = [
+                (bounds.left().0, min.x - 2.),
+                (bounds.top().0, min.y - 2.),
+                (bounds.right().0, max.x + 2.),
+                (bounds.bottom().0, max.y + 2.),
+            ];
+            for (actual, expected) in corners {
+                assert!(
+                    (actual - expected).abs() < 0.11,
+                    "{actual}, not {expected}: {name}"
+                );
+            }
+        }
+    }
+
+    /// Their ends are so far away that `f32` can't tell pixels apart in relation to them.
+    #[test]
+    fn endless_lines_are_as_thin_as_others() {
+        let far = 2_f32.powi(28);
+        for (from, to) in [((-far, -far), (far, far)), ((0., 0.), (far, far))] {
+            let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round(4.)));
+            path.move_to(at(from.0, from.1));
+            path.line_to(at(to.0, to.1));
+            let path = path.build().unwrap();
+            let coverage = |x, y| {
+                let coverages = coverages_within(&path, 1., point(x, y), WINDOW);
+                coverages.into_iter().sum::<f32>()
+            };
+            assert_eq!(coverage(50.5, 60.5), 0.);
+            assert_eq!(coverage(50.5, 50.5), 1.);
+            assert_eq!(coverage(1000.5, 1001.5), 1.);
+            // The edge is 2 pixels away, and this one's center is 2.12.
+            let edge = coverage(700.5, 703.5);
+            assert!((0.3..0.45).contains(&edge), "{edge}");
         }
     }
 
