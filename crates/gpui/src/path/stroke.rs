@@ -8,7 +8,7 @@
 //!
 //! The segments are binned into tiles like the curves of a fill; see [`winding`](super::winding).
 
-use super::CenterCurve;
+use super::{CenterCurve, winding::DIAGONAL_MARGIN};
 use crate::{Bounds, PathCurve, Point, point};
 use lyon_path::geom::{Box2D, CubicBezierSegment, QuadraticBezierSegment};
 
@@ -150,8 +150,13 @@ pub(super) fn line_bounds(line: &[CenterCurve]) -> [Point<f32>; 2] {
 /// Splits a line into the straight segments that it is drawn as, in device pixels.
 pub(super) struct Flattener<'a> {
     scale: f32,
-    /// Segments that are entirely outside of it are left out.
     visible: Box2D<f64>,
+    /// How far from a segment pixels can be covered. Farther ones are left out.
+    reach: f64,
+    /// A segment within this distance of all that is visible covers it by itself, if there can be
+    /// one.
+    covering_distance: Option<f64>,
+    is_covered: bool,
     /// Segments end here if they would go on for much longer.
     nearby: Box2D<f64>,
     /// How much of the current curve can still be split.
@@ -172,18 +177,31 @@ const MAX_DEPTH: u32 = 64;
 const NEARBY: f64 = 4096.;
 
 impl<'a> Flattener<'a> {
-    /// `visible` is the area where a segment can cover a pixel, in device pixels.
-    pub(super) fn new(scale: f32, visible: Bounds<f32>, segments: &'a mut Vec<PathCurve>) -> Self {
+    /// `visible` and `radius` are in device pixels.
+    pub(super) fn new(
+        scale: f32,
+        visible: Bounds<f32>,
+        radius: f32,
+        segments: &'a mut Vec<PathCurve>,
+    ) -> Self {
+        let radius = f64::from(radius);
+        let reach = radius + f64::from(DIAGONAL_MARGIN);
         let Bounds { origin, size } = visible.map(f64::from);
         let origin = lyon_path::geom::point(origin.x, origin.y);
         let visible = Box2D::new(
             origin,
             origin + lyon_path::geom::vector(size.width, size.height),
         );
+        // Leaves room for the rounding of the segment and of distances to it.
+        let covering_distance = radius * (1. - 1e-5) - 2.;
+        let is_wide = 2. * covering_distance > size.width.hypot(size.height);
         Self {
             scale,
             visible,
-            nearby: visible.inflate(NEARBY, NEARBY),
+            reach,
+            covering_distance: is_wide.then_some(covering_distance),
+            is_covered: false,
+            nearby: visible.inflate(reach + NEARBY, reach + NEARBY),
             remaining: 0,
             segments,
         }
@@ -211,6 +229,9 @@ impl<'a> Flattener<'a> {
     }
 
     fn add_cubic(&mut self, curve: [Point<f64>; 4], depth: u32) {
+        if self.is_covered {
+            return;
+        }
         // It stays between its control points.
         if self.is_hidden(&curve) {
             self.remaining = self.remaining.saturating_sub(1);
@@ -249,12 +270,16 @@ impl<'a> Flattener<'a> {
 
     fn add_segment(&mut self, from: Point<f64>, to: Point<f64>) {
         self.remaining = self.remaining.saturating_sub(1);
-        if self.is_hidden(&[from, to]) {
+        if self.is_covered || self.is_hidden(&[from, to]) {
             return;
         }
         let Some([from, to]) = self.shortened(from, to) else {
             return;
         };
+        if self.covers_everything(from, to) {
+            self.is_covered = true;
+            self.segments.clear();
+        }
         let [from, to] = [from, to].map(|p| p.map(|length| length as f32));
         self.segments.push(PathCurve::line(from, to));
     }
@@ -285,12 +310,44 @@ impl<'a> Flattener<'a> {
         (start <= end).then(|| [at(start), at(end)])
     }
 
+    /// Whether the box around the points is too far away for anything in it to cover a pixel.
     fn is_hidden(&self, points: &[Point<f64>]) -> bool {
         let Box2D { min, max } = self.visible;
-        points.iter().all(|p| p.x < min.x)
-            || points.iter().all(|p| p.x > max.x)
-            || points.iter().all(|p| p.y < min.y)
-            || points.iter().all(|p| p.y > max.y)
+        let gap = |length: fn(&Point<f64>) -> f64, min: f64, max: f64| {
+            let lengths = || points.iter().map(length);
+            let before = min - lengths().fold(f64::NEG_INFINITY, f64::max);
+            let after = lengths().fold(f64::INFINITY, f64::min) - max;
+            before.max(after).max(0.)
+        };
+        let (x, y) = (gap(|p| p.x, min.x, max.x), gap(|p| p.y, min.y, max.y));
+        x * x + y * y > self.reach * self.reach
+    }
+
+    fn covers_everything(&self, from: Point<f64>, to: Point<f64>) -> bool {
+        let Some(distance) = self.covering_distance else {
+            return false;
+        };
+        let along = to - from;
+        let length_squared = along.x * along.x + along.y * along.y;
+        let Box2D { min, max } = self.visible;
+        // What is within a distance of a segment is convex, so checking the corners is enough.
+        [
+            point(min.x, min.y),
+            point(max.x, min.y),
+            point(min.x, max.y),
+            point(max.x, max.y),
+        ]
+        .into_iter()
+        .all(|corner| {
+            let offset = corner - from;
+            let t = if length_squared > 0. {
+                (offset.x * along.x + offset.y * along.y) / length_squared
+            } else {
+                0.
+            };
+            let offset = offset - along * t.clamp(0., 1.);
+            offset.x * offset.x + offset.y * offset.y <= distance * distance
+        })
     }
 }
 
@@ -388,7 +445,7 @@ mod tests {
 
     fn flatten(curve: &CenterCurve, scale: f32, visible: Bounds<f32>) -> Vec<PathCurve> {
         let mut segments = Vec::new();
-        Flattener::new(scale, visible, &mut segments).add(curve);
+        Flattener::new(scale, visible, 0., &mut segments).add(curve);
         segments
     }
 
@@ -1027,6 +1084,20 @@ mod tests {
         let tiles = path.bin(1., WINDOW);
         assert_eq!((tiles.tiles().len(), tiles.curves().len()), (0, 0));
 
+        // Diagonally across from the window, so that the box around everything the stroke covers
+        // reaches into it.
+        let (radius, corner) = (1e6, 8e5);
+        let draw: Draw = |path| {
+            path.move_to(at(8e5, 8e5));
+            for _ in 0..1000 {
+                path.cubic_bezier_to(at(9.9e5, 8e5), at(8e5, 9.9e5), at(9.9e5, 9.9e5));
+                path.line_to(at(8e5, 8e5));
+            }
+        };
+        let path = build(draw, round(2. * radius), &[]).build().unwrap();
+        assert!(radius < f32::hypot(corner - 1920., corner - 1080.));
+        assert!(path.bin(1., WINDOW).curves().is_empty());
+
         // A spiral around the window, and one line through it.
         let draw: Draw = |path| {
             path.move_to(at(-100., 500.));
@@ -1051,6 +1122,131 @@ mod tests {
                     "{center:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn visible_pixels_do_not_depend_on_what_is_hidden() {
+        for (name, draw) in LINES {
+            for (width, scale) in [(0.5, 1.), (4., 3.), (60., 2.), (30., 50.)] {
+                let path = build(draw, round(width), &[]).build().unwrap();
+                // Around a part of the line, but not aligned to pixels.
+                let Some(focus) = path
+                    .bin(scale, EVERYWHERE)
+                    .curves()
+                    .first()
+                    .map(|curve| curve.p1)
+                else {
+                    continue;
+                };
+                let visible = Bounds::new(
+                    focus.map(|length| ScaledPixels(length - 20.3)),
+                    size(ScaledPixels(50.6), ScaledPixels(37.9)),
+                );
+                for index in 0..200 {
+                    let x = visible.left().0 + 0.51 + (index as f32 * 0.618_034).fract() * 49.;
+                    let y = visible.top().0 + 0.51 + (index as f32 * 0.414_214).fract() * 36.;
+                    let center = point(x.floor() + 0.5, y.floor() + 0.5);
+                    let [expected, actual] = [EVERYWHERE, visible].map(|visible| {
+                        let coverages = coverages_within(&path, scale, center, visible);
+                        coverages.into_iter().sum::<f32>()
+                    });
+                    assert!(
+                        (actual - expected).abs() < 0.01,
+                        "{actual}, not {expected}: {name}, {width} wide at {scale}, {center:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Only the window is divided into cells, not everything around it that the stroke covers too.
+    #[test]
+    fn edges_of_wide_strokes_need_little_memory() {
+        let radius = 1e4;
+        let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round(2. * radius)));
+        // The edges of these arcs are close together, and halfway up the window.
+        for arc in 0..10 {
+            for step in 0..=1000 {
+                let angle = (step as f32 / 1000. - 0.5) * 0.2;
+                let distance = radius + arc as f32 * 0.1;
+                let to = at(960. + distance * angle.sin(), 540. + distance * angle.cos());
+                if step == 0 {
+                    path.move_to(to);
+                } else {
+                    path.line_to(to);
+                }
+            }
+        }
+        let path = path.build().unwrap();
+        let count = path.bin(1., WINDOW).curves().len();
+        assert!((1..=20_000).contains(&count), "{count}");
+        let coverage = |y| coverages_within(&path, 1., point(960.5, y), WINDOW);
+        assert_eq!(coverage(530.5).into_iter().sum::<f32>(), 0.);
+        assert_eq!(coverage(550.5), [1.]);
+    }
+
+    /// One segment is enough if it covers all that is visible.
+    #[test]
+    fn covered_windows_need_one_segment() {
+        let draw: Draw = |path| {
+            path.move_to(at(-1200., 540.));
+            for _ in 0..20 {
+                path.cubic_bezier_to(at(3000., 540.), at(960., 1e4), at(960., -1e4));
+                path.line_to(at(-1200., 540.));
+            }
+        };
+        let count = |width| {
+            let path = build(draw, round(width), &[]).build().unwrap();
+            for x in [0.5, 960.5, 1919.5] {
+                for y in [0.5, 540.5, 1079.5] {
+                    let coverages = coverages_within(&path, 1., point(x, y), WINDOW);
+                    assert_eq!(coverages.into_iter().sum::<f32>(), 1., "{width} wide");
+                }
+            }
+            let PathShape::Stroke { line, .. } = &path.shape else {
+                unreachable!()
+            };
+            let mut segments = Vec::new();
+            let visible = WINDOW.map(|length| length.0);
+            let mut flattener = Flattener::new(1., visible, width / 2., &mut segments);
+            for curve in line.iter() {
+                flattener.add(curve);
+            }
+            segments.len()
+        };
+        // Half of the window's diagonal is 1101.5.
+        assert!(count(2202.) > 100);
+        assert_eq!(count(2220.), 1);
+        assert_eq!(count(1e6), 1);
+    }
+
+    /// Whether a wide stroke reaches the window only depends on its distance.
+    #[test]
+    fn edges_of_wide_strokes_are_exact() {
+        for radius in [50., 1100., 1200., 20000.] {
+            let draw = |path: &mut PathBuilder, distance: f32| {
+                // Beyond the corner at (1920, 1080), 3 to the right for every 4 down.
+                let end = at(1920. + 0.6 * distance, 1080. + 0.8 * distance);
+                path.move_to(end);
+                path.line_to(end + at(300., 400.));
+            };
+            let stroke = |distance| {
+                let options = PathStyle::Stroke(round(2. * radius));
+                let mut path = PathBuilder::default().with_style(options);
+                draw(&mut path, distance);
+                path.build().unwrap()
+            };
+            let corner = point(1919.5, 1079.5);
+            let covered = |distance| {
+                let coverages = coverages_within(&stroke(distance), 1., corner, WINDOW);
+                coverages.into_iter().sum::<f32>()
+            };
+            // The center of the last pixel is 0.7 farther away than the corner.
+            assert_eq!(covered(radius - 1.5), 1., "{radius}");
+            assert!((0.2..0.8).contains(&covered(radius - 0.7)), "{radius}");
+            assert_eq!(covered(radius + 0.1), 0., "{radius}");
+            assert!(stroke(radius + 1.).bin(1., WINDOW).curves().is_empty());
         }
     }
 
@@ -1091,8 +1287,9 @@ mod tests {
     /// Their ends are so far away that `f32` can't tell pixels apart in relation to them.
     #[test]
     fn endless_lines_are_as_thin_as_others() {
-        let far = 2_f32.powi(28);
-        for (from, to) in [((-far, -far), (far, far)), ((0., 0.), (far, far))] {
+        for (far, start) in [(28, -1.), (28, 0.), (39, -1.), (39, 0.)] {
+            let far = 2_f32.powi(far);
+            let (from, to) = ((far * start, far * start), (far, far));
             let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round(4.)));
             path.move_to(at(from.0, from.1));
             path.line_to(at(to.0, to.1));
@@ -1233,6 +1430,25 @@ mod tests {
             .map(|size| size.x * size.y)
             .sum();
         assert!(area > 0.75 * 2000. * 400., "only {area} pixels are solid");
+
+        // Zoomed in, so that only a part of the stroke is visible.
+        let draw: Draw = |path| {
+            path.move_to(at(900., 1000.));
+            for step in 0..20 {
+                path.line_to(at(
+                    900. + step as f32 * 10.,
+                    1000. + (step % 2) as f32 * 20.,
+                ));
+            }
+        };
+        let path = build(draw, round(1400.), &[]).build().unwrap();
+        let tiles = path.bin(1., WINDOW);
+        let solid = tiles.tiles().iter().filter(|tile| tile.curve_count == 0);
+        let area: f32 = solid
+            .map(|tile| tile.bottom_right - tile.top_left)
+            .map(|size| size.x * size.y)
+            .sum();
+        assert!(area > 0.25 * 1920. * 1080., "only {area} pixels are solid");
     }
 
     #[test]
@@ -1244,6 +1460,17 @@ mod tests {
         }
         let path = build(draw, round(f32::MAX), &[]).build().unwrap();
         assert!(path.bin(4., EVERYWHERE).tiles().is_empty());
+        // The squares of these distances are infinite.
+        let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round(4e20)));
+        path.move_to(at(1.8e20, 1.8e20));
+        path.line_to(at(1.8e20, 1.8e20));
+        assert!(path.build().unwrap().bin(1., WINDOW).tiles().is_empty());
+        // Where it would be in the window can't be calculated.
+        let far = 2_f32.powi(70);
+        let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round(4.)));
+        path.move_to(at(-far, 220.5));
+        path.line_to(at(far, 220.5));
+        assert!(path.build().unwrap().bin(1., WINDOW).tiles().is_empty());
     }
 
     #[test]

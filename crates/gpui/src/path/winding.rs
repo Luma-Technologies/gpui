@@ -39,7 +39,7 @@ use std::cell::RefCell;
 const MARGIN: f32 = 0.5 + 1.0 / 256.0;
 
 /// Like `MARGIN`, but in any direction: how far a pixel's corners are from its center.
-const DIAGONAL_MARGIN: f32 = std::f32::consts::FRAC_1_SQRT_2 + 1.0 / 128.0;
+pub(super) const DIAGONAL_MARGIN: f32 = std::f32::consts::FRAC_1_SQRT_2 + 1.0 / 128.0;
 
 /// `f32::min`, `max` and `clamp` without IEEE-compliant NaN handling, which costs a
 /// compare and blend per call on x86-64's baseline target.
@@ -143,10 +143,14 @@ impl Shape {
 }
 
 pub(super) fn bin_fill(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {
-    bin(Shape::Fill { even_odd }, scale, |input| {
+    bin(Shape::Fill { even_odd }, scale, None, |input| {
         input.extend(curves.iter().map(|curve| curve.scaled(scale)));
     })
 }
+
+/// How far from the origin strokes can be, in device pixels. Beyond that, `f64` can't tell where the
+/// visible part of a segment is, and eventually, squares of distances overflow in `f32`.
+const MAX_STROKE_EXTENT: f32 = (1_u64 << 40) as f32;
 
 /// Bins the visible part of a stroke that covers everything within `radius` of `line`, in logical
 /// pixels. `line_bounds` are the corners of the box around the line.
@@ -165,19 +169,16 @@ pub(super) fn bin_stroke(
     };
     let [min, max] = line_bounds.map(|corner| corner * scale);
     let bounds = device_bounds(min, max).dilate(ScaledPixels(shape.radius()));
-    let Bounds { origin, size } = bounds;
-    let lengths = [origin.x, origin.y, size.width, size.height];
-    if !lengths.iter().all(|length| length.0.is_finite()) {
-        log::warn!("stroke spanning {min:?} to {max:?} device pixels overflows; skipping");
+    let edges = [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()];
+    if !edges.iter().all(|edge| edge.0.abs() <= MAX_STROKE_EXTENT) {
+        log::warn!("stroke spanning {min:?} to {max:?} device pixels is too large; skipping");
         return PathTiles::default();
     }
-    let visible = visible
-        .dilate(ScaledPixels(shape.margin()))
-        .map(|length| length.0);
+    let visible = visible.map(|length| length.0);
     PathTiles {
         bounds,
-        ..bin(shape, scale, |input| {
-            let mut flattener = Flattener::new(scale, visible, input);
+        ..bin(shape, scale, Some(visible), |input| {
+            let mut flattener = Flattener::new(scale, visible, shape.radius(), input);
             for curve in line {
                 flattener.add(curve);
             }
@@ -190,8 +191,14 @@ fn device_bounds(min: Point<f32>, max: Point<f32>) -> Bounds<ScaledPixels> {
     Bounds::from_corners(device(min), device(max))
 }
 
-/// Bins the curves that `add_curves` adds, in device pixels.
-fn bin(shape: Shape, scale: f32, add_curves: impl FnOnce(&mut Vec<PathCurve>)) -> PathTiles {
+/// Bins the curves that `add_curves` adds, in device pixels. If only `visible` matters, every curve
+/// must be within the shape's margin of it.
+fn bin(
+    shape: Shape,
+    scale: f32,
+    visible: Option<Bounds<f32>>,
+    add_curves: impl FnOnce(&mut Vec<PathCurve>),
+) -> PathTiles {
     debug_assert!(scale > 0.0 && scale.is_finite(), "invalid scale {scale}");
     BINNER.with_borrow_mut(|binner| {
         binner.input.clear();
@@ -200,7 +207,8 @@ fn bin(shape: Shape, scale: f32, add_curves: impl FnOnce(&mut Vec<PathCurve>)) -
             return PathTiles::default();
         }
         let (min, max, length) = binner.extent();
-        let Some(grid) = Grid::covering(min, max, binner.input.len(), length, shape) else {
+        let count = binner.input.len();
+        let Some(grid) = Grid::covering(min, max, visible, count, length, shape) else {
             log::warn!("path spanning {min:?} to {max:?} device pixels overflows; skipping");
             return PathTiles::default();
         };
@@ -261,9 +269,19 @@ fn cell_size(curves: f32, length: f32, size: Point<f32>, radius: f32) -> f32 {
             // Since curves are monotone, each crosses about `(w + h) / cell_size` grid lines.
             // The radius widens what each covers, by the same number of cells in both directions.
             let widening = 2.0 * radius / cell_size;
-            (curves * (1.0 + widening) + length / cell_size) * (1.0 + widening)
+            let listings = (curves * (1.0 + widening) + length / cell_size) * (1.0 + widening);
+            if radius > 0.0 {
+                listings.fast_min(curves * grid_cells(cell_size))
+            } else {
+                listings
+            }
         };
-        let area = cell_size.fast_min(size.x) * cell_size.fast_min(size.y) / 2.0;
+        let mut area = cell_size.fast_min(size.x) * cell_size.fast_min(size.y) / 2.0;
+        // Wide strokes fill most cells that are much smaller than them, which then don't evaluate
+        // any curves.
+        if cell_size < radius {
+            area *= cell_size / radius;
+        }
         let empty_cells = (grid_cells(cell_size) - listings).fast_max(0.0);
         let cost = listings * (LISTING_CPU_COST + area) + empty_cells * EMPTY_CELL_CPU_COST;
         if cost < best.0 {
@@ -607,14 +625,22 @@ impl Grid {
     fn covering(
         min: Point<f32>,
         max: Point<f32>,
+        visible: Option<Bounds<f32>>,
         curves: usize,
         length: f32,
         shape: Shape,
     ) -> Option<Self> {
         let margin = shape.margin();
-        let left = (min.x - margin).floor();
-        let top = (min.y - margin).floor();
-        let size = point(max.x + margin - left, max.y + margin - top);
+        let mut left = (min.x - margin).floor();
+        let mut top = (min.y - margin).floor();
+        let mut end = point(max.x + margin, max.y + margin);
+        if let Some(visible) = visible {
+            left = left.fast_max(visible.left().floor());
+            top = top.fast_max(visible.top().floor());
+            end.x = end.x.fast_min(visible.right().ceil()).fast_max(left);
+            end.y = end.y.fast_min(visible.bottom().ceil()).fast_max(top);
+        }
+        let size = end - point(left, top);
         if !(size.x.is_finite() && size.y.is_finite()) {
             return None;
         }
