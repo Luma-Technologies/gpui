@@ -13,6 +13,14 @@ use crate::{
 /// No graphics API has render targets that are larger than this.
 const MAX_RENDER_TARGET_SIZE: ScaledPixels = ScaledPixels(65536.);
 
+/// Nothing outside of this is ever drawn.
+pub(super) fn largest_render_target() -> Bounds<ScaledPixels> {
+    Bounds {
+        origin: Point::default(),
+        size: size(MAX_RENDER_TARGET_SIZE, MAX_RENDER_TARGET_SIZE),
+    }
+}
+
 /// How a picture is mixed with what was drawn before it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -236,10 +244,7 @@ impl Scene {
 
     /// The whole device pixels that the scene can draw, while it's animated as well.
     fn drawn_bounds(&self) -> Bounds<ScaledPixels> {
-        let render_target = Bounds {
-            origin: Point::default(),
-            size: size(MAX_RENDER_TARGET_SIZE, MAX_RENDER_TARGET_SIZE),
-        };
+        let render_target = largest_render_target();
         let mut drawn: Option<Bounds<ScaledPixels>> = None;
         let mut add = |bounds: Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>| {
             // Nothing is drawn where a coordinate isn't a number, or outside of a render target.

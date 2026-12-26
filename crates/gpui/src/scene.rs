@@ -8,7 +8,7 @@ pub(crate) use composite::CompositeStyle;
 pub use composite::{BlendMode, CompositePrimitive, CompositeTargets, PaintComposite};
 
 use bounds_tree::BoundsTree;
-use composite::OpenComposite;
+use composite::{OpenComposite, largest_render_target};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -1460,7 +1460,8 @@ impl PaintedPath {
         };
         Self {
             order: 0,
-            bounds: tiles.painted_bounds(content_mask.bounds),
+            // The mask can be huge as well.
+            bounds: tiles.painted_bounds(content_mask.bounds.intersect(&largest_render_target())),
             tiles: Rc::new(tiles),
             offset: Point::default(),
             paint,

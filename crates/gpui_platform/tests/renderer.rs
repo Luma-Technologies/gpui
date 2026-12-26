@@ -692,7 +692,22 @@ fn huge_fills_are_drawn_up_to_their_edges() -> Result<()> {
             device_size(100, 48).map(|size| px(size.0 as f32)),
         ),
     };
-    for is_composited in [false, true] {
+    // Doesn't help with the rounding.
+    let huge_mask = ContentMask {
+        bounds: Bounds {
+            origin: point(px(-536870912.), px(8.)),
+            size: Size {
+                width: px(536870912. + 256.),
+                height: px(48.),
+            },
+        },
+    };
+    for (mask, left, is_composited) in [
+        (mask, WHITE, false),
+        (mask, WHITE, true),
+        (huge_mask, RED, false),
+        (huge_mask, RED, true),
+    ] {
         let mut path = PathBuilder::fill();
         path.add_polygon(
             &[
@@ -708,7 +723,7 @@ fn huge_fills_are_drawn_up_to_their_edges() -> Result<()> {
         let mut scene = Scene::default();
         scene.insert_primitive(solid_quad(0., 0., 256., 64., gpui::white()));
         if is_composited {
-            scene.push_composite(0.5, BlendMode::Normal);
+            scene.push_composite(1., BlendMode::Normal);
         }
         scene.insert_primitive(path);
         if is_composited {
@@ -718,19 +733,14 @@ fn huge_fills_are_drawn_up_to_their_edges() -> Result<()> {
         scene.insert_primitive(solid_quad(130., 20., 8., 10., gpui::blue()));
         scene.finish();
         let image = renderer.render_scene_to_image(&scene, device_size(256, 64))?;
-        let red = if is_composited {
-            [255, 128, 128, 255]
-        } else {
-            RED
-        };
         for (x, y, color) in [
-            (97, 25, WHITE),
-            (98, 25, red),
-            (127, 25, red),
-            (129, 25, red),
+            (97, 25, left),
+            (98, 25, RED),
+            (127, 25, RED),
+            (129, 25, RED),
             (132, 25, BLUE),
-            (139, 25, red),
-            (139, 11, red),
+            (139, 25, RED),
+            (139, 11, RED),
             (140, 25, WHITE),
             (139, 40, WHITE),
         ] {
