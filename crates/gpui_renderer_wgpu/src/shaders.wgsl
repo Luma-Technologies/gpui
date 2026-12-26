@@ -1298,6 +1298,10 @@ fn correct_for_endpoint(endpoint: vec2<f32>, step: f32, reference: vec2<f32>, ce
     }
 }
 
+fn larger_first(value: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(max(value.x, value.y), min(value.x, value.y));
+}
+
 // How much of a pixel lies before a straight edge, `position` away from the pixel's center along
 // the edge's normal. `normal` has the larger component of the normal first; both are positive.
 fn pixel_before_edge(position: f32, normal: vec2<f32>) -> f32 {
@@ -1309,6 +1313,11 @@ fn pixel_before_edge(position: f32, normal: vec2<f32>) -> f32 {
         smaller = reach * reach / (2.0 * normal.x * normal.y);
     }
     return select(smaller, 1.0 - smaller, position > 0.0);
+}
+
+// The same as `pixel_before_edge`, as that many of 30 bits.
+fn pixel_bits_before_edge(position: f32, normal: vec2<f32>) -> u32 {
+    return (1u << u32(pixel_before_edge(position, normal) * 30.0 + 0.5)) - 1u;
 }
 
 // How much of a pixel is between two parts of a stroke, `radius` around these positions.
@@ -1334,9 +1343,15 @@ fn offset_from_segment(segment: PathCurve, center: vec2<f32>) -> vec2<f32> {
 // straight within the pixel, and it covers what is between them. That way, a thin stroke is as dark
 // between pixels as on them, in any direction.
 //
-// At most four segments count: on each side of the pixel, the nearest one and the farthest one that
-// still reaches it. If only the nearest did, there would be light seams where parts of a line are
-// side by side. Adding all of them up would count what neighbors on the line both cover twice.
+// At edges, up to four segments count exactly: on each side of the pixel, the nearest one and the
+// farthest one that still reaches it. If only the nearest did, there would be light seams where parts
+// of a line are side by side. Adding all of them up would count what neighbors on the line both cover
+// twice.
+//
+// When zoomed far out, more parts can share a pixel. Each part is where the line crosses the pixel's
+// normal, and sets the bits of the 30ths of the pixel that it covers.
+//
+// A segment across the others covers the same share of what they leave as of the whole pixel.
 fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
     // The corners of a pixel are 0.7071 away from its center.
     let pixel_reach = 0.7072;
@@ -1366,8 +1381,8 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
     }
 
     // On the line itself, only the segment's direction tells where the edges are.
-    let across = vec2<f32>(nearest_direction.y, -nearest_direction.x);
-    var normal = select(across, to_nearest, distance > 0.01);
+    let across_nearest = vec2<f32>(nearest_direction.y, -nearest_direction.x);
+    var normal = select(across_nearest, to_nearest, distance > 0.01);
     let normal_length = length(normal);
     if (normal_length > 0.0) {
         normal /= normal_length;
@@ -1378,8 +1393,14 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
     var farthest = distance;
     var opposite = 1e20;
     var farthest_opposite = 0.0;
+    let extent = larger_first(abs(normal));
+    var part_count = 0u;
+    var covered = 0u;
+    var across = radius + pixel_reach;
+    var across_direction = vec2<f32>(1.0, 0.0);
     for (var i = 0u; i < segment_count; i++) {
-        let to_segment = offset_from_segment(load_path_curve(tile.curve_start + i), center);
+        let segment = load_path_curve(tile.curve_start + i);
+        let to_segment = offset_from_segment(segment, center);
         let segment_distance = length(to_segment);
         if (segment_distance >= radius + pixel_reach) {
             continue;
@@ -1391,19 +1412,56 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
             farthest = max(farthest, along_normal);
         } else if (along_normal < -0.5 * segment_distance) {
             opposite = min(opposite, segment_distance);
-            farthest_opposite = max(farthest_opposite, segment_distance);
+            farthest_opposite = max(farthest_opposite, -along_normal);
+        }
+
+        let to_start = center - segment.p0;
+        let to_end = center - segment.p1;
+        let direction = to_start - to_end;
+        let segment_length = length(direction);
+        // Not where it ends, because the next one may turn there.
+        if (segment_distance < across
+            && abs(dot(direction, normal)) > 0.866 * segment_length
+            && dot(to_start, direction) > 0.0 && dot(to_end, direction) < 0.0) {
+            across = segment_distance;
+            across_direction = direction / segment_length;
+        }
+
+        // Wider ones leave no room for others in between.
+        if (radius < pixel_reach) {
+            let tangent = vec2<f32>(-normal.y, normal.x);
+            let start = dot(to_start, tangent);
+            let end = dot(to_end, tangent);
+            // Of two segments that meet on the normal, only one crosses it.
+            if ((start <= 0.0) != (end <= 0.0)
+                && abs(start - end) > 0.5 * segment_length) {
+                let position = dot(mix(to_start, to_end, start / (start - end)), normal);
+                part_count += 1u;
+                covered |= pixel_bits_before_edge(position + radius, extent)
+                    & ~pixel_bits_before_edge(position - radius, extent);
+            }
         }
     }
     farthest_opposite = max(farthest_opposite, opposite);
 
     // From the outer edge of one to the outer edge of the other, without the gaps in between.
-    var extent = abs(normal);
-    extent = vec2<f32>(max(extent.x, extent.y), min(extent.x, extent.y));
-    return pixel_before_edge(farthest + radius, extent)
+    var coverage = pixel_before_edge(farthest + radius, extent)
         - pixel_before_edge(-farthest_opposite - radius, extent)
         - pixel_in_gap(distance, farthest, radius, extent)
         - pixel_in_gap(-opposite, distance, radius, extent)
         - pixel_in_gap(-farthest_opposite, -opposite, radius, extent);
+    if (part_count > 2u) {
+        // WebGL 2 can't count bits.
+        var covered_count = 0.0;
+        for (; covered != 0u; covered &= covered - 1u) {
+            covered_count += 1.0;
+        }
+        coverage = max(coverage, covered_count / 30.0);
+    }
+    let across_extent = larger_first(abs(across_direction));
+    let across_coverage = pixel_before_edge(across + radius, across_extent)
+        - pixel_before_edge(across - radius, across_extent);
+    return coverage + across_coverage * (1.0 - coverage);
 }
 
 @fragment

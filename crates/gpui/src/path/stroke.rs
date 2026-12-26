@@ -4,7 +4,7 @@
 //! instead of outlining it, we split the line into straight segments, and the GPU computes the
 //! distance from each pixel to the nearest one. That also is why the segments that overlap don't
 //! show through each other in translucent strokes. At edges, a few others beside it count too,
-//! because parts of a line that are side by side can cover a pixel together.
+//! because parts of a line that are side by side or cross can cover a pixel together.
 //!
 //! The segments are binned into tiles like the curves of a fill; see [`winding`](super::winding).
 
@@ -116,8 +116,9 @@ pub(super) fn flatten(curve: &CenterCurve, scale: f32, segments: &mut Vec<PathCu
     }
 }
 
-/// Only reached by curves that are far larger than any window.
-const MAX_SEGMENTS: f32 = 1024.;
+/// Only reached by curves that are far larger than any window. More would not get closer to them,
+/// because the segments are then about as far away as their coordinates are apart.
+const MAX_SEGMENTS: f32 = 4096.;
 
 #[cfg(test)]
 mod tests {
@@ -259,10 +260,10 @@ mod tests {
         let offsets = || {
             segments.iter().take_while(reaches_pixel).map(|segment| {
                 let offset = segment.nearest_offset(center);
-                (offset.x.hypot(offset.y), offset, segment.b)
+                (offset.x.hypot(offset.y), offset, segment)
             })
         };
-        let Some((distance, to_nearest, direction)) =
+        let Some((distance, to_nearest, nearest)) =
             offsets().min_by(|(a, ..), (b, ..)| a.total_cmp(b))
         else {
             return 0.;
@@ -276,7 +277,7 @@ mod tests {
         let normal = if distance > 0.01 {
             to_nearest
         } else {
-            point(direction.y, -direction.x)
+            point(nearest.b.y, -nearest.b.x)
         };
         let length = normal.x.hypot(normal.y);
         let normal = if length > 0. {
@@ -286,7 +287,13 @@ mod tests {
         };
         let mut farthest = distance;
         let (mut opposite, mut farthest_opposite) = (1e20_f32, 0_f32);
-        for (distance, offset, _) in offsets() {
+        let extent = normal.map(f32::abs);
+        let before = |position| pixel_before_edge(position, extent);
+        let bits_before = |position| (1_u32 << (before(position) * 30. + 0.5) as u32) - 1;
+        let (mut part_count, mut covered) = (0, 0_u32);
+        let (mut across, mut across_direction) = (radius + PIXEL_REACH, point(1., 0.));
+        let dot = |a: Point<f32>, b: Point<f32>| a.x * b.x + a.y * b.y;
+        for (distance, offset, segment) in offsets() {
             let along_normal = offset.x * normal.x + offset.y * normal.y;
             if distance >= radius + PIXEL_REACH {
                 continue;
@@ -295,18 +302,43 @@ mod tests {
                 farthest = farthest.max(along_normal);
             } else if along_normal < -0.5 * distance {
                 opposite = opposite.min(distance);
-                farthest_opposite = farthest_opposite.max(distance);
+                farthest_opposite = farthest_opposite.max(-along_normal);
+            }
+            let (to_start, to_end) = (center - segment.p0, center - segment.p1);
+            let direction = to_start - to_end;
+            let length = direction.x.hypot(direction.y);
+            if distance < across
+                && dot(direction, normal).abs() > 0.866 * length
+                && dot(to_start, direction) > 0.
+                && dot(to_end, direction) < 0.
+            {
+                (across, across_direction) = (distance, direction / length);
+            }
+            if radius < PIXEL_REACH {
+                let tangent = point(-normal.y, normal.x);
+                let (start, end) = (dot(to_start, tangent), dot(to_end, tangent));
+                if (start <= 0.) != (end <= 0.) && (start - end).abs() > 0.5 * length {
+                    let crossing = to_start + (to_end - to_start) * (start / (start - end));
+                    let position = dot(crossing, normal);
+                    part_count += 1;
+                    covered |= bits_before(position + radius) & !bits_before(position - radius);
+                }
             }
         }
         farthest_opposite = farthest_opposite.max(opposite);
-        let extent = normal.map(f32::abs);
-        let before = |position| pixel_before_edge(position, extent);
         let gap = |from: f32, to: f32| (before(to - radius) - before(from + radius)).max(0.);
-        before(farthest + radius)
+        let mut coverage = before(farthest + radius)
             - before(-farthest_opposite - radius)
             - gap(distance, farthest)
             - gap(-opposite, distance)
-            - gap(-farthest_opposite, -opposite)
+            - gap(-farthest_opposite, -opposite);
+        if part_count > 2 {
+            coverage = coverage.max(covered.count_ones() as f32 / 30.);
+        }
+        let extent = across_direction.map(f32::abs);
+        let across_coverage =
+            pixel_before_edge(across + radius, extent) - pixel_before_edge(across - radius, extent);
+        coverage + across_coverage * (1. - coverage)
     }
 
     /// The coverage that the shader computes for a pixel, in every tile that has it.
@@ -518,6 +550,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// As when a page of handwriting or shading is zoomed out to see everything around it.
+    #[test]
+    fn many_parts_of_a_stroke_in_a_pixel_all_count() {
+        for (dx, dy) in [(1., 0.), (0.8, 0.6)] {
+            for (width, gap) in [(0.125, 0.1875), (0.2, 0.15)] {
+                let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round(width)));
+                let mut across = -20.;
+                while across < 20. {
+                    let (x, y) = (50. - dy * across, 50. + dx * across);
+                    path.move_to(at(x - dx * 40., y - dy * 40.));
+                    // Segments of the same part count once.
+                    path.line_to(at(x + dx * 0.3, y + dy * 0.3));
+                    path.line_to(at(x + dx * 40., y + dy * 40.));
+                    across += width + gap;
+                }
+                let path = path.build().unwrap();
+                let pixels =
+                    (0..256).map(|i| point(42.5 + (i % 16) as f32, 42.5 + (i / 16) as f32));
+                let sum: f32 = pixels.flat_map(|pixel| coverages(&path, 1., pixel)).sum();
+                let (mean, expected) = (sum / 256., width / (width + gap));
+                assert!(
+                    (mean - expected).abs() < 0.03,
+                    "{mean} instead of {expected} for ({dx}, {dy}), {width} wide, {gap} apart"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn splitting_a_line_does_not_change_it() {
+        let drawn = |points: &[f32]| {
+            let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round(0.125)));
+            path.move_to(at(20., 50.625));
+            path.line_to(at(80., 50.625));
+            path.move_to(at(20., 50.3125));
+            for x in points {
+                path.line_to(at(*x, 50.3125));
+            }
+            coverages(&path.build().unwrap(), 1., point(50.5, 50.5))
+        };
+        assert_eq!(drawn(&[80.]), [0.25]);
+        for x in [50.125, 50.5, 50.78125] {
+            assert_eq!(drawn(&[x, 80.]), [0.25], "split at {x}");
+        }
+    }
+
+    #[test]
+    fn crossings_are_filled() {
+        for (dx, dy) in [(1., 0.), (0.8, 0.6)] {
+            for width in [0.125, 0.5, 1., 3.] {
+                let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round(width)));
+                let center = |along: f32| at(50.3 + dx * along, 50.4 + dy * along);
+                path.move_to(center(-20.));
+                path.line_to(center(20.));
+                let center = |along: f32| at(50.3 - dy * along, 50.4 + dx * along);
+                path.move_to(center(-20.));
+                path.line_to(center(20.));
+                let path = path.build().unwrap();
+                let pixels = (0..64).map(|i| point(46.5 + (i % 8) as f32, 46.5 + (i / 8) as f32));
+                let sum: f32 = pixels.flat_map(|pixel| coverages(&path, 1., pixel)).sum();
+                // Without what both cover, the square spans about 8 pixels of each.
+                let mut alone = 0.;
+                for y in 0..8 * 32 {
+                    for x in 0..8 * 32 {
+                        let p = (
+                            46. + (x as f32 + 0.5) / 32. - 50.3,
+                            46. + (y as f32 + 0.5) / 32. - 50.4,
+                        );
+                        let (along, across) = (p.0 * dx + p.1 * dy, p.1 * dx - p.0 * dy);
+                        if along.abs().min(across.abs()) < width / 2. {
+                            alone += 1. / 1024.;
+                        }
+                    }
+                }
+                assert!(
+                    (sum - alone).abs() < 0.03 * alone,
+                    "{sum} instead of {alone} for ({dx}, {dy}), {width} wide"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn huge_curves_stay_in_place() {
+        let curve = CenterCurve {
+            from: point(-786432., 3145728.),
+            ctrl1: point(-262144., -1048576.),
+            ctrl2: point(262144., -1048576.),
+            to: point(786432., 3145728.),
+        };
+        let mut segments = Vec::new();
+        flatten(&curve, 1., &mut segments);
+        let on_curve = point(768., 3.);
+        let distances = segments.iter().map(|s| s.distance_squared(on_curve).sqrt());
+        let distance = distances.fold(f32::INFINITY, f32::min);
+        assert!(distance < 0.5, "{distance}");
     }
 
     #[test]

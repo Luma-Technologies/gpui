@@ -1667,7 +1667,7 @@ impl WgpuRendererCore {
             is_composite,
         } = target;
         let mut composite_targets = Vec::with_capacity(scene.composites().len());
-        for composite in scene.composites() {
+        for (index, composite) in scene.composites().iter().enumerate() {
             let mut targets = std::mem::take(&mut self.composite_targets);
             let acquired = targets.acquire(composite, size, |size| {
                 anyhow::Ok(self.create_composite_target(size))
@@ -1678,7 +1678,7 @@ impl WgpuRendererCore {
                 continue;
             };
             self.record_scene(
-                scene.composited_scene(composite),
+                scene.composited_scene(index),
                 frame,
                 PassTarget {
                     view: &target.view,

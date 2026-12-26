@@ -1121,6 +1121,10 @@ void correct_for_endpoint(float2 endpoint, float step, float2 reference, float2 
     }
 }
 
+float2 larger_first(float2 value) {
+    return float2(max(value.x, value.y), min(value.x, value.y));
+}
+
 // How much of a pixel lies before a straight edge, `position` away from the pixel's center along
 // the edge's normal. `normal` has the larger component of the normal first; both are positive.
 float pixel_before_edge(float position, float2 normal) {
@@ -1132,6 +1136,11 @@ float pixel_before_edge(float position, float2 normal) {
         smaller = reach * reach / (2.0 * normal.x * normal.y);
     }
     return position > 0.0 ? 1.0 - smaller : smaller;
+}
+
+// The same as `pixel_before_edge`, as that many of 30 bits.
+uint pixel_bits_before_edge(float position, float2 normal) {
+    return (1u << uint(pixel_before_edge(position, normal) * 30.0 + 0.5)) - 1u;
 }
 
 // How much of a pixel is between two parts of a stroke, `radius` around these positions.
@@ -1154,9 +1163,15 @@ float2 offset_from_segment(PathCurve segment, float2 center) {
 // straight within the pixel, and it covers what is between them. That way, a thin stroke is as dark
 // between pixels as on them, in any direction.
 //
-// At most four segments count: on each side of the pixel, the nearest one and the farthest one that
-// still reaches it. If only the nearest did, there would be light seams where parts of a line are
-// side by side. Adding all of them up would count what neighbors on the line both cover twice.
+// At edges, up to four segments count exactly: on each side of the pixel, the nearest one and the
+// farthest one that still reaches it. If only the nearest did, there would be light seams where parts
+// of a line are side by side. Adding all of them up would count what neighbors on the line both cover
+// twice.
+//
+// When zoomed far out, more parts can share a pixel. Each part is where the line crosses the pixel's
+// normal, and sets the bits of the 30ths of the pixel that it covers.
+//
+// A segment across the others covers the same share of what they leave as of the whole pixel.
 float stroke_coverage(PathTile tile, float radius, float2 center) {
     // The corners of a pixel are 0.7071 away from its center.
     float pixel_reach = 0.7072;
@@ -1198,9 +1213,15 @@ float stroke_coverage(PathTile tile, float radius, float2 center) {
     float farthest = distance_to_line;
     float opposite = 1e20;
     float farthest_opposite = 0.0;
+    float2 extent = larger_first(abs(normal));
+    uint part_count = 0u;
+    uint covered = 0u;
+    float across = radius + pixel_reach;
+    float2 across_direction = float2(1.0, 0.0);
     [loop]
     for (uint i = 0u; i < segment_count; i++) {
-        float2 to_segment = offset_from_segment(path_curves[tile.curve_start + i], center);
+        PathCurve segment = path_curves[tile.curve_start + i];
+        float2 to_segment = offset_from_segment(segment, center);
         float segment_distance = length(to_segment);
         if (segment_distance >= radius + pixel_reach) {
             continue;
@@ -1212,19 +1233,55 @@ float stroke_coverage(PathTile tile, float radius, float2 center) {
             farthest = max(farthest, along_normal);
         } else if (along_normal < -0.5 * segment_distance) {
             opposite = min(opposite, segment_distance);
-            farthest_opposite = max(farthest_opposite, segment_distance);
+            farthest_opposite = max(farthest_opposite, -along_normal);
+        }
+
+        float2 to_start = center - segment.p0;
+        float2 to_end = center - segment.p1;
+        float2 direction = to_start - to_end;
+        float segment_length = length(direction);
+        // Not where it ends, because the next one may turn there.
+        [branch]
+        if (segment_distance < across
+            && abs(dot(direction, normal)) > 0.866 * segment_length
+            && dot(to_start, direction) > 0.0 && dot(to_end, direction) < 0.0) {
+            across = segment_distance;
+            across_direction = direction / segment_length;
+        }
+
+        // Wider ones leave no room for others in between.
+        [branch]
+        if (radius < pixel_reach) {
+            float2 tangent = float2(-normal.y, normal.x);
+            float start = dot(to_start, tangent);
+            float end = dot(to_end, tangent);
+            // Of two segments that meet on the normal, only one crosses it.
+            [branch]
+            if ((start <= 0.0) != (end <= 0.0)
+                && abs(start - end) > 0.5 * segment_length) {
+                float position = dot(lerp(to_start, to_end, start / (start - end)), normal);
+                part_count += 1u;
+                covered |= pixel_bits_before_edge(position + radius, extent)
+                    & ~pixel_bits_before_edge(position - radius, extent);
+            }
         }
     }
     farthest_opposite = max(farthest_opposite, opposite);
 
     // From the outer edge of one to the outer edge of the other, without the gaps in between.
-    float2 extent = abs(normal);
-    extent = float2(max(extent.x, extent.y), min(extent.x, extent.y));
-    return pixel_before_edge(farthest + radius, extent)
+    float coverage = pixel_before_edge(farthest + radius, extent)
         - pixel_before_edge(-farthest_opposite - radius, extent)
         - pixel_in_gap(distance_to_line, farthest, radius, extent)
         - pixel_in_gap(-opposite, distance_to_line, radius, extent)
         - pixel_in_gap(-farthest_opposite, -opposite, radius, extent);
+    [branch]
+    if (part_count > 2u) {
+        coverage = max(coverage, float(countbits(covered)) / 30.0);
+    }
+    extent = larger_first(abs(across_direction));
+    float across_coverage = pixel_before_edge(across + radius, extent)
+        - pixel_before_edge(across - radius, extent);
+    return coverage + across_coverage * (1.0 - coverage);
 }
 
 float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {

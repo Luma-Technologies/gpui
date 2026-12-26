@@ -200,9 +200,14 @@ impl Scene {
         &self.composites
     }
 
-    /// The scene that `composite` draws, in the coordinates of its texture.
-    pub fn composited_scene(&self, composite: &PaintComposite) -> &Scene {
-        &self.composited_scenes[composite.scene]
+    /// The scene that the composite at `index` in [`Self::composites`] draws, in the coordinates of
+    /// its texture.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such composite.
+    pub fn composited_scene(&self, index: usize) -> &Scene {
+        &self.composited_scenes[self.composites[index].scene]
     }
 
     /// This scene, and the ones that are composited into it.
@@ -581,7 +586,7 @@ mod tests {
             );
             assert_eq!(composite.opacity, 0.5);
 
-            let composited = scene.composited_scene(composite);
+            let composited = scene.composited_scene(0);
             assert_eq!(
                 batch_labels(composited),
                 ["quads (2)", "composites (1)"],
@@ -592,7 +597,7 @@ mod tests {
             let nested = &composited.composites[0];
             assert_eq!(nested.blend_mode, BlendMode::Multiply);
             assert_eq!(nested.content_mask.bounds, square(2.));
-            let nested = composited.composited_scene(nested);
+            let nested = composited.composited_scene(0);
             assert_eq!(nested.quads[0].bounds, square(0.));
         }
     }
@@ -642,14 +647,12 @@ mod tests {
             ["quads (1)", "native views (1)", "composites (2)"]
         );
         assert_eq!(scene.native_views[0].bounds, square(0.));
-        let [first, second] = &scene.composites[..] else {
-            panic!("expected two composites");
-        };
+        assert_eq!(scene.composites.len(), 2);
         assert_eq!(
-            batch_labels(scene.composited_scene(first)),
+            batch_labels(scene.composited_scene(0)),
             ["quads (1)", "native views (1)", "quads (1)"]
         );
-        assert_eq!(batch_labels(scene.composited_scene(second)), ["quads (1)"]);
+        assert_eq!(batch_labels(scene.composited_scene(1)), ["quads (1)"]);
 
         // It isn't faded, so it's there even if the rest is not visible.
         let mut scene = Scene::default();
@@ -676,7 +679,7 @@ mod tests {
         scene.pop_layer();
         scene.pop_composite();
         scene.finish();
-        for scene in [&scene, scene.composited_scene(&scene.composites[0])] {
+        for scene in [&scene, scene.composited_scene(0)] {
             let shown = scene.native_views.iter().map(|view| view.hitbox_id);
             assert_eq!(shown.collect::<Vec<_>>(), [first_hitbox]);
         }
@@ -781,7 +784,7 @@ mod tests {
                     sprite.transformation.transform_bounds(sprite.bounds)
                 };
                 let expected = drawn(&direct);
-                let mut actual = drawn(scene.composited_scene(&composite));
+                let mut actual = drawn(scene.composited_scene(0));
                 actual.origin += origin;
                 let error = (actual.origin - expected.origin).map(|length| length.0.abs());
                 assert!(

@@ -262,6 +262,75 @@ fn round_strokes_fade_at_their_edges() -> Result<()> {
     Ok(())
 }
 
+/// As when shading is zoomed out to see everything around it.
+#[test]
+fn many_parts_of_a_round_stroke_share_a_pixel() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    for slope in [0., 0.5] {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+        // Goes back and forth, 0.35 apart.
+        let vertical_spacing = 0.35 * f32::hypot(1., slope);
+        let mut points = Vec::new();
+        for line in 0..300 {
+            let y = -20. + line as f32 * vertical_spacing;
+            // The corner in the middle makes no difference.
+            let xs = [-10., 31., 90.].map(|x| (x, y + (x - 32.) * slope));
+            if line % 2 == 0 {
+                points.extend(xs);
+            } else {
+                points.extend(xs.into_iter().rev());
+            }
+        }
+        scene.insert_primitive(round_stroke(0.2, &points, gpui::black())?);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        let levels = (24..40).flat_map(|y| (24..40).map(move |x| (x, y)));
+        let sum: f32 = levels
+            .map(|(x, y)| rgba_pixel(&image, x, y)[0] as f32)
+            .sum();
+        let (coverage, expected) = (1_f32 - sum / 256. / 255., 0.2 / 0.35);
+        assert!(
+            (coverage - expected).abs() < 0.03,
+            "{coverage} instead of {expected} with a slope of {slope}"
+        );
+    }
+    Ok(())
+}
+
+/// Where a line crosses itself, both parts cover a share of the pixels.
+#[test]
+fn crossings_of_a_round_stroke_are_filled() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    for (width, center) in [(0.5, 16.5), (1., 48.)] {
+        let points = [
+            (center - 12., center),
+            (center + 12., center),
+            (center + 12., center + 12.),
+            (center, center + 12.),
+            (center, center - 12.),
+        ];
+        scene.insert_primitive(round_stroke(width, &points, gpui::black())?);
+    }
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    for (x, y, level) in [
+        (12, 16, 128),
+        (16, 12, 128),
+        (16, 16, 64),
+        (44, 48, 128),
+        (47, 47, 64),
+        (48, 47, 64),
+        (47, 48, 64),
+        (48, 48, 64),
+    ] {
+        assert_pixel(&image, x, y, [level, level, level, 255]);
+    }
+    Ok(())
+}
+
 /// Both parts of the line cover a bit of the row of pixels between them.
 #[test]
 fn parallel_parts_of_a_round_stroke_have_no_seam() -> Result<()> {

@@ -158,8 +158,9 @@ mod tests {
     fn opacities(scene: &Scene) -> Vec<(f32, Vec<f32>)> {
         let composites = scene.composites.iter();
         composites
-            .map(|composite| {
-                let nested = scene.composited_scene(composite).composites.iter();
+            .enumerate()
+            .map(|(index, composite)| {
+                let nested = scene.composited_scene(index).composites.iter();
                 (composite.opacity, nested.map(|c| c.opacity).collect())
             })
             .collect()
@@ -197,8 +198,8 @@ mod tests {
                 let scene = &window.rendered_frame.scene;
                 assert_eq!(alphas(scene), [tile_alpha], "{state:?}");
                 assert_eq!(opacities(scene), slice::from_ref(&composite), "{state:?}");
-                for composite in &scene.composites {
-                    let alphas = alphas(scene.composited_scene(composite));
+                for index in 0..scene.composites.len() {
+                    let alphas = alphas(scene.composited_scene(index));
                     assert!(alphas.iter().all(|alpha| *alpha == 1.), "{alphas:?}");
                 }
             });

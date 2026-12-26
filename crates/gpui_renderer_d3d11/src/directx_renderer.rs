@@ -564,7 +564,7 @@ impl D3D11Renderer {
             width: DevicePixels(target.viewport.Width as i32),
             height: DevicePixels(target.viewport.Height as i32),
         };
-        for composite in scene.composites() {
+        for (index, composite) in scene.composites().iter().enumerate() {
             let device = &self.devices.as_ref().context("devices missing")?.device;
             let Some((size, composite_target)) =
                 self.composite_targets
@@ -578,7 +578,7 @@ impl D3D11Renderer {
             let _annotation = annotation
                 .map(|annotation| Annotation::new(annotation, HSTRING::from("composite")));
             self.draw_scene(
-                scene.composited_scene(composite),
+                scene.composited_scene(index),
                 &DrawTarget {
                     render_target_view: composite_target.render_target_view,
                     depth_stencil_view: composite_target.depth_stencil_view,

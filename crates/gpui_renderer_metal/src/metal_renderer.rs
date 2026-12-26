@@ -770,7 +770,7 @@ impl MetalRenderer {
         clear_alpha: f64,
     ) -> Result<()> {
         let mut composited_textures = Vec::with_capacity(scene.composites().len());
-        for composite in scene.composites() {
+        for (index, composite) in scene.composites().iter().enumerate() {
             let (device, is_apple_gpu) = (&self.device, self.is_apple_gpu);
             let Some((size, target)) =
                 self.composite_targets
@@ -782,7 +782,7 @@ impl MetalRenderer {
                 continue;
             };
             self.draw_scene_to_texture(
-                scene.composited_scene(composite),
+                scene.composited_scene(index),
                 frame,
                 &target.color,
                 &target.depth,
