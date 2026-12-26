@@ -67,8 +67,9 @@ pub(super) struct WindowTextAtlasCache {
     /// The original dimensions of SVGs that weren't rasterized because they are clipped. They tell
     /// whether an SVG still is without loading it again.
     ///
-    /// The keys are those of the atlas, so an SVG whose content changes is loaded again exactly
-    /// when it would be if it had been rasterized.
+    /// The keys are those of the atlas, so an SVG whose content changes is loaded again at least
+    /// whenever it would be if it had been rasterized. It also is when it comes into view, so it is
+    /// drawn with the content it has by then.
     clipped_svgs: FxHashMap<RenderSvgParams, Size<f32>>,
 }
 
@@ -791,6 +792,25 @@ mod tests {
             let drawn = cx.update(|window, _| window.rendered_frame.scene.monochrome_sprites.len());
             assert_eq!(drawn, usize::from(is_drawn), "{view_box} at {top}, {size}");
         }
+
+        // What replaced the content while it was clipped is drawn, not what was clipped.
+        for (view_box, top) in [(TALL, 200.), (SQUARE, 50.)] {
+            view.update(cx, |view, cx| {
+                *view = Icon {
+                    view_box,
+                    top,
+                    size: 9.,
+                };
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        cx.update(|window, _| {
+            let [icon] = window.rendered_frame.scene.monochrome_sprites.as_slice() else {
+                panic!("the icon isn't drawn once");
+            };
+            assert_eq!(icon.bounds.size.width, icon.bounds.size.height);
+        });
     }
 
     #[test]
