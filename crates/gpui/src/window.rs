@@ -1309,7 +1309,7 @@ impl WindowGlyphCache {
             })?
             .context("missing atlas tile for glyph")?;
         if rasterized {
-            text_atlas_cache.record_rasterized(params.into(), &tile);
+            text_atlas_cache.record_rasterized(params.into(), &tile, sprite_atlas);
         }
         entry.tile = Some(tile);
         Ok(Some((
@@ -5956,6 +5956,8 @@ impl Window {
                     let intrinsic = svg.intrinsic_size();
                     parsed_size = Some(intrinsic);
                     if is_clipped(intrinsic) {
+                        // Fail like the rasterization would, rather than remember this SVG.
+                        svg.alpha_mask_sides(mask_size, max_dimension)?;
                         return Ok(None);
                     }
                     svg.render_alpha_mask(mask_size, max_dimension).map(Some)
@@ -5969,8 +5971,11 @@ impl Window {
             return Ok(());
         };
         if parsed_size.is_some() {
-            self.text_atlas_cache
-                .record_rasterized(key.into(), &entry.tile);
+            self.text_atlas_cache.record_rasterized(
+                key.into(),
+                &entry.tile,
+                self.sprite_atlas.as_ref(),
+            );
         }
         let intrinsic = match entry.svg_size.or(parsed_size) {
             Some(size) => size,
