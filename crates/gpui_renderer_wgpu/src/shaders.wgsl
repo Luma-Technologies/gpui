@@ -1311,26 +1311,37 @@ fn pixel_before_edge(position: f32, normal: vec2<f32>) -> f32 {
     return select(smaller, 1.0 - smaller, position > 0.0);
 }
 
-// How much of a pixel is within `radius` of the nearest of the tile's segments. The stroke's edges
-// are treated as straight within the pixel, and it covers what is between them. That way, a thin
-// stroke is as dark between pixels as on them, in any direction.
+// Where `center` is relative to the nearest point of a segment.
+fn offset_from_segment(segment: PathCurve, center: vec2<f32>) -> vec2<f32> {
+    let offset = center - segment.p0;
+    let length_squared = dot(segment.b, segment.b);
+    var t = 0.0;
+    if (length_squared > 0.0) {
+        t = saturate(dot(offset, segment.b) / length_squared);
+    }
+    return offset - segment.b * t;
+}
+
+// How much of a pixel is within `radius` of the tile's segments. The stroke's edges are treated as
+// straight within the pixel, and it covers what is between them. That way, a thin stroke is as dark
+// between pixels as on them, in any direction.
+//
+// Only two segments count: the nearest one, and the nearest one on the other side of the pixel.
+// Without the latter, there would be light seams where parts of a line are side by side. Adding up
+// more of them would count what the ones next to each other on the line cover twice.
 fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
+    // The corners of a pixel are 0.7071 away from its center.
+    let pixel_reach = 0.7072;
     var nearest = 1e20;
     var to_nearest = vec2<f32>(0.0);
     var nearest_direction = vec2<f32>(0.0);
-    for (var i = 0u; i < tile.curve_count; i++) {
-        let segment = load_path_curve(tile.curve_start + i);
-        // The corners of a pixel are 0.7071 away from its center.
-        if (min(segment.p0.x, segment.p1.x) - radius >= center.x + 0.7072) {
+    var segment_count = 0u;
+    for (; segment_count < tile.curve_count; segment_count++) {
+        let segment = load_path_curve(tile.curve_start + segment_count);
+        if (min(segment.p0.x, segment.p1.x) - radius >= center.x + pixel_reach) {
             break;
         }
-        let offset = center - segment.p0;
-        let length_squared = dot(segment.b, segment.b);
-        var t = 0.0;
-        if (length_squared > 0.0) {
-            t = saturate(dot(offset, segment.b) / length_squared);
-        }
-        let to_segment = offset - segment.b * t;
+        let to_segment = offset_from_segment(segment, center);
         let distance_squared = dot(to_segment, to_segment);
         if (distance_squared < nearest) {
             nearest = distance_squared;
@@ -1339,17 +1350,40 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
         }
     }
     let distance = sqrt(nearest);
+    if (distance >= radius + pixel_reach) {
+        return 0.0;
+    }
+    if (distance <= radius - pixel_reach) {
+        return 1.0;
+    }
+
     // On the line itself, only the segment's direction tells where the edges are.
-    var normal = select(nearest_direction.yx, to_nearest, distance > 0.01);
+    let across = vec2<f32>(nearest_direction.y, -nearest_direction.x);
+    var normal = select(across, to_nearest, distance > 0.01);
     let normal_length = length(normal);
     if (normal_length > 0.0) {
-        normal = abs(normal) / normal_length;
+        normal /= normal_length;
     } else {
         normal = vec2<f32>(1.0, 0.0);
     }
-    normal = vec2<f32>(max(normal.x, normal.y), min(normal.x, normal.y));
-    return pixel_before_edge(distance + radius, normal)
-        - pixel_before_edge(distance - radius, normal);
+
+    var opposite = 1e20;
+    for (var i = 0u; i < segment_count; i++) {
+        let to_segment = offset_from_segment(load_path_curve(tile.curve_start + i), center);
+        let opposite_distance = length(to_segment);
+        // Within 60 degrees of the opposite direction.
+        if (dot(to_segment, normal) < -0.5 * opposite_distance) {
+            opposite = min(opposite, opposite_distance);
+        }
+    }
+
+    var extent = abs(normal);
+    extent = vec2<f32>(max(extent.x, extent.y), min(extent.x, extent.y));
+    // From the far edge of one to the far edge of the other, without the gap between them.
+    let gap = pixel_before_edge(distance - radius, extent)
+        - pixel_before_edge(radius - opposite, extent);
+    return pixel_before_edge(distance + radius, extent)
+        - pixel_before_edge(-opposite - radius, extent) - max(gap, 0.0);
 }
 
 @fragment

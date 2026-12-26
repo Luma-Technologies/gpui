@@ -2,8 +2,9 @@
 //!
 //! Such a stroke covers everything within half of its width of the line through its middle. So
 //! instead of outlining it, we split the line into straight segments, and the GPU computes the
-//! distance from each pixel to the nearest one. Since only the nearest segment counts, the ones
-//! that overlap don't show through each other in translucent strokes.
+//! distance from each pixel to the nearest one. That also is why the segments that overlap don't
+//! show through each other in translucent strokes. At edges, the nearest one on the other side of
+//! the pixel counts too, because the two can cover the pixel together.
 //!
 //! The segments are binned into tiles like the curves of a fill; see [`winding`](super::winding).
 
@@ -251,6 +252,52 @@ mod tests {
         if position > 0. { 1. - part } else { part }
     }
 
+    /// Like the shader function with the same name.
+    fn stroke_coverage(segments: &[PathCurve], radius: f32, center: Point<f32>) -> f32 {
+        const PIXEL_REACH: f32 = 0.7072;
+        let reaches_pixel = |s: &&PathCurve| s.p0.x.min(s.p1.x) - radius < center.x + PIXEL_REACH;
+        let offsets = || {
+            segments.iter().take_while(reaches_pixel).map(|segment| {
+                let offset = segment.nearest_offset(center);
+                (offset.x.hypot(offset.y), offset, segment.b)
+            })
+        };
+        let Some((distance, to_nearest, direction)) =
+            offsets().min_by(|(a, ..), (b, ..)| a.total_cmp(b))
+        else {
+            return 0.;
+        };
+        if distance >= radius + PIXEL_REACH {
+            return 0.;
+        }
+        if distance <= radius - PIXEL_REACH {
+            return 1.;
+        }
+        let normal = if distance > 0.01 {
+            to_nearest
+        } else {
+            point(direction.y, -direction.x)
+        };
+        let length = normal.x.hypot(normal.y);
+        let normal = if length > 0. {
+            normal / length
+        } else {
+            point(1., 0.)
+        };
+        let opposite = offsets()
+            .filter(|(distance, offset, _)| {
+                offset.x * normal.x + offset.y * normal.y < -0.5 * distance
+            })
+            .map(|(distance, ..)| distance)
+            .fold(1e20, f32::min);
+        let extent = normal.map(f32::abs);
+        let gap = pixel_before_edge(distance - radius, extent)
+            - pixel_before_edge(radius - opposite, extent);
+        pixel_before_edge(distance + radius, extent)
+            - pixel_before_edge(-opposite - radius, extent)
+            - gap.max(0.)
+    }
+
     /// The coverage that the shader computes for a pixel, in every tile that has it.
     fn coverages(path: &crate::Path, scale: f32, center: Point<f32>) -> Vec<f32> {
         let tiles = path.bin(scale);
@@ -269,31 +316,11 @@ mod tests {
                     return if tile.backdrop != 0 { 1. } else { 0. };
                 }
                 let start = tile.curve_start as usize;
-                let mut nearest = (f32::INFINITY, Point::default(), Point::default());
-                for segment in &tiles.curves()[start..start + tile.curve_count as usize] {
-                    if segment.p0.x.min(segment.p1.x) - radius >= center.x + 0.7072 {
-                        break;
-                    }
-                    let to_segment = segment.nearest_offset(center);
-                    let distance = to_segment.x.hypot(to_segment.y);
-                    if distance < nearest.0 {
-                        nearest = (distance, to_segment, segment.b);
-                    }
-                }
-                let (distance, to_segment, direction) = nearest;
-                let normal = if distance > 0.01 {
-                    to_segment
-                } else {
-                    point(direction.y, direction.x)
-                };
-                let length = normal.x.hypot(normal.y);
-                let normal = if length > 0. {
-                    normal.map(|component| component.abs() / length)
-                } else {
-                    point(1., 0.)
-                };
-                pixel_before_edge(distance + radius, normal)
-                    - pixel_before_edge(distance - radius, normal)
+                stroke_coverage(
+                    &tiles.curves()[start..start + tile.curve_count as usize],
+                    radius,
+                    center,
+                )
             })
             .collect()
     }
@@ -329,7 +356,7 @@ mod tests {
                         let what = || format!("{name}, {width} wide, {scale}x, {center:?}");
                         if near.iter().all(|&is_covered| is_covered) {
                             covered += 1;
-                            // Where two parts of the line are side by side, each can cover half.
+                            // The edges are only approximate where parts of the line meet.
                             assert!(coverage >= 0.5, "{coverage} for {}", what());
                         } else if near.iter().all(|&is_covered| !is_covered) {
                             assert!(coverage < 0.05, "{coverage} for {}", what());
@@ -408,6 +435,44 @@ mod tests {
                             "{area} instead of {expected} for ({dx}, {dy}), {width} wide, moved by {offset}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// As when shading an area by going back and forth.
+    #[test]
+    fn parallel_parts_of_a_stroke_cover_pixels_together() {
+        for (dx, dy) in [(1., 0.), (0., 1.), (1., 1.), (3., -1.)] {
+            let length = f32::hypot(dx, dy);
+            let (along_x, along_y) = (dx / length * 40., dy / length * 40.);
+            for spacing in [3.75, 4., 4.5] {
+                for step in 0..8 {
+                    let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round(4.)));
+                    for line in -4..=4 {
+                        let across = line as f32 * spacing + step as f32 / 8.;
+                        let (x, y) = (50. - dy / length * across, 50. + dx / length * across);
+                        path.move_to(at(x - along_x, y - along_y));
+                        path.line_to(at(x + along_x, y + along_y));
+                    }
+                    let path = path.build().unwrap();
+                    let mut total = 0.;
+                    for index in 0..400 {
+                        let center = point(40.5 + (index % 20) as f32, 40.5 + (index / 20) as f32);
+                        let coverage = coverages(&path, 1., center).into_iter().sum::<f32>();
+                        total += coverage;
+                        if spacing <= 4. {
+                            assert!(
+                                (coverage - 1.).abs() < 1e-3,
+                                "{coverage} at {center:?}, {spacing} apart, along ({dx}, {dy})"
+                            );
+                        }
+                    }
+                    let expected = (4. / spacing).min(1.);
+                    assert!(
+                        (total / 400. - expected).abs() < 0.02,
+                        "{total} for {spacing}"
+                    );
                 }
             }
         }

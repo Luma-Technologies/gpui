@@ -34,6 +34,9 @@ pub(crate) struct CompositeStyle {
 
 /// Draws a part of the scene as one picture. Painted between [`Scene::push_composite`] and
 /// [`Scene::pop_composite`].
+///
+/// It refers to what that scene composites, so it can't be inserted into another one. To copy it,
+/// insert the primitives of its [`Scene::composited_scene`] into a composite of the other scene.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct PaintComposite {
@@ -47,12 +50,6 @@ pub struct PaintComposite {
     pub blend_mode: BlendMode,
     /// Its index in [`Scene::composited_scenes`].
     pub(super) scene: usize,
-}
-
-impl From<PaintComposite> for Primitive {
-    fn from(composite: PaintComposite) -> Self {
-        Primitive::Composite(composite)
-    }
 }
 
 /// The textures that a renderer draws composites into, which are reused between frames.
@@ -182,13 +179,13 @@ impl Scene {
         scene.move_by(Point::default() - bounds.origin);
         let index = self.composited_scenes.len();
         self.composited_scenes.push(scene);
-        self.insert_primitive(PaintComposite {
+        self.insert_primitive(Primitive::Composite(PaintComposite {
             order: 0,
             content_mask: ContentMask { bounds },
             opacity: opacity.min(1.),
             blend_mode,
             scene: index,
-        });
+        }));
     }
 
     /// The scene that `composite` draws, in the coordinates of its texture.

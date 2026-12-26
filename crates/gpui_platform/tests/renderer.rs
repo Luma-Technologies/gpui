@@ -262,6 +262,36 @@ fn round_strokes_fade_at_their_edges() -> Result<()> {
     Ok(())
 }
 
+/// Both parts of the line cover a bit of the row of pixels between them.
+#[test]
+fn parallel_parts_of_a_round_stroke_have_no_seam() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    for (y, spacing) in [(2.625, 3.75), (22.5, 4.), (42.5, 4.5)] {
+        // Goes back, so that both are part of the same stroke.
+        let points = [(-20., y), (90., y), (90., y + spacing), (-20., y + spacing)];
+        scene.insert_primitive(round_stroke(4., &points, gpui::black().opacity(0.5))?);
+    }
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    for (y, level) in [
+        (3, 128),
+        (4, 128),
+        (5, 128),
+        (23, 128),
+        (24, 128),
+        (25, 128),
+        (43, 128),
+        // Half of this row is between the two.
+        (44, 191),
+        (45, 128),
+    ] {
+        assert_pixel(&image, 32, y, [level, level, level, 255]);
+    }
+    Ok(())
+}
+
 /// Between the pixels, thin diagonal lines used to be half as dark as on them.
 #[test]
 fn thin_round_strokes_are_as_dark_wherever_they_are() -> Result<()> {
