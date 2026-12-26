@@ -721,20 +721,73 @@ fn huge_fills_are_drawn_up_to_their_edges() -> Result<()> {
         let red = if is_composited {
             [255, 128, 128, 255]
         } else {
-            [255, 0, 0, 255]
+            RED
         };
         for (x, y, color) in [
             (97, 25, WHITE),
             (98, 25, red),
             (127, 25, red),
             (129, 25, red),
-            (132, 25, [0, 0, 255, 255]),
+            (132, 25, BLUE),
             (139, 25, red),
             (139, 11, red),
             (140, 25, WHITE),
             (139, 40, WHITE),
         ] {
             assert_pixel(&image, x, y, color);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn composites_keep_huge_content_masks() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let far = 536870912.;
+    let mask = ContentMask {
+        bounds: Bounds {
+            origin: point(px(-far), px(0.)),
+            size: Size {
+                width: px(far + 128.),
+                height: px(64.),
+            },
+        },
+    };
+    let mut fill = PathBuilder::fill();
+    let corners = [(100., 10.), (140., 10.), (140., 20.), (100., 20.)];
+    fill.add_polygon(&corners.map(|(x, y)| point(px(x), px(y))), true);
+    let mut stroke = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: 4.,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    }));
+    stroke.move_to(point(px(100.), px(30.)));
+    stroke.line_to(point(px(140.), px(30.)));
+    let mut quad = solid_quad(100., 40., 40., 10., gpui::red());
+    quad.content_mask = mask.scale(1.);
+
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 256., 64., gpui::white()));
+    scene.push_composite(1., BlendMode::Normal);
+    for path in [fill, stroke] {
+        scene.insert_primitive(PaintedPath::new(
+            path.build()?,
+            1.,
+            mask,
+            gpui::red().into(),
+        ));
+    }
+    scene.insert_primitive(quad);
+    scene.pop_composite();
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(256, 64))?;
+    for y in [15, 30, 45] {
+        for x in [101, 110, 127] {
+            assert_pixel(&image, x, y, RED);
+        }
+        for x in [90, 128, 135] {
+            assert_pixel(&image, x, y, WHITE);
         }
     }
     Ok(())

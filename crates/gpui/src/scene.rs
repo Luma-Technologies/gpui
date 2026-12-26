@@ -1467,6 +1467,7 @@ impl PaintedPath {
         }
     }
 
+    /// Moves the path, but not its content mask.
     fn move_by(&mut self, offset: Point<ScaledPixels>) {
         let Self {
             bounds,
@@ -1478,7 +1479,6 @@ impl PaintedPath {
         bounds.origin += offset;
         *total_offset += offset.map(|offset| offset.0);
         paint.bounds.origin += offset;
-        paint.content_mask.bounds.origin += offset;
     }
 
     pub fn tile_count(&self) -> usize {

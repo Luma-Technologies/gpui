@@ -182,7 +182,7 @@ impl Scene {
             self.hidden_scenes.push(scene);
             return;
         }
-        scene.move_by(Point::default() - bounds.origin);
+        scene.move_to_origin(bounds);
         let index = self.composited_scenes.len();
         self.composited_scenes.push(scene);
         let composite = PaintComposite {
@@ -321,8 +321,14 @@ impl Scene {
         })
     }
 
-    /// Moves everything that the scene draws. Has to be a whole number of device pixels.
-    fn move_by(&mut self, offset: Point<ScaledPixels>) {
+    /// Moves everything within `drawn_bounds`, which start at whole device pixels, to the origin.
+    fn move_to_origin(&mut self, drawn_bounds: Bounds<ScaledPixels>) {
+        let offset = Point::default() - drawn_bounds.origin;
+        // Moving huge ones could round their origin, and thus move their other edge elsewhere.
+        let move_mask = |mask: &mut ContentMask<ScaledPixels>| {
+            mask.bounds = mask.bounds.intersect(&drawn_bounds);
+            mask.bounds.origin += offset;
+        };
         let Self {
             shadows,
             quads,
@@ -363,7 +369,7 @@ impl Scene {
             } = shadow;
             bounds.origin += offset;
             shape_bounds.origin += offset;
-            content_mask.bounds.origin += offset;
+            move_mask(content_mask);
         }
         for quad in quads {
             let Quad {
@@ -377,10 +383,11 @@ impl Scene {
                 border_widths: _,
             } = quad;
             bounds.origin += offset;
-            content_mask.bounds.origin += offset;
+            move_mask(content_mask);
         }
         for path in paths {
             path.move_by(offset);
+            move_mask(&mut path.paint.content_mask);
         }
         for underline in underlines {
             let Underline {
@@ -393,7 +400,7 @@ impl Scene {
                 wavy: _,
             } = underline;
             bounds.origin += offset;
-            content_mask.bounds.origin += offset;
+            move_mask(content_mask);
         }
         for sprite in monochrome_sprites {
             let MonochromeSprite {
@@ -406,7 +413,7 @@ impl Scene {
                 color: _,
             } = sprite;
             bounds.origin += offset;
-            content_mask.bounds.origin += offset;
+            move_mask(content_mask);
             *transformation = move_transformation(*transformation, offset);
         }
         for sprite in subpixel_sprites {
@@ -420,7 +427,7 @@ impl Scene {
                 color: _,
             } = sprite;
             bounds.origin += offset;
-            content_mask.bounds.origin += offset;
+            move_mask(content_mask);
             *transformation = move_transformation(*transformation, offset);
         }
         for sprite in polychrome_sprites {
@@ -435,7 +442,7 @@ impl Scene {
                 corner_radii: _,
             } = sprite;
             bounds.origin += offset;
-            content_mask.bounds.origin += offset;
+            move_mask(content_mask);
         }
         for surface in surfaces {
             let PaintSurface {
@@ -446,7 +453,7 @@ impl Scene {
                     image_buffer: _,
             } = surface;
             bounds.origin += offset;
-            content_mask.bounds.origin += offset;
+            move_mask(content_mask);
         }
         for native_view in native_views {
             let PaintNativeView {
@@ -458,7 +465,7 @@ impl Scene {
                 background: _,
             } = native_view;
             bounds.origin += offset;
-            content_mask.bounds.origin += offset;
+            move_mask(content_mask);
         }
         for composite in composites {
             let PaintComposite {
@@ -468,7 +475,7 @@ impl Scene {
                 blend_mode: _,
                 scene: _,
             } = composite;
-            content_mask.bounds.origin += offset;
+            move_mask(content_mask);
         }
         for animation in animations {
             let SpriteAnimation {
