@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 const INITIAL_INSTANCE_DATA_SIZE: u64 = 2 * 1024 * 1024;
 
-const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 

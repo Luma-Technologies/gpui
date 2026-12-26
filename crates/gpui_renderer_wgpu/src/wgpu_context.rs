@@ -1,3 +1,4 @@
+use crate::wgpu_renderer::MAX_INSTANCE_BUFFER_SIZE;
 #[cfg(not(target_family = "wasm"))]
 use crate::{WgpuRenderer, WgpuSurfaceConfig};
 #[cfg(not(target_family = "wasm"))]
@@ -452,7 +453,16 @@ impl WgpuContext {
         let base_limits = if Self::requires_texture_instance_data(adapter) {
             wgpu::Limits::downlevel_webgl2_defaults()
         } else {
-            wgpu::Limits::downlevel_defaults()
+            // By default, only half of what the renderer can use can be bound.
+            let defaults = wgpu::Limits::downlevel_defaults();
+            wgpu::Limits {
+                max_storage_buffer_binding_size: adapter
+                    .limits()
+                    .max_storage_buffer_binding_size
+                    .min(MAX_INSTANCE_BUFFER_SIZE as _)
+                    .max(defaults.max_storage_buffer_binding_size),
+                ..defaults
+            }
         };
         let required_limits = base_limits
             .using_resolution(adapter.limits())

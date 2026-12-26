@@ -589,6 +589,27 @@ fn round_strokes_cover_as_much_of_each_pixel_as_they_should() -> Result<()> {
     Ok(())
 }
 
+/// The nearest edge decides in which direction the GPU divides a pixel into rows. The other one is
+/// about parallel to them here, which is where they are the least precise.
+#[test]
+fn round_strokes_are_precise_beside_other_parts() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    let mut path = round_stroke_path(4.125);
+    let at = |x: f32, y: f32| point(px(32.5 + x), px(32.5 + y));
+    path.move_to(at(0.017, -20.));
+    path.line_to(at(5.017, 20.));
+    path.move_to(at(-0.744, 2.281));
+    path.line_to(at(-0.744, 2.281));
+    scene.insert_primitive(painted_path(path, gpui::black())?);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    // They cover 19.2% of it.
+    assert_pixel(&image, 32, 32, [206, 206, 206, 255]);
+    Ok(())
+}
+
 /// The GPU can't tell pixels apart in relation to where these end.
 #[test]
 fn endless_round_strokes_have_edges() -> Result<()> {
