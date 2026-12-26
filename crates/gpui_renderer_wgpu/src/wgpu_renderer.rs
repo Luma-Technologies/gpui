@@ -17,6 +17,8 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+const INITIAL_INSTANCE_DATA_SIZE: u64 = 2 * 1024 * 1024;
+
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
@@ -815,6 +817,25 @@ impl WgpuRendererCore {
         }
     }
 
+    /// Returns the actual capacity too, which can differ from the requested one.
+    fn create_instance_data(
+        device: &wgpu::Device,
+        uses_texture_instance_data: bool,
+        capacity: u64,
+    ) -> (InstanceData, u64) {
+        if uses_texture_instance_data {
+            let max_texture_dimension = device.limits().max_texture_dimension_2d;
+            return Self::create_instance_texture(device, capacity, max_texture_dimension);
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("instance_buffer"),
+            size: capacity,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        (InstanceData::Storage(buffer), capacity)
+    }
+
     fn create_instance_texture(
         device: &wgpu::Device,
         requested_capacity: u64,
@@ -1442,45 +1463,28 @@ impl WgpuRendererCore {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (
-            instance_data,
-            instance_data_capacity,
-            max_instance_data_size,
-            instance_data_alignment,
-        ) = if uses_texture_instance_data {
+        let (max_instance_data_size, instance_data_alignment) = if uses_texture_instance_data {
             let max_texture_dimension = device.limits().max_texture_dimension_2d;
             let max_instance_data_size = (u64::from(max_texture_dimension).pow(2)
                 * INSTANCE_TEXTURE_TEXEL_SIZE)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = (2 * 1024 * 1024).min(max_instance_data_size);
-            let (instance_data, capacity) =
-                Self::create_instance_texture(&device, initial_capacity, max_texture_dimension);
-            (
-                instance_data,
-                capacity,
-                max_instance_data_size,
-                INSTANCE_TEXTURE_TEXEL_SIZE,
-            )
+            (max_instance_data_size, INSTANCE_TEXTURE_TEXEL_SIZE)
         } else {
             let max_buffer_size = device
                 .limits()
                 .max_buffer_size
                 .min(device.limits().max_storage_buffer_binding_size)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = (2 * 1024 * 1024).min(max_buffer_size);
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("instance_buffer"),
-                size: initial_capacity,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
             (
-                InstanceData::Storage(buffer),
-                initial_capacity,
                 max_buffer_size,
                 device.limits().min_storage_buffer_offset_alignment as u64,
             )
         };
+        let (instance_data, instance_data_capacity) = Self::create_instance_data(
+            &device,
+            uses_texture_instance_data,
+            INITIAL_INSTANCE_DATA_SIZE.min(max_instance_data_size),
+        );
         let max_texture_size = device.limits().max_texture_dimension_2d;
 
         Self {
@@ -1550,6 +1554,7 @@ impl WgpuRendererCore {
         self.depth_texture = None;
         self.composite_targets.clear();
         self.resources.pass_globals.clear();
+        self.replace_instance_data(INITIAL_INSTANCE_DATA_SIZE.min(self.max_instance_data_size));
     }
 
     fn pipelines(&self, for_composite: bool) -> &WgpuPipelines {
@@ -2450,6 +2455,16 @@ impl WgpuRendererCore {
         }
     }
 
+    fn replace_instance_data(&mut self, capacity: u64) {
+        let (instance_data, capacity) = Self::create_instance_data(
+            &self.resources.device,
+            self.uses_texture_instance_data,
+            capacity,
+        );
+        self.resources.instance_data = instance_data;
+        self.instance_data_capacity = capacity;
+    }
+
     fn grow_instance_data(&mut self, required: u64) -> Result<()> {
         let capacity = (self.instance_data_capacity * 2)
             .max(required.next_power_of_two())
@@ -2467,24 +2482,7 @@ impl WgpuRendererCore {
         // Bind groups created earlier in the frame keep the previous buffer or
         // texture alive, so allocations written before the grow remain valid;
         // only subsequent writes land in the new allocation.
-        let uses_texture_instance_data = self.uses_texture_instance_data;
-        let resources = self.resources_mut();
-        if uses_texture_instance_data {
-            let max_texture_dimension = resources.device.limits().max_texture_dimension_2d;
-            let (instance_data, actual_capacity) =
-                Self::create_instance_texture(&resources.device, capacity, max_texture_dimension);
-            resources.instance_data = instance_data;
-            self.instance_data_capacity = actual_capacity;
-        } else {
-            resources.instance_data =
-                InstanceData::Storage(resources.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("instance_buffer"),
-                    size: capacity,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-            self.instance_data_capacity = capacity;
-        }
+        self.replace_instance_data(capacity);
         Ok(())
     }
 }

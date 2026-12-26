@@ -5,9 +5,10 @@ use crate::{
 
 /// Draws `child` as one picture, to fade or blend it as a whole.
 ///
-/// Where parts of the child overlap, only the topmost one shows, even if the picture is
-/// translucent. With [`Styled::opacity`](crate::Styled::opacity), each part shows through the ones
-/// above it instead, which is cheaper and looks the same if nothing overlaps.
+/// The child is drawn as if the picture were opaque, and then its opacity applies once to the
+/// result. So where opaque parts overlap, only the topmost one shows. With
+/// [`Styled::opacity`](crate::Styled::opacity), each part is faded by itself and shows through the
+/// ones above it instead, which is cheaper and looks the same if nothing overlaps.
 ///
 /// This draws the child into a texture, also if the picture is opaque. Leave it out where it's not
 /// needed, such as after fading something in.

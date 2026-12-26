@@ -5333,9 +5333,10 @@ impl Window {
 
     /// Paints what `f` paints as one picture, and then draws that with `opacity` and `blend_mode`.
     ///
-    /// Where parts of it overlap, only the topmost one shows, even if the picture is translucent.
-    /// With [`Styled::opacity`](crate::Styled::opacity), each part would show through the ones
-    /// above it. An element's own opacity applies to the picture too. What is blended inside the
+    /// The opacity applies once to the finished picture, so where opaque parts of it overlap, only
+    /// the topmost one shows. With [`Styled::opacity`](crate::Styled::opacity), each part would be
+    /// faded by itself and show through the ones above it. An element's own opacity applies to the
+    /// picture too. What is blended inside the
     /// picture is only blended with the rest of the picture, not with what is behind it.
     ///
     /// The picture is drawn into a texture that is as large as everything in it, also if it's
