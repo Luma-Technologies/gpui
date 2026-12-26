@@ -5335,16 +5335,18 @@ impl Window {
     ///
     /// Where parts of it overlap, only the topmost one shows, even if the picture is translucent.
     /// With [`Styled::opacity`](crate::Styled::opacity), each part would show through the ones
-    /// above it. An element's own opacity applies to the picture too.
+    /// above it. An element's own opacity applies to the picture too. What is blended inside the
+    /// picture is only blended with the rest of the picture, not with what is behind it.
     ///
-    /// The picture is drawn into a texture that is as large as everything in it, so it costs more
-    /// than painting directly. If it is opaque and its blend mode is [`BlendMode::Normal`], it is
-    /// painted directly. Text in it is never antialiased by subpixel.
+    /// The picture is drawn into a texture that is as large as everything in it, also if it's
+    /// opaque, so it costs more than painting directly. Text in it is never antialiased by
+    /// subpixel.
     ///
     /// Native views are neither faded nor blended. What is painted above one is.
     ///
-    /// To do this to elements, use [`composited`](crate::composited). This method should only be
-    /// called as part of the paint phase of element drawing.
+    /// To do this to elements, use [`composited`](crate::composited). An element that paints its
+    /// children with this has to prepaint them with [`Self::prepaint_composited`]. This method
+    /// should only be called as part of the paint phase of element drawing.
     pub fn paint_composited<R>(
         &mut self,
         opacity: f32,
@@ -5352,46 +5354,25 @@ impl Window {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         self.invalidator.debug_assert_paint();
-        let style = self.composite_style(opacity, blend_mode);
-        if let Some(style) = style {
-            self.rendered_frame.push_composite(style);
-        }
-        let result = self.with_composite_style(style, f);
-        if style.is_some() {
-            self.rendered_frame.pop_composite();
-        }
+        self.rendered_frame.push_composite(CompositeStyle {
+            opacity: self.element_opacity * opacity,
+            blend_mode,
+        });
+        let result = self.with_composited(f);
+        self.rendered_frame.pop_composite();
         result
     }
 
-    /// Prepaints elements that will be painted with [`Self::paint_composited`].
-    pub(crate) fn prepaint_composited<R>(
-        &mut self,
-        opacity: f32,
-        blend_mode: BlendMode,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
+    /// Prepaints elements that will be painted with [`Self::paint_composited`]. This method should
+    /// only be called as part of the prepaint phase of element drawing.
+    pub fn prepaint_composited<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         self.invalidator.debug_assert_prepaint();
-        self.with_composite_style(self.composite_style(opacity, blend_mode), f)
+        self.with_composited(f)
     }
 
-    /// How to draw a composite here, or [`None`] if painting it directly looks the same.
-    fn composite_style(&self, opacity: f32, blend_mode: BlendMode) -> Option<CompositeStyle> {
-        let opacity = self.element_opacity * opacity;
-        let is_direct = opacity >= 1. && blend_mode == BlendMode::Normal;
-        (!is_direct).then_some(CompositeStyle {
-            opacity,
-            blend_mode,
-        })
-    }
-
-    fn with_composite_style<R>(
-        &mut self,
-        style: Option<CompositeStyle>,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
+    fn with_composited<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let element_opacity = std::mem::replace(&mut self.element_opacity, 1.);
-        let was_composited = self.is_composited;
-        self.is_composited |= style.is_some();
+        let was_composited = std::mem::replace(&mut self.is_composited, true);
         let result = f(self);
         self.element_opacity = element_opacity;
         self.is_composited = was_composited;

@@ -13,8 +13,28 @@ use crate::{PathCurve, Point, point};
 /// How far a segment may be from the curve it replaces, in device pixels.
 const FLATNESS: f32 = 0.1;
 
-/// How far a quadratic curve may be from the cubic one it replaces, in logical pixels.
-const CUBIC_TOLERANCE: f32 = 1. / 16.;
+impl CenterCurve {
+    fn line(from: Point<f32>, to: Point<f32>) -> Self {
+        Self {
+            from,
+            ctrl1: from,
+            ctrl2: to,
+            to,
+        }
+    }
+
+    fn quadratic(from: Point<f32>, ctrl: Point<f32>, to: Point<f32>) -> Self {
+        if ctrl == from || ctrl == to {
+            return Self::line(from, to);
+        }
+        Self {
+            from,
+            ctrl1: from + (ctrl - from) * (2. / 3.),
+            ctrl2: to + (ctrl - to) * (2. / 3.),
+            to,
+        }
+    }
+}
 
 /// The line through the middle of a stroke of `path`, or nothing if it can't be stroked.
 pub(super) fn center_line(path: Option<&tiny_skia_path::Path>, width: f32) -> Vec<CenterCurve> {
@@ -34,40 +54,20 @@ pub(super) fn center_line(path: Option<&tiny_skia_path::Path>, width: f32) -> Ve
                 is_empty = true;
                 continue;
             }
-            tiny_skia_path::PathSegment::LineTo(to) => line.push(CenterCurve {
-                from,
-                ctrl: from,
-                to: at(to),
-            }),
-            tiny_skia_path::PathSegment::QuadTo(ctrl, to) => line.push(CenterCurve {
-                from,
-                ctrl: at(ctrl),
-                to: at(to),
-            }),
-            tiny_skia_path::PathSegment::CubicTo(ctrl1, ctrl2, to) => {
-                let lyon_point = |p: Point<f32>| lyon_path::math::point(p.x, p.y);
-                let cubic = lyon_path::geom::CubicBezierSegment {
-                    from: lyon_point(from),
-                    ctrl1: lyon_point(at(ctrl1)),
-                    ctrl2: lyon_point(at(ctrl2)),
-                    to: lyon_point(at(to)),
-                };
-                cubic.for_each_quadratic_bezier(CUBIC_TOLERANCE, &mut |quadratic| {
-                    line.push(CenterCurve {
-                        from: point(quadratic.from.x, quadratic.from.y),
-                        ctrl: point(quadratic.ctrl.x, quadratic.ctrl.y),
-                        to: point(quadratic.to.x, quadratic.to.y),
-                    });
-                });
+            tiny_skia_path::PathSegment::LineTo(to) => line.push(CenterCurve::line(from, at(to))),
+            tiny_skia_path::PathSegment::QuadTo(ctrl, to) => {
+                line.push(CenterCurve::quadratic(from, at(ctrl), at(to)));
             }
+            tiny_skia_path::PathSegment::CubicTo(ctrl1, ctrl2, to) => line.push(CenterCurve {
+                from,
+                ctrl1: at(ctrl1),
+                ctrl2: at(ctrl2),
+                to: at(to),
+            }),
             // Closing a contour without length draws a dot.
             tiny_skia_path::PathSegment::Close => {
                 if is_empty || from != start {
-                    line.push(CenterCurve {
-                        from,
-                        ctrl: from,
-                        to: start,
-                    });
+                    line.push(CenterCurve::line(from, start));
                 }
             }
         }
@@ -79,23 +79,36 @@ pub(super) fn center_line(path: Option<&tiny_skia_path::Path>, width: f32) -> Ve
 
 /// Adds the straight segments that `curve` is drawn as at `scale`, in device pixels.
 pub(super) fn flatten(curve: &CenterCurve, scale: f32, segments: &mut Vec<PathCurve>) {
-    let CenterCurve { from, ctrl, to } = *curve;
-    let (from, ctrl, to) = (from * scale, ctrl * scale, to * scale);
-    if ctrl == from || ctrl == to {
+    let CenterCurve {
+        from,
+        ctrl1,
+        ctrl2,
+        to,
+    } = *curve;
+    let (from, ctrl1, ctrl2, to) = (from * scale, ctrl1 * scale, ctrl2 * scale, to * scale);
+    if ctrl1 == from && ctrl2 == to {
         segments.push(PathCurve::line(from, to));
         return;
     }
-    // Splitting a quadratic curve evenly into `n` segments leaves them `bend / 4n²` away.
-    let bend = from - ctrl * 2. + to;
-    let count = (bend.x.hypot(bend.y) / (4. * FLATNESS)).sqrt().ceil();
+    // Splitting a cubic curve evenly into `n` segments leaves them at most `3 bend / 4n²` away
+    // (Wang's formula).
+    let bends = [from - ctrl1 * 2. + ctrl2, ctrl1 - ctrl2 * 2. + to];
+    let bend = bends
+        .map(|bend| bend.x.hypot(bend.y))
+        .into_iter()
+        .fold(0., f32::max);
+    let count = (0.75 * bend / FLATNESS).sqrt().ceil();
     let count = count.clamp(1., MAX_SEGMENTS) as usize;
+    let cubed = to - from + (ctrl1 - ctrl2) * 3.;
+    let squared = bends[0] * 3.;
+    let linear = (ctrl1 - from) * 3.;
     let mut previous = from;
     for index in 1..=count {
         let next = if index == count {
             to
         } else {
             let t = index as f32 / count as f32;
-            bend * (t * t) + (ctrl - from) * (2. * t) + from
+            ((cubed * t + squared) * t + linear) * t + from
         };
         segments.push(PathCurve::line(previous, next));
         previous = next;
@@ -295,6 +308,36 @@ mod tests {
                     let is_empty = name == "only moved to";
                     let is_thin = width * scale < 10. || name == "dots";
                     assert!(covered > 0 || is_empty || is_thin, "{name} covers nothing");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn curves_are_smooth_at_any_scale() {
+        let cubic = CenterCurve {
+            from: point(20., 50.),
+            ctrl1: point(90., -10.),
+            ctrl2: point(10., 110.),
+            to: point(80., 50.),
+        };
+        let quadratic = CenterCurve::quadratic(point(20., 80.), point(50., -20.), point(80., 80.));
+        for curve in [cubic, quadratic] {
+            for scale in [0.1, 1., 16., 128.] {
+                let mut segments = Vec::new();
+                flatten(&curve, scale, &mut segments);
+                for step in 0..=999 {
+                    let t = step as f32 / 999.;
+                    let u = 1. - t;
+                    let exact = curve.from * (u * u * u)
+                        + curve.ctrl1 * (3. * u * u * t)
+                        + curve.ctrl2 * (3. * u * t * t)
+                        + curve.to * (t * t * t);
+                    let distances = segments
+                        .iter()
+                        .map(|segment| segment.distance_squared(exact * scale));
+                    let distance = distances.fold(f32::INFINITY, f32::min).sqrt();
+                    assert!(distance < FLATNESS * 1.1, "{distance} away at {scale}x");
                 }
             }
         }

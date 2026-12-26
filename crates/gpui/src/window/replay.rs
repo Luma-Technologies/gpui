@@ -120,12 +120,14 @@ impl Window {
                 |recording, window| {
                     let recording = recording.as_mut().unwrap();
                     let opacity_bits = window.element_opacity().to_bits();
-                    let is_composited = window.is_composited;
+                    debug_assert_eq!(
+                        recording.cache_key.is_composited, window.is_composited,
+                        "paint_composited needs prepaint_composited"
+                    );
 
                     // Hover and drag-over styles use the current frame's hit test, which isn't
                     // known until prepaint finishes. Keep the opacity that actually produced the
-                    // output and schedule a correction if replay used a different opacity. A
-                    // composited element that becomes opaque is no longer composited either.
+                    // output and schedule a correction if replay used a different opacity.
                     if let Some(element) = element {
                         let layout_start = window.text_system.layout_index();
                         let accessed_entities = window.record_paint(recording.record, |window| {
@@ -139,7 +141,6 @@ impl Window {
                             layout_start..window.text_system.layout_index(),
                         );
                         recording.cache_key.opacity_bits = opacity_bits;
-                        recording.cache_key.is_composited = is_composited;
                     } else {
                         window.reuse_paint_record(
                             recording.record,
@@ -147,9 +148,7 @@ impl Window {
                             &mut recording.paint_layouts,
                         );
                         window.rebind_reused_outer_groups(recording.record, cx);
-                        if recording.cache_key.opacity_bits != opacity_bits
-                            || recording.cache_key.is_composited != is_composited
-                        {
+                        if recording.cache_key.opacity_bits != opacity_bits {
                             window.request_animation_frame();
                         }
                     }

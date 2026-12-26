@@ -225,6 +225,13 @@ impl Scene {
         }
     }
 
+    fn record_native_view_paint(&mut self, id: NativeViewId, hitbox_id: HitboxId) {
+        let order = &mut self.native_view_paint_order;
+        if !order.iter().any(|(painted, _)| *painted == id) {
+            order.push((id, hitbox_id));
+        }
+    }
+
     /// Inserts a layer that a native view or a composite was painted in.
     ///
     /// A layer's primitives share one place in the drawing order, where they
@@ -280,14 +287,8 @@ impl Scene {
         }
 
         let kind = primitive.kind();
-        if let Primitive::NativeView(native_view) = primitive.as_ref()
-            && !self
-                .native_view_paint_order
-                .iter()
-                .any(|(id, _)| *id == native_view.id)
-        {
-            self.native_view_paint_order
-                .push((native_view.id, native_view.hitbox_id));
+        if let Primitive::NativeView(native_view) = primitive.as_ref() {
+            self.record_native_view_paint(native_view.id, native_view.hitbox_id);
         }
         if let Some(&layer) = self.layer_stack.last() {
             let layer = &mut self.layers[layer];

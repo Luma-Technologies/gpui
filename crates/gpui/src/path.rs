@@ -452,7 +452,8 @@ enum PathShape {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CenterCurve {
     from: Point<f32>,
-    ctrl: Point<f32>,
+    ctrl1: Point<f32>,
+    ctrl2: Point<f32>,
     to: Point<f32>,
 }
 
@@ -482,7 +483,8 @@ impl Path {
                         .iter()
                         .map(|curve| CenterCurve {
                             from: transform(curve.from),
-                            ctrl: transform(curve.ctrl),
+                            ctrl1: transform(curve.ctrl1),
+                            ctrl2: transform(curve.ctrl2),
                             to: transform(curve.to),
                         })
                         .collect(),

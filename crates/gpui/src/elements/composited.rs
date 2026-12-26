@@ -9,6 +9,9 @@ use crate::{
 /// translucent. With [`Styled::opacity`](crate::Styled::opacity), each part shows through the ones
 /// above it instead, which is cheaper and looks the same if nothing overlaps.
 ///
+/// This draws the child into a texture, also if the picture is opaque. Leave it out where it's not
+/// needed, such as after fading something in.
+///
 /// The child is laid out and receives events as if it weren't composited. See
 /// [`Window::paint_composited`] for what else to know. Deferred elements and tooltips inside the
 /// child are drawn above the window's other content, so they aren't part of the picture.
@@ -83,9 +86,7 @@ impl Element for Composited {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.prepaint_composited(self.opacity, self.blend_mode, |window| {
-            self.child.prepaint(window, cx);
-        });
+        window.prepaint_composited(|window| self.child.prepaint(window, cx));
     }
 
     fn paint(
@@ -113,7 +114,7 @@ mod tests {
         TextRenderingMode, VisualTestContext, canvas, div, fill, point, px, rgb,
         text_system::font_resolution_tests::CountingTextSystem,
     };
-    use std::{cell::Cell, rc::Rc, sync::Arc};
+    use std::{cell::Cell, rc::Rc, slice, sync::Arc};
 
     type Build<T> = Rc<dyn Fn(&T) -> AnyElement>;
 
@@ -183,19 +184,18 @@ mod tests {
                 .opacity(*own),
             )
         });
-        for (state, expected_alphas, expected_composites) in [
-            // Nothing to do, so it's painted directly.
-            ((1., 1., 1.), vec![1., 1., 1.], vec![]),
-            ((1., 0.5, 1.), vec![1.], vec![(0.5, vec![])]),
-            ((0.5, 1., 1.), vec![0.5], vec![(0.5, vec![])]),
-            ((0.5, 0.5, 0.25), vec![0.5], vec![(0.25, vec![0.25])]),
-            ((1., 1., 0.5), vec![1., 1.], vec![(0.5, vec![])]),
+        for (state, tile_alpha, composite) in [
+            // Even if it's opaque, only the rest of the picture is behind what is in it.
+            ((1., 1., 1.), 1., (1., vec![1.])),
+            ((1., 0.5, 1.), 1., (0.5, vec![1.])),
+            ((0.5, 1., 1.), 0.5, (0.5, vec![1.])),
+            ((0.5, 0.5, 0.25), 0.5, (0.25, vec![0.25])),
         ] {
             set_state(&stage, state, &mut cx);
             cx.update(|window, _| {
                 let scene = &window.rendered_frame.scene;
-                assert_eq!(alphas(scene), expected_alphas, "{state:?}");
-                assert_eq!(opacities(scene), expected_composites, "{state:?}");
+                assert_eq!(alphas(scene), [tile_alpha], "{state:?}");
+                assert_eq!(opacities(scene), slice::from_ref(&composite), "{state:?}");
                 for composite in &scene.composites {
                     let alphas = alphas(scene.composited_scene(composite));
                     assert!(alphas.iter().all(|alpha| *alpha == 1.), "{alphas:?}");
@@ -265,9 +265,9 @@ mod tests {
                 .child(composited(div().child("abc")).opacity(*opacity))
                 .child("de")
         });
-        for (opacity, expected) in [(1., (5, 0)), (0.5, (2, 3)), (1., (5, 0))] {
+        for opacity in [0.5, 1.] {
             set_state(&stage, opacity, &mut cx);
-            assert_eq!(glyph_counts(&mut cx), expected, "at {opacity}");
+            assert_eq!(glyph_counts(&mut cx), (2, 3), "at {opacity}");
         }
     }
 
@@ -293,32 +293,65 @@ mod tests {
             text: "abc".into(),
             renders: renders.clone(),
         });
-        // The blend mode changes, so that the opacity stays the same for the view.
-        let (stage, mut cx) = stage(&mut cx, BlendMode::Normal, move |blend_mode| {
-            let label = AnyView::from(label.clone());
-            div().child(enable_subpixel_text()).child(
-                composited(label.cached(StyleRefinement::default().size(px(100.))))
-                    .blend_mode(*blend_mode),
-            )
+        let (stage, mut cx) = stage(&mut cx, false, move |is_composited| {
+            let label = AnyView::from(label.clone())
+                .cached(StyleRefinement::default().size(px(100.)))
+                .into_any_element();
+            div()
+                .child(enable_subpixel_text())
+                .child(if *is_composited {
+                    composited(label).into_any_element()
+                } else {
+                    label
+                })
         });
         // The first frame turns on subpixel text.
         cx.update(|window, _| window.refresh());
         draw(&mut cx);
-        for (blend_mode, glyphs, composites) in [
-            (BlendMode::Normal, (3, 0), vec![(0.5, vec![])]),
-            (BlendMode::Multiply, (0, 3), vec![(1., vec![0.5])]),
-            (BlendMode::Normal, (3, 0), vec![(0.5, vec![])]),
+        for (is_composited, glyphs, composites) in [
+            (false, (3, 0), vec![(0.5, vec![])]),
+            (true, (0, 3), vec![(1., vec![0.5])]),
+            (false, (3, 0), vec![(0.5, vec![])]),
         ] {
-            set_state(&stage, blend_mode, &mut cx);
+            set_state(&stage, is_composited, &mut cx);
             renders.set(0);
             for _ in 0..2 {
-                assert_eq!(glyph_counts(&mut cx), glyphs, "{blend_mode:?}");
+                assert_eq!(glyph_counts(&mut cx), glyphs, "{is_composited}");
                 let actual = cx.update(|window, _| opacities(&window.rendered_frame.scene));
-                assert_eq!(actual, composites, "{blend_mode:?}");
+                assert_eq!(actual, composites, "{is_composited}");
                 // Now the view is replayed.
-                set_state(&stage, blend_mode, &mut cx);
+                set_state(&stage, is_composited, &mut cx);
             }
             assert_eq!(renders.get(), 0, "nothing changed");
+        }
+    }
+
+    #[test]
+    fn cached_text_stays_the_same_when_hovering_fades_it() {
+        let mut cx = cx_with_text();
+        let label = cx.new(|_| Label {
+            text: "abc".into(),
+            renders: Rc::default(),
+        });
+        // Whether the mouse is above the faded element isn't known yet when it's prepainted.
+        let (stage, mut cx) = stage(&mut cx, 10., move |width| {
+            let label =
+                AnyView::from(label.clone()).cached(StyleRefinement::default().size(px(100.)));
+            div().child(enable_subpixel_text()).child(
+                div()
+                    .id("faded")
+                    .w(px(*width))
+                    .h(px(100.))
+                    .hover(|style| style.opacity(0.5))
+                    .child(composited(label)),
+            )
+        });
+        cx.simulate_mouse_move(point(px(50.), px(50.)), None, Modifiers::none());
+        for (width, opacity) in [(10., 1.), (90., 0.5), (90., 0.5), (10., 1.)] {
+            set_state(&stage, width, &mut cx);
+            assert_eq!(glyph_counts(&mut cx), (0, 3), "{width} wide");
+            let actual = cx.update(|window, _| opacities(&window.rendered_frame.scene));
+            assert_eq!(actual, [(opacity, vec![0.5])], "{width} wide");
         }
     }
 

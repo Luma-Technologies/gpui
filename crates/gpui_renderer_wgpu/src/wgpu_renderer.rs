@@ -1305,6 +1305,8 @@ impl WgpuRenderer {
                 "GPU error during frame (failure {} of 10): {error}",
                 self.failed_frame_count
             );
+            // One of these may not have been created, such as when out of memory.
+            core.composite_targets.clear();
 
             // TBD. Does retrying more actually help?
             if self.failed_frame_count > 10 {
@@ -2374,11 +2376,7 @@ impl WgpuRendererCore {
             "instance data needs {required} bytes, above the maximum of {}",
             self.max_instance_data_size
         );
-        anyhow::ensure!(
-            capacity > self.instance_data_capacity,
-            "frame instance data exceeds the {}-byte maximum",
-            self.max_instance_data_size
-        );
+        // Even if the capacity can't grow, this makes room, because the new buffer is empty.
         log::debug!(
             "instance data grown from {} to {capacity}",
             self.instance_data_capacity

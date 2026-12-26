@@ -5,7 +5,12 @@ use super::{
     DrawOrder, MonochromeSprite, PaintNativeView, PaintSurface, PolychromeSprite, Primitive, Quad,
     Scene, Shadow, SpriteAnimation, SubpixelSprite, Underline,
 };
-use crate::{Bounds, ContentMask, DevicePixels, Point, ScaledPixels, Size, TransformationMatrix};
+use crate::{
+    Bounds, ContentMask, DevicePixels, Point, ScaledPixels, Size, TransformationMatrix, size,
+};
+
+/// No graphics API has render targets that are larger than this.
+const MAX_RENDER_TARGET_SIZE: ScaledPixels = ScaledPixels(65536.);
 
 /// How a picture is mixed with what was drawn before it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -144,7 +149,11 @@ impl Scene {
         let mut scene = std::mem::replace(self, parent);
 
         // Native views are beneath everything the window draws, so to show one, each texture above
-        // it needs a hole.
+        // it needs a hole. They are inserted in the order they are drawn in, which can differ from
+        // the one they were painted in.
+        for (id, hitbox_id) in &scene.native_view_paint_order {
+            self.record_native_view_paint(*id, *hitbox_id);
+        }
         for native_view in &scene.native_views {
             self.insert_primitive(*native_view);
         }
@@ -185,9 +194,21 @@ impl Scene {
 
     /// The whole device pixels that the scene can draw, while it's animated as well.
     fn drawn_bounds(&self) -> Bounds<ScaledPixels> {
+        let render_target = Bounds {
+            origin: Point::default(),
+            size: size(MAX_RENDER_TARGET_SIZE, MAX_RENDER_TARGET_SIZE),
+        };
         let mut drawn: Option<Bounds<ScaledPixels>> = None;
         let mut add = |bounds: Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>| {
-            let bounds = bounds.intersect(&mask.bounds);
+            // Nothing is drawn where a coordinate isn't a number, or outside of a render target.
+            let Bounds { origin, size } = bounds;
+            if [origin.x, origin.y, size.width, size.height]
+                .iter()
+                .any(|length| length.0.is_nan())
+            {
+                return;
+            }
+            let bounds = bounds.intersect(&mask.bounds).intersect(&render_target);
             if !bounds.is_empty() {
                 drawn = Some(drawn.map_or(bounds, |drawn| drawn.union(&bounds)));
             }
@@ -435,7 +456,7 @@ mod tests {
     use super::*;
     use crate::{
         AtlasTextureId, AtlasTextureKind, AtlasTile, Easing, HitboxId, NativeViewId, TileId,
-        TimedTransformation, Transformation, point, px, size, turns,
+        TimedTransformation, Transformation, point, px, turns,
     };
     use std::time::Duration;
 
@@ -602,10 +623,65 @@ mod tests {
     }
 
     #[test]
+    fn native_views_in_layers_are_shown_where_they_were_painted_first() {
+        let first_hitbox = HitboxId::placeholder();
+        let second_hitbox = first_hitbox.next();
+        let mut scene = Scene::default();
+        scene.push_composite(0.5, BlendMode::Normal);
+        scene.push_layer();
+        scene.push_layer();
+        scene.insert_primitive(native_view(first_hitbox, 0.));
+        scene.pop_layer();
+        // The layer around the first one is inserted before it.
+        scene.insert_primitive(native_view(second_hitbox, 20.));
+        scene.pop_layer();
+        scene.pop_composite();
+        scene.finish();
+        for scene in [&scene, scene.composited_scene(&scene.composites[0])] {
+            let shown = scene.native_views.iter().map(|view| view.hitbox_id);
+            assert_eq!(shown.collect::<Vec<_>>(), [first_hitbox]);
+        }
+    }
+
+    #[test]
+    fn textures_only_cover_what_can_be_seen() {
+        let wide_quad = |x: f32, width: f32| {
+            let mut bounds = square(x);
+            bounds.size.width = ScaledPixels(width);
+            Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                ..Default::default()
+            }
+        };
+        let mut scene = Scene::default();
+        scene.push_composite(0.5, BlendMode::Normal);
+        scene.insert_primitive(wide_quad(-20000., 5.));
+        scene.insert_primitive(wide_quad(-20000., 20003.));
+        scene.insert_primitive(wide_quad(7., f32::NAN));
+        scene.insert_primitive(wide_quad(f32::NAN, 5.));
+        scene.insert_primitive(quad(5.));
+        scene.pop_composite();
+        scene.push_composite(0.5, BlendMode::Normal);
+        scene.insert_primitive(wide_quad(5., f32::INFINITY));
+        scene.pop_composite();
+        scene.finish();
+        assert_eq!(
+            scene.composites[0].content_mask.bounds,
+            Bounds::from_corners(
+                Point::default(),
+                point(ScaledPixels(15.), ScaledPixels(10.))
+            )
+        );
+        let endless = scene.composites[1].content_mask.bounds;
+        assert_eq!(endless.right(), MAX_RENDER_TARGET_SIZE);
+    }
+
+    #[test]
     fn animated_sprites_stay_within_their_composite() {
         let mask = ContentMask {
             bounds: Bounds {
-                origin: point(ScaledPixels(-500.), ScaledPixels(-500.)),
+                origin: Point::default(),
                 size: size(ScaledPixels(1000.), ScaledPixels(1000.)),
             },
         };
@@ -621,7 +697,10 @@ mod tests {
                 padding: 0,
                 bounds: Default::default(),
             },
-            bounds: square(30.),
+            bounds: Bounds {
+                origin: point(ScaledPixels(430.), ScaledPixels(400.)),
+                size: size(ScaledPixels(10.), ScaledPixels(10.)),
+            },
             content_mask: mask,
             color: crate::black(),
             transformation: TransformationMatrix::unit(),
@@ -640,7 +719,7 @@ mod tests {
             let transformation = TimedTransformation::new(Duration::from_secs(1))
                 .to(end)
                 .with_easing(easing);
-            let animation = SpriteAnimation::new(transformation, point(px(15.), px(3.)), 2.);
+            let animation = SpriteAnimation::new(transformation, point(px(215.), px(203.)), 2.);
 
             let mut direct = Scene::default();
             direct.insert_animated_sprite(sprite, animation);

@@ -26,7 +26,10 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::{
-            Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
+            Direct3D::{
+                D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            },
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
                 D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND, D3D11_BLEND_DESC, D3D11_BLEND_DEST_COLOR,
@@ -562,11 +565,11 @@ impl D3D11Renderer {
         let mut composite_targets = Vec::with_capacity(scene.composites.len());
         for composite in &scene.composites {
             let device = &self.devices.as_ref().context("devices missing")?.device;
-            let (size, composite_target) = self.composite_targets.acquire(
-                composite,
-                D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as i32,
-                |size| create_composite_target(device, size),
-            )?;
+            let (size, composite_target) =
+                self.composite_targets
+                    .acquire(composite, max_texture_size(device), |size| {
+                        create_composite_target(device, size)
+                    })?;
             let _annotation = annotation
                 .map(|annotation| Annotation::new(annotation, HSTRING::from("composite")));
             self.draw_scene(
@@ -1783,6 +1786,17 @@ fn create_render_target_and_its_view(
     };
     let render_target_view = create_render_target_view(device, &render_target)?;
     Ok((render_target, render_target_view))
+}
+
+fn max_texture_size(device: &ID3D11Device) -> i32 {
+    // SAFETY: the call has no preconditions.
+    let feature_level = unsafe { device.GetFeatureLevel() };
+    if feature_level.0 >= D3D_FEATURE_LEVEL_11_0.0 {
+        D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as i32
+    } else {
+        // `D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION`, from another version of the API.
+        8192
+    }
 }
 
 fn create_composite_target(
