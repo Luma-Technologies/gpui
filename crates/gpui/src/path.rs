@@ -10,8 +10,20 @@ use lyon_path::math::{Transform, Vector, vector};
 use lyon_path::traits::SvgPathBuilder;
 use lyon_path::{ArcFlags, Event, FillRule, LineCap, LineJoin, Polygon};
 
-use crate::{Pixels, Point, point, px};
+use crate::{Bounds, Pixels, Point, ScaledPixels, point, px};
 use std::sync::Arc;
+
+#[cfg(test)]
+const EVERYWHERE: Bounds<ScaledPixels> = Bounds {
+    origin: Point {
+        x: ScaledPixels(-1e30),
+        y: ScaledPixels(-1e30),
+    },
+    size: crate::Size {
+        width: ScaledPixels(2e30),
+        height: ScaledPixels(2e30),
+    },
+};
 
 /// Style of the PathBuilder
 pub enum PathStyle {
@@ -512,11 +524,13 @@ impl Path {
     }
 
     /// Bin the path into tiles in device pixels, for painting at the given
-    /// display scale.
-    pub(crate) fn bin(&self, scale: f32) -> PathTiles {
+    /// display scale. Outside of `visible`, the tiles may be less exact.
+    pub(crate) fn bin(&self, scale: f32, visible: Bounds<ScaledPixels>) -> PathTiles {
         match &self.shape {
             PathShape::Fill { curves, even_odd } => winding::bin_fill(curves, *even_odd, scale),
-            PathShape::Stroke { line, width } => winding::bin_stroke(line, width / 2., scale),
+            PathShape::Stroke { line, width } => {
+                winding::bin_stroke(line, width / 2., scale, visible)
+            }
         }
     }
 }

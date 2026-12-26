@@ -9,10 +9,10 @@
 //! The segments are binned into tiles like the curves of a fill; see [`winding`](super::winding).
 
 use super::CenterCurve;
-use crate::{PathCurve, Point, point};
+use crate::{Bounds, PathCurve, Point, point};
 
 /// How far a segment may be from the curve it replaces, in device pixels.
-const FLATNESS: f32 = 0.1;
+const FLATNESS: f64 = 0.1;
 
 impl CenterCurve {
     fn line(from: Point<f32>, to: Point<f32>) -> Self {
@@ -22,6 +22,16 @@ impl CenterCurve {
             ctrl2: to,
             to,
         }
+    }
+
+    fn is_point(&self) -> bool {
+        let Self {
+            from,
+            ctrl1,
+            ctrl2,
+            to,
+        } = self;
+        from == ctrl1 && from == ctrl2 && from == to
     }
 
     fn quadratic(from: Point<f32>, ctrl: Point<f32>, to: Point<f32>) -> Self {
@@ -67,9 +77,18 @@ pub(super) fn center_line(path: Option<&tiny_skia_path::Path>, width: f32) -> Ve
             }),
             // Closing a contour without length draws a dot.
             tiny_skia_path::PathSegment::Close => {
-                if is_empty || from != start {
-                    line.push(CenterCurve::line(from, start));
+                if !is_empty && from == start {
+                    continue;
                 }
+                line.push(CenterCurve::line(from, start));
+            }
+        }
+        // Points on a line would look like it ends there.
+        if !is_empty && let [.., before, last] = &line[..] {
+            if last.is_point() {
+                line.pop();
+            } else if before.is_point() {
+                line.swap_remove(line.len() - 2);
             }
         }
         is_empty = false;
@@ -79,53 +98,109 @@ pub(super) fn center_line(path: Option<&tiny_skia_path::Path>, width: f32) -> Ve
 }
 
 /// Adds the straight segments that `curve` is drawn as at `scale`, in device pixels.
-pub(super) fn flatten(curve: &CenterCurve, scale: f32, segments: &mut Vec<PathCurve>) {
+///
+/// Huge curves are only split where they reach into `visible`.
+pub(super) fn flatten(
+    curve: &CenterCurve,
+    scale: f32,
+    visible: Bounds<f32>,
+    segments: &mut Vec<PathCurve>,
+) {
     let CenterCurve {
         from,
         ctrl1,
         ctrl2,
         to,
     } = *curve;
-    let (from, ctrl1, ctrl2, to) = (from * scale, ctrl1 * scale, ctrl2 * scale, to * scale);
     if ctrl1 == from && ctrl2 == to {
-        segments.push(PathCurve::line(from, to));
+        segments.push(PathCurve::line(from * scale, to * scale));
         return;
     }
-    // Splitting a cubic curve evenly into `n` segments leaves them at most `3 bend / 4n²` away
-    // (Wang's formula).
-    let bends = [from - ctrl1 * 2. + ctrl2, ctrl1 - ctrl2 * 2. + to];
-    let bend = bends
-        .map(|bend| bend.x.hypot(bend.y))
-        .into_iter()
-        .fold(0., f32::max);
-    let count = (0.75 * bend / FLATNESS).sqrt().ceil();
-    let count = count.clamp(1., MAX_SEGMENTS) as usize;
-    let cubed = to - from + (ctrl1 - ctrl2) * 3.;
-    let squared = bends[0] * 3.;
-    let linear = (ctrl1 - from) * 3.;
-    let mut previous = from;
-    for index in 1..=count {
-        let next = if index == count {
-            to
-        } else {
-            let t = index as f32 / count as f32;
-            ((cubed * t + squared) * t + linear) * t + from
-        };
-        segments.push(PathCurve::line(previous, next));
-        previous = next;
+    // Points on huge curves can be far closer to zero than the ones that define them.
+    let scaled = |p: Point<f32>| p.map(|length| f64::from(length) * f64::from(scale));
+    Flattener {
+        visible,
+        previous: from * scale,
+        remaining: MAX_SEGMENTS,
+        segments,
     }
+    .add([from, ctrl1, ctrl2, to].map(scaled));
 }
 
-/// Only reached by curves that are far larger than any window. More would not get closer to them,
-/// because the segments are then about as far away as their coordinates are apart.
-const MAX_SEGMENTS: f32 = 4096.;
+/// How many segments a curve is split into evenly, and at most.
+const MAX_EVEN_SEGMENTS: usize = 1024;
+const MAX_SEGMENTS: usize = 32 * MAX_EVEN_SEGMENTS;
+
+struct Flattener<'a> {
+    visible: Bounds<f32>,
+    /// Where the last segment ended.
+    previous: Point<f32>,
+    remaining: usize,
+    segments: &'a mut Vec<PathCurve>,
+}
+
+impl Flattener<'_> {
+    fn add(&mut self, curve: [Point<f64>; 4]) {
+        let [from, ctrl1, ctrl2, to] = curve;
+        // Splitting a cubic curve evenly into `n` segments leaves them at most `3 bend / 4n²` away
+        // (Wang's formula).
+        let bends = [from - ctrl1 * 2. + ctrl2, ctrl1 - ctrl2 * 2. + to];
+        let [first, second] = bends.map(|bend| bend.x.hypot(bend.y));
+        let count = (0.75 * first.max(second) / FLATNESS).sqrt().ceil().max(1.);
+        if count > MAX_EVEN_SEGMENTS as f64 {
+            if self.remaining == 0 || self.is_hidden(&curve) {
+                self.line_to(to);
+                return;
+            }
+            let middle = |a: Point<f64>, b: Point<f64>| (a + b) * 0.5;
+            let (start, center, end) =
+                (middle(from, ctrl1), middle(ctrl1, ctrl2), middle(ctrl2, to));
+            let (before, after) = (middle(start, center), middle(center, end));
+            let split = middle(before, after);
+            self.add([from, start, before, split]);
+            self.add([split, after, end, to]);
+            return;
+        }
+
+        let count = count as usize;
+        let cubed = to - from + (ctrl1 - ctrl2) * 3.;
+        let squared = bends[0] * 3.;
+        let linear = (ctrl1 - from) * 3.;
+        for index in 1..count {
+            let t = index as f64 / count as f64;
+            self.line_to(((cubed * t + squared) * t + linear) * t + from);
+        }
+        self.line_to(to);
+    }
+
+    fn line_to(&mut self, to: Point<f64>) {
+        let to = to.map(|length| length as f32);
+        self.segments.push(PathCurve::line(self.previous, to));
+        self.previous = to;
+        self.remaining = self.remaining.saturating_sub(1);
+    }
+
+    /// Whether `curve` can't reach into the visible area. It stays between its control points.
+    fn is_hidden(&self, curve: &[Point<f64>; 4]) -> bool {
+        let is_outside = |lengths: [f64; 4], start: f32, size: f32| {
+            let (start, end) = (f64::from(start), f64::from(start) + f64::from(size));
+            lengths.iter().all(|length| *length < start)
+                || lengths.iter().all(|length| *length > end)
+        };
+        let Bounds { origin, size } = self.visible;
+        is_outside(curve.map(|p| p.x), origin.x, size.width)
+            || is_outside(curve.map(|p| p.y), origin.y, size.height)
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        Background, Bounds, ContentMask, PaintedPath, PathBuilder, PathStyle, Pixels, Scene,
-        StrokeOptions, black, path::PathShape, px, size,
+        Background, ContentMask, PaintedPath, PathBuilder, PathStyle, Pixels, Scene, StrokeOptions,
+        black,
+        path::{EVERYWHERE, PathShape},
+        px, size,
     };
     use lyon_path::{LineCap, LineJoin};
 
@@ -253,6 +328,44 @@ mod tests {
         if position > 0. { 1. - part } else { part }
     }
 
+    fn dot(a: Point<f32>, b: Point<f32>) -> f32 {
+        a.x * b.x + a.y * b.y
+    }
+
+    /// Like the shader function with the same name.
+    fn pixel_in_strip(position: f32, radius: f32, normal: Point<f32>) -> f32 {
+        pixel_before_edge(position + radius, normal) - pixel_before_edge(position - radius, normal)
+    }
+
+    /// Like the shader function with the same name.
+    fn line_ends(
+        segments: &[PathCurve],
+        index: usize,
+        direction: Point<f32>,
+        center: Point<f32>,
+    ) -> (f32, f32) {
+        let segment = &segments[index];
+        let mut start = dot(segment.p0 - center, direction);
+        let mut end = dot(segment.p1 - center, direction);
+        for (i, other) in segments.iter().enumerate() {
+            let to_end = other.p1 - other.p0;
+            let along = dot(to_end, direction);
+            let back = -0.5 * to_end.x.hypot(to_end.y);
+            if i == index || back == 0. {
+                continue;
+            }
+            if (other.p0 == segment.p0 && -along > back) || (other.p1 == segment.p0 && along > back)
+            {
+                start = -1e20;
+            }
+            if (other.p0 == segment.p1 && along > back) || (other.p1 == segment.p1 && -along > back)
+            {
+                end = 1e20;
+            }
+        }
+        (start, end)
+    }
+
     /// Like the shader function with the same name.
     fn stroke_coverage(segments: &[PathCurve], radius: f32, center: Point<f32>) -> f32 {
         const PIXEL_REACH: f32 = 0.7072;
@@ -263,8 +376,9 @@ mod tests {
                 (offset.x.hypot(offset.y), offset, segment)
             })
         };
-        let Some((distance, to_nearest, nearest)) =
-            offsets().min_by(|(a, ..), (b, ..)| a.total_cmp(b))
+        let Some((nearest_index, (mut distance, to_nearest, nearest))) = offsets()
+            .enumerate()
+            .min_by(|(_, (a, ..)), (_, (b, ..))| a.total_cmp(b))
         else {
             return 0.;
         };
@@ -274,26 +388,38 @@ mod tests {
         if distance <= radius - PIXEL_REACH {
             return 1.;
         }
-        let normal = if distance > 0.01 {
-            to_nearest
+        let nearest_length = nearest.b.x.hypot(nearest.b.y);
+        let is_dot = nearest_length == 0.;
+        let nearest_direction = if is_dot {
+            point(0., 1.)
         } else {
-            point(nearest.b.y, -nearest.b.x)
+            nearest.b / nearest_length
         };
-        let length = normal.x.hypot(normal.y);
-        let normal = if length > 0. {
-            normal / length
+        let (start, end) = if radius <= 0.5 {
+            let count = offsets().count();
+            line_ends(&segments[..count], nearest_index, nearest_direction, center)
         } else {
-            point(1., 0.)
+            (-1e20, 1e20)
         };
+        let mut normal = point(nearest_direction.y, -nearest_direction.x);
+        if distance > 0.01 && start <= 0. && end >= 0. {
+            normal = to_nearest / distance;
+        } else {
+            distance = dot(to_nearest, normal);
+            if distance < 0. {
+                normal = normal * -1.;
+            }
+            distance = distance.abs();
+        }
         let mut farthest = distance;
         let (mut opposite, mut farthest_opposite) = (1e20_f32, 0_f32);
         let extent = normal.map(f32::abs);
         let before = |position| pixel_before_edge(position, extent);
         let bits_before = |position| (1_u32 << (before(position) * 30. + 0.5) as u32) - 1;
         let (mut part_count, mut covered) = (0, 0_u32);
+        let mut other_coverage = 0_f32;
         let (mut across, mut across_direction) = (radius + PIXEL_REACH, point(1., 0.));
-        let dot = |a: Point<f32>, b: Point<f32>| a.x * b.x + a.y * b.y;
-        for (distance, offset, segment) in offsets() {
+        for (index, (distance, offset, segment)) in offsets().enumerate() {
             let along_normal = offset.x * normal.x + offset.y * normal.y;
             if distance >= radius + PIXEL_REACH {
                 continue;
@@ -310,7 +436,7 @@ mod tests {
             if distance < across
                 && dot(direction, normal).abs() > 0.866 * length
                 && dot(to_start, direction) > 0.
-                && dot(to_end, direction) < 0.
+                && dot(to_end, direction) <= 0.
             {
                 (across, across_direction) = (distance, direction / length);
             }
@@ -322,6 +448,10 @@ mod tests {
                     let position = dot(crossing, normal);
                     part_count += 1;
                     covered |= bits_before(position + radius) & !bits_before(position - radius);
+                    if index != nearest_index {
+                        other_coverage =
+                            other_coverage.max(pixel_in_strip(position, radius, extent));
+                    }
                 }
             }
         }
@@ -332,18 +462,26 @@ mod tests {
             - gap(distance, farthest)
             - gap(-opposite, distance)
             - gap(-farthest_opposite, -opposite);
+        let cap = radius * if is_dot { 0.886 } else { 0.785 };
+        let end_extent = nearest_direction.map(f32::abs);
+        let length_share =
+            pixel_before_edge(end + cap, end_extent) - pixel_before_edge(start - cap, end_extent);
+        if length_share < 1. {
+            let own_radius = if is_dot { cap } else { radius };
+            let shortened = length_share * pixel_in_strip(distance, own_radius, extent);
+            coverage += shortened - pixel_in_strip(distance, radius, extent);
+            coverage = coverage.max(other_coverage);
+        }
         if part_count > 2 {
             coverage = coverage.max(covered.count_ones() as f32 / 30.);
         }
-        let extent = across_direction.map(f32::abs);
-        let across_coverage =
-            pixel_before_edge(across + radius, extent) - pixel_before_edge(across - radius, extent);
+        let across_coverage = pixel_in_strip(across, radius, across_direction.map(f32::abs));
         coverage + across_coverage * (1. - coverage)
     }
 
     /// The coverage that the shader computes for a pixel, in every tile that has it.
     fn coverages(path: &crate::Path, scale: f32, center: Point<f32>) -> Vec<f32> {
-        let tiles = path.bin(scale);
+        let tiles = path.bin(scale, EVERYWHERE);
         let radius = path.stroke_radius() * scale;
         tiles
             .tiles()
@@ -425,7 +563,12 @@ mod tests {
         for curve in [cubic, quadratic] {
             for scale in [0.1, 1., 16., 128.] {
                 let mut segments = Vec::new();
-                flatten(&curve, scale, &mut segments);
+                flatten(
+                    &curve,
+                    scale,
+                    EVERYWHERE.map(|length| length.0),
+                    &mut segments,
+                );
                 for step in 0..=999 {
                     let t = step as f32 / 999.;
                     let u = 1. - t;
@@ -437,7 +580,10 @@ mod tests {
                         .iter()
                         .map(|segment| segment.distance_squared(exact * scale));
                     let distance = distances.fold(f32::INFINITY, f32::min).sqrt();
-                    assert!(distance < FLATNESS * 1.1, "{distance} away at {scale}x");
+                    assert!(
+                        f64::from(distance) < FLATNESS * 1.1,
+                        "{distance} away at {scale}x"
+                    );
                 }
             }
         }
@@ -599,6 +745,24 @@ mod tests {
     }
 
     #[test]
+    fn splitting_a_line_at_a_crossing_does_not_change_it() {
+        for width in [0.5, 1.] {
+            let drawn = |split: bool| {
+                let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round(width)));
+                path.move_to(at(20., 50.5));
+                path.line_to(at(80., 50.5));
+                path.move_to(at(50.625, 20.));
+                if split {
+                    path.line_to(at(50.625, 50.5));
+                }
+                path.line_to(at(50.625, 80.));
+                coverages(&path.build().unwrap(), 1., point(50.5, 50.5))
+            };
+            assert_eq!(drawn(true), drawn(false));
+        }
+    }
+
+    #[test]
     fn crossings_are_filled() {
         for (dx, dy) in [(1., 0.), (0.8, 0.6)] {
             for width in [0.125, 0.5, 1., 3.] {
@@ -642,12 +806,64 @@ mod tests {
             ctrl2: point(262144., -1048576.),
             to: point(786432., 3145728.),
         };
-        let mut segments = Vec::new();
-        flatten(&curve, 1., &mut segments);
-        let on_curve = point(768., 3.);
-        let distances = segments.iter().map(|s| s.distance_squared(on_curve).sqrt());
-        let distance = distances.fold(f32::INFINITY, f32::min);
-        assert!(distance < 0.5, "{distance}");
+        let visible = Bounds {
+            origin: Point::default(),
+            size: size(1920., 1080.),
+        };
+        for scale in [1., 8., 1000.] {
+            let mut segments = Vec::new();
+            flatten(&curve, scale, visible, &mut segments);
+            assert!(segments.len() < 5000, "{} segments", segments.len());
+            for x in 0..192 {
+                // On the parabola that the curve is.
+                let x = f64::from(x * 10) + 0.3;
+                let y = 4. / 786432. * x * x / f64::from(scale);
+                if y > 1080. {
+                    break;
+                }
+                let position = point(x as f32, y as f32);
+                let distances = segments.iter().map(|s| s.distance_squared(position).sqrt());
+                let distance = distances.fold(f32::INFINITY, f32::min);
+                assert!(distance < 0.2, "{distance} at {position:?}, {scale}x");
+            }
+        }
+    }
+
+    #[test]
+    fn ends_only_cover_a_part_of_a_pixel() {
+        for (dx, dy) in [(1., 0.), (0.8, 0.6), (-0.6, 0.8)] {
+            for (width, length, steps) in [
+                (0.25, 0., 1),
+                (0.5, 0., 1),
+                (0.5, 4.3, 1),
+                (0.5, 4.3, 20),
+                (1., 0., 1),
+                (1., 4.3, 1),
+                (1., 4.3, 20),
+            ] {
+                let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round(width)));
+                let position = |step: i32| {
+                    let along = length * step as f32 / steps as f32;
+                    at(50.7 + dx * along, 50.6 + dy * along)
+                };
+                path.move_to(position(0));
+                // As when a pen hasn't moved since it was put down, or before it is lifted.
+                path.line_to(position(0));
+                for step in 1..=steps {
+                    path.line_to(position(step));
+                }
+                path.line_to(position(steps));
+                let path = path.build().unwrap();
+                let pixels =
+                    (0..256).map(|i| point(42.5 + (i % 16) as f32, 42.5 + (i / 16) as f32));
+                let sum: f32 = pixels.flat_map(|pixel| coverages(&path, 1., pixel)).sum();
+                let area = width * length + std::f32::consts::PI * width * width / 4.;
+                assert!(
+                    (sum - area).abs() < 0.04 + 0.03 * area,
+                    "{sum} instead of {area} for ({dx}, {dy}), {width} wide, {length} long, {steps} steps"
+                );
+            }
+        }
     }
 
     #[test]
@@ -658,7 +874,10 @@ mod tests {
                 path.line_to(at(2. * step as f32, 0.));
             }
         };
-        let tiles = build(draw, round(400.), &[]).build().unwrap().bin(1.);
+        let tiles = build(draw, round(400.), &[])
+            .build()
+            .unwrap()
+            .bin(1., EVERYWHERE);
         let solid = tiles.tiles().iter().filter(|tile| tile.curve_count == 0);
         let area: f32 = solid
             .map(|tile| tile.bottom_right - tile.top_left)
@@ -672,10 +891,10 @@ mod tests {
         let draw = LINES[0].1;
         for width in [0., -1., f32::NAN, f32::INFINITY] {
             let path = build(draw, round(width), &[]).build().unwrap();
-            assert!(path.bin(2.).tiles().is_empty(), "{width} wide");
+            assert!(path.bin(2., EVERYWHERE).tiles().is_empty(), "{width} wide");
         }
         let path = build(draw, round(f32::MAX), &[]).build().unwrap();
-        assert!(path.bin(4.).tiles().is_empty());
+        assert!(path.bin(4., EVERYWHERE).tiles().is_empty());
     }
 
     #[test]

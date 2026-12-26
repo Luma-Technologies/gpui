@@ -1320,6 +1320,12 @@ fn pixel_bits_before_edge(position: f32, normal: vec2<f32>) -> u32 {
     return (1u << u32(pixel_before_edge(position, normal) * 30.0 + 0.5)) - 1u;
 }
 
+// How much of a pixel is within `radius` of a position.
+fn pixel_in_strip(position: f32, radius: f32, normal: vec2<f32>) -> f32 {
+    return pixel_before_edge(position + radius, normal)
+        - pixel_before_edge(position - radius, normal);
+}
+
 // How much of a pixel is between two parts of a stroke, `radius` around these positions.
 fn pixel_in_gap(start: f32, end: f32, radius: f32, normal: vec2<f32>) -> f32 {
     return max(
@@ -1339,6 +1345,38 @@ fn offset_from_segment(segment: PathCurve, center: vec2<f32>) -> vec2<f32> {
     return offset - segment.b * t;
 }
 
+// Where the line ends at a segment, along its `direction` and relative to `center`. If the line
+// continues from an end, that one is out of reach.
+fn line_ends(
+    tile: PathTile,
+    segment_count: u32,
+    index: u32,
+    direction: vec2<f32>,
+    center: vec2<f32>,
+) -> vec2<f32> {
+    let segment = load_path_curve(tile.curve_start + index);
+    var ends = vec2<f32>(dot(segment.p0 - center, direction), dot(segment.p1 - center, direction));
+    for (var i = 0u; i < segment_count; i++) {
+        let other = load_path_curve(tile.curve_start + i);
+        let to_end = other.p1 - other.p0;
+        let along = dot(to_end, direction);
+        // It doesn't continue where it turns back.
+        let back = -0.5 * length(to_end);
+        if (i == index || back == 0.0) {
+            continue;
+        }
+        if ((all(other.p0 == segment.p0) && -along > back)
+            || (all(other.p1 == segment.p0) && along > back)) {
+            ends.x = -1e20;
+        }
+        if ((all(other.p0 == segment.p1) && along > back)
+            || (all(other.p1 == segment.p1) && -along > back)) {
+            ends.y = 1e20;
+        }
+    }
+    return ends;
+}
+
 // How much of a pixel is within `radius` of the tile's segments. The stroke's edges are treated as
 // straight within the pixel, and it covers what is between them. That way, a thin stroke is as dark
 // between pixels as on them, in any direction.
@@ -1352,12 +1390,14 @@ fn offset_from_segment(segment: PathCurve, center: vec2<f32>) -> vec2<f32> {
 // normal, and sets the bits of the 30ths of the pixel that it covers.
 //
 // A segment across the others covers the same share of what they leave as of the whole pixel.
+//
+// Thin lines also end within a pixel, where they only cover a part of it.
 fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
     // The corners of a pixel are 0.7071 away from its center.
     let pixel_reach = 0.7072;
     var nearest = 1e20;
     var to_nearest = vec2<f32>(0.0);
-    var nearest_direction = vec2<f32>(0.0);
+    var nearest_index = 0u;
     var segment_count = 0u;
     for (; segment_count < tile.curve_count; segment_count++) {
         let segment = load_path_curve(tile.curve_start + segment_count);
@@ -1369,10 +1409,10 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
         if (distance_squared < nearest) {
             nearest = distance_squared;
             to_nearest = to_segment;
-            nearest_direction = segment.b;
+            nearest_index = segment_count;
         }
     }
-    let distance = sqrt(nearest);
+    var distance = sqrt(nearest);
     if (distance >= radius + pixel_reach) {
         return 0.0;
     }
@@ -1380,14 +1420,27 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
         return 1.0;
     }
 
-    // On the line itself, only the segment's direction tells where the edges are.
-    let across_nearest = vec2<f32>(nearest_direction.y, -nearest_direction.x);
-    var normal = select(across_nearest, to_nearest, distance > 0.01);
-    let normal_length = length(normal);
-    if (normal_length > 0.0) {
-        normal /= normal_length;
+    var nearest_direction = load_path_curve(tile.curve_start + nearest_index).b;
+    let nearest_length = length(nearest_direction);
+    let is_dot = nearest_length == 0.0;
+    if (is_dot) {
+        nearest_direction = vec2<f32>(0.0, 1.0);
     } else {
-        normal = vec2<f32>(1.0, 0.0);
+        nearest_direction /= nearest_length;
+    }
+    var ends = vec2<f32>(-1e20, 1e20);
+    if (radius <= 0.5) {
+        ends = line_ends(tile, segment_count, nearest_index, nearest_direction, center);
+    }
+
+    var normal = vec2<f32>(nearest_direction.y, -nearest_direction.x);
+    // On the line itself and past its end, only its direction tells where the edges are.
+    if (distance > 0.01 && ends.x <= 0.0 && ends.y >= 0.0) {
+        normal = to_nearest / distance;
+    } else {
+        distance = dot(to_nearest, normal);
+        normal = select(normal, -normal, distance < 0.0);
+        distance = abs(distance);
     }
 
     var farthest = distance;
@@ -1395,6 +1448,7 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
     var farthest_opposite = 0.0;
     let extent = larger_first(abs(normal));
     var part_count = 0u;
+    var other_coverage = 0.0;
     var covered = 0u;
     var across = radius + pixel_reach;
     var across_direction = vec2<f32>(1.0, 0.0);
@@ -1419,10 +1473,10 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
         let to_end = center - segment.p1;
         let direction = to_start - to_end;
         let segment_length = length(direction);
-        // Not where it ends, because the next one may turn there.
+        // Not past its ends, because the next one may turn there.
         if (segment_distance < across
             && abs(dot(direction, normal)) > 0.866 * segment_length
-            && dot(to_start, direction) > 0.0 && dot(to_end, direction) < 0.0) {
+            && dot(to_start, direction) > 0.0 && dot(to_end, direction) <= 0.0) {
             across = segment_distance;
             across_direction = direction / segment_length;
         }
@@ -1439,6 +1493,9 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
                 part_count += 1u;
                 covered |= pixel_bits_before_edge(position + radius, extent)
                     & ~pixel_bits_before_edge(position - radius, extent);
+                if (i != nearest_index) {
+                    other_coverage = max(other_coverage, pixel_in_strip(position, radius, extent));
+                }
             }
         }
     }
@@ -1450,6 +1507,17 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
         - pixel_in_gap(distance, farthest, radius, extent)
         - pixel_in_gap(-opposite, distance, radius, extent)
         - pixel_in_gap(-farthest_opposite, -opposite, radius, extent);
+    // Round ends cover as much as if they were cut off there, and dots as much as a square.
+    let cap = radius * select(0.785, 0.886, is_dot);
+    let end_extent = larger_first(abs(nearest_direction));
+    let length_share = pixel_before_edge(ends.y + cap, end_extent)
+        - pixel_before_edge(ends.x - cap, end_extent);
+    if (length_share < 1.0) {
+        let shortened = length_share
+            * pixel_in_strip(distance, select(radius, cap, is_dot), extent);
+        coverage += shortened - pixel_in_strip(distance, radius, extent);
+        coverage = max(coverage, other_coverage);
+    }
     if (part_count > 2u) {
         // WebGL 2 can't count bits.
         var covered_count = 0.0;
@@ -1459,8 +1527,7 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
         coverage = max(coverage, covered_count / 30.0);
     }
     let across_extent = larger_first(abs(across_direction));
-    let across_coverage = pixel_before_edge(across + radius, across_extent)
-        - pixel_before_edge(across - radius, across_extent);
+    let across_coverage = pixel_in_strip(across, radius, across_extent);
     return coverage + across_coverage * (1.0 - coverage);
 }
 

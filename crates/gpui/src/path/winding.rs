@@ -149,13 +149,21 @@ pub(super) fn bin_fill(curves: &[PathCurve], even_odd: bool, scale: f32) -> Path
 }
 
 /// Bins a stroke that covers everything within `radius` of `line`, in logical pixels.
-pub(super) fn bin_stroke(line: &[CenterCurve], radius: f32, scale: f32) -> PathTiles {
+pub(super) fn bin_stroke(
+    line: &[CenterCurve],
+    radius: f32,
+    scale: f32,
+    visible: Bounds<ScaledPixels>,
+) -> PathTiles {
     let shape = Shape::Stroke {
         radius: radius * scale,
     };
+    let visible = visible
+        .dilate(ScaledPixels(shape.margin()))
+        .map(|length| length.0);
     bin(shape, scale, |input| {
         for curve in line {
-            stroke::flatten(curve, scale, input);
+            stroke::flatten(curve, scale, visible, input);
         }
     })
 }
@@ -861,7 +869,7 @@ mod tests {
     use super::*;
     use crate::{
         ContentMask, PaintedPath, Path, PathBuilder, Pixels, Scene, black,
-        path::{Outline, PathShape},
+        path::{EVERYWHERE, Outline, PathShape},
         px, size,
     };
     use gpui_util::collections::FxHashMap;
@@ -871,7 +879,7 @@ mod tests {
     #[test]
     fn rectangle_is_nine_tiles() {
         let path = square(100., 40., 900., 600.);
-        assert_eq!(path.bin(1.25).tiles().len(), 9);
+        assert_eq!(path.bin(1.25, EVERYWHERE).tiles().len(), 9);
     }
 
     /// A path far larger than the window is binned coarsely, and painting it
@@ -879,7 +887,7 @@ mod tests {
     #[test]
     fn huge_path_paints_only_visible_tiles() {
         let path = square(-20000., -20000., 20000., 20000.);
-        let tile_count = path.bin(1.5).tiles().len();
+        let tile_count = path.bin(1.5, EVERYWHERE).tiles().len();
         assert!(tile_count < 10_000, "{tile_count} tiles");
 
         let mask = Bounds {
@@ -903,11 +911,11 @@ mod tests {
     fn overflowing_paths_are_skipped() {
         let radius = f32::MAX / 4.0;
         let path = square(-radius, -radius, radius, radius);
-        assert!(!path.bin(1.0).tiles().is_empty());
-        assert!(path.bin(4.0).tiles().is_empty());
+        assert!(!path.bin(1.0, EVERYWHERE).tiles().is_empty());
+        assert!(path.bin(4.0, EVERYWHERE).tiles().is_empty());
         let radius = f32::MAX * 0.75;
         let path = square(-radius, -radius, radius, radius);
-        assert!(path.bin(1.0).tiles().is_empty());
+        assert!(path.bin(1.0, EVERYWHERE).tiles().is_empty());
     }
 
     /// A non-finite point fails the whole path. Dropping only its segments

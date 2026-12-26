@@ -1449,7 +1449,7 @@ impl PaintedPath {
         color: Background,
     ) -> Self {
         let content_mask = content_mask.scale(scale_factor);
-        let mut tiles = path.bin(scale_factor);
+        let mut tiles = path.bin(scale_factor, content_mask.bounds);
         tiles.retain_visible(content_mask.bounds);
         let paint = PathPaint {
             bounds: tiles.bounds(),

@@ -298,6 +298,37 @@ fn many_parts_of_a_round_stroke_share_a_pixel() -> Result<()> {
     Ok(())
 }
 
+/// As in a dashed line. If its ends covered whole pixels, they would look like dots.
+#[test]
+fn thin_round_strokes_end_within_pixels() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    // The second one goes on after a corner.
+    for points in [
+        &[(8., 20.5), (20.25, 20.5)][..],
+        &[(8., 40.5), (20.5, 40.5), (20.5, 50.)],
+        &[(40.5, 20.5), (40.5, 20.5)],
+    ] {
+        scene.insert_primitive(round_stroke(0.5, points, gpui::black())?);
+    }
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    for (x, y, level) in [
+        (19, 20, 128),
+        (20, 20, 198),
+        (21, 20, 255),
+        (19, 40, 128),
+        (20, 40, 128),
+        (20, 41, 128),
+        (40, 20, 205),
+        (41, 20, 255),
+    ] {
+        assert_pixel(&image, x, y, [level, level, level, 255]);
+    }
+    Ok(())
+}
+
 /// Where a line crosses itself, both parts cover a share of the pixels.
 #[test]
 fn crossings_of_a_round_stroke_are_filled() -> Result<()> {
