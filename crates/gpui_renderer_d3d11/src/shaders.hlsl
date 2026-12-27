@@ -1473,19 +1473,18 @@ float stroke_coverage(PathTile tile, float radius, float2 center) {
     }
     [branch]
     if (radius < 0.25) {
-        // Where thinner lines cross each other, they overlap in areas so small that 8 rows can miss
-        // them. In dense hatching, that repeats from pixel to pixel, and shows as a pattern. So, we also
-        // count on rows halfway between those. That's faster than having all of them at once, which
-        // takes more registers than GPUs have.
-        uint count = radius < 0.1 ? 2u : 1u;
+        // Where hairlines cross each other, they overlap in areas so small that 8 rows can miss them. In
+        // dense hatching, that repeats from pixel to pixel, and shows as a pattern. So, we also count on
+        // rows halfway between those. That's faster than having all of them at once, which takes more
+        // registers than GPUs have.
         float coverage = 0.0;
         [loop]
-        for (uint i = 0u; i < count; i++) {
-            float row_shift = count == 1u ? 0.0 : (float(i) - 0.5) / 16.0;
+        for (uint i = 0u; i < 2u; i++) {
+            float row_shift = (float(i) - 0.5) / 16.0;
             coverage += hairline_coverage(
                 tile, first, last, radius, reach, center, is_flat, row_shift);
         }
-        return coverage / float(count);
+        return coverage / 2.0;
     }
     return thin_stroke_coverage(tile, first, last, radius, reach, center, is_flat);
 }

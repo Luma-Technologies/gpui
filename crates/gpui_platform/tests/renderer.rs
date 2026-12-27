@@ -644,6 +644,25 @@ fn hatching_with_hairlines_is_even() -> Result<()> {
     Ok(())
 }
 
+/// Two families of lines with these slopes and spacings, scaled around the center of 64 x 64 pixels.
+fn cross_hatching(families: [(f32, f32); 2], scale: f32) -> Vec<Segment> {
+    let mut segments = vec![];
+    for (slope, spacing) in families {
+        let (y, x) = f32::atan(slope).sin_cos();
+        for line in 0..(28. / spacing) as usize {
+            let across = (line as f32 + 0.5) * spacing - 14.;
+            let at = |along: f32| {
+                (
+                    32.5 + scale * (along * x - across * y),
+                    32.5 + scale * (along * y + across * x),
+                )
+            };
+            segments.push([at(-14.), at(14.)]);
+        }
+    }
+    segments
+}
+
 /// Two families of hairlines across each other, which can cover a pixel completely, about half of it,
 /// or nearly none of it twice.
 #[test]
@@ -661,18 +680,7 @@ fn cross_hatching_with_hairlines_is_even() -> Result<()> {
         (0.25, [(0.5, 0.5), (-3., 0.4)]),
         (0.45, [(0., 0.5625), (f32::INFINITY, 0.5625)]),
     ] {
-        let mut segments = vec![];
-        for (slope, spacing) in families {
-            let (y, x) = f32::atan(slope).sin_cos();
-            for line in 0..(28. / spacing) as usize {
-                let across = (line as f32 + 0.5) * spacing - 14.;
-                let (middle_x, middle_y) = (32.5 - y * across, 32.5 + x * across);
-                segments.push([
-                    (middle_x - 14. * x, middle_y - 14. * y),
-                    (middle_x + 14. * x, middle_y + 14. * y),
-                ]);
-            }
-        }
+        let segments = cross_hatching(families, 1.);
         let mut path = round_stroke_path(width);
         for [from, to] in &segments {
             path.move_to(point(px(from.0), px(from.1)));
@@ -690,6 +698,39 @@ fn cross_hatching_with_hairlines_is_even() -> Result<()> {
                 (actual - expected).abs() < 0.07,
                 "({x}, {y}) is {actual} covered instead of {expected}: \
                 {width} wide, with slopes and spacings of {families:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The GPU measures lines of different widths in different ways, which mustn't show while zooming.
+#[test]
+fn hatching_does_not_change_abruptly_while_zooming() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    for (width, families) in [
+        (0.2, [(-8.887, 0.25), (0.1125, 0.5)]),
+        (0.5, [(-8.887, 0.75), (0.1125, 1.25)]),
+        (4., [(-8.887, 9.), (0.1125, 7.)]),
+    ] {
+        let mut draw = |scale: f32| -> Result<_> {
+            let mut path = round_stroke_path(width * scale);
+            for [from, to] in cross_hatching(families, scale) {
+                path.move_to(point(px(from.0), px(from.1)));
+                path.line_to(point(px(to.0), px(to.1)));
+            }
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+            scene.insert_primitive(painted_path(path, gpui::black())?);
+            scene.finish();
+            renderer.render_scene_to_image(&scene, device_size(64, 64))
+        };
+        let (before, after) = (draw(0.99999)?, draw(1.00001)?);
+        for (x, y) in (26..40).flat_map(|y| (26..40).map(move |x| (x, y))) {
+            let [before, after] = [&before, &after].map(|image| rgba_pixel(image, x, y)[0]);
+            assert!(
+                before.abs_diff(after) < 15,
+                "({x}, {y}) goes from {before} to {after} where lines are {width} wide"
             );
         }
     }

@@ -1654,18 +1654,17 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
         return wide_stroke_coverage(tile, first, last, radius, reach, center, is_flat);
     }
     if (radius < 0.25) {
-        // Where thinner lines cross each other, they overlap in areas so small that 8 rows can miss
-        // them. In dense hatching, that repeats from pixel to pixel, and shows as a pattern. So, we also
-        // count on rows halfway between those. That's faster than having all of them at once, which
-        // takes more registers than GPUs have.
-        let count = select(1u, 2u, radius < 0.1);
+        // Where hairlines cross each other, they overlap in areas so small that 8 rows can miss them. In
+        // dense hatching, that repeats from pixel to pixel, and shows as a pattern. So, we also count on
+        // rows halfway between those. That's faster than having all of them at once, which takes more
+        // registers than GPUs have.
         var coverage = 0.0;
-        for (var i = 0u; i < count; i++) {
-            let row_shift = select((f32(i) - 0.5) / 16.0, 0.0, count == 1u);
+        for (var i = 0u; i < 2u; i++) {
+            let row_shift = (f32(i) - 0.5) / 16.0;
             coverage += hairline_coverage(
                 tile, first, last, radius, reach, center, is_flat, row_shift);
         }
-        return coverage / f32(count);
+        return coverage / 2.0;
     }
     return thin_stroke_coverage(tile, first, last, radius, reach, center, is_flat);
 }
