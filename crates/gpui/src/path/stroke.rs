@@ -286,7 +286,7 @@ const MAX_DEPTH: u32 = 64;
 
 /// How far outside of the visible area segments can end. With ends that are much farther away, the
 /// GPU could not tell neighboring pixels apart, because it calculates in `f32`.
-const NEARBY: f64 = 4096.;
+pub(super) const NEARBY: f64 = 4096.;
 
 impl From<[Point<f64>; 2]> for PathCurve {
     fn from(ends: [Point<f64>; 2]) -> Self {

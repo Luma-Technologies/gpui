@@ -161,6 +161,18 @@ impl Shape {
         matches!(self, Shape::Stroke { .. }) && curve.sign == 0.
     }
 
+    /// The corners of the box around what a curve covers. They are never calculated from ones farther
+    /// away, because that would be imprecise in wide strokes.
+    #[inline(always)]
+    fn covered_box(self, curve: &PathCurve) -> (Point<f32>, Point<f32>) {
+        if self.has_quad(curve) {
+            return curve.quad_box();
+        }
+        let (min, max) = curve.monotone_box();
+        let radius = point(self.radius(), self.radius());
+        (min - radius, max + radius)
+    }
+
     /// How far outside of the shape the centers of partly covered pixels can be.
     fn pixel_margin(self) -> f32 {
         match self {
@@ -255,7 +267,7 @@ fn bin(
         binner.fill_cells();
         let (tiles, curves) = binner.merge_cells(&grid, shape);
         PathTiles {
-            bounds: device_bounds(min, max).dilate(ScaledPixels(shape.radius())),
+            bounds: device_bounds(min, max),
             is_shaped: matches!(shape, Shape::Stroke { .. })
                 && curves.iter().any(PathCurve::is_shaped),
             tiles,
@@ -381,29 +393,24 @@ struct Span {
 }
 
 impl Binner {
-    /// The corners of the curves' bounds, and their length along both axes. What the shape covers is
-    /// within its radius of them.
+    /// The corners of the box around what the curves cover, and their length along both axes.
     fn extent(&self, shape: Shape) -> (Point<f32>, Point<f32>, f32) {
         let mut min = point(f32::INFINITY, f32::INFINITY);
         let mut max = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
         let mut length = 0.0;
         for curve in &self.input {
-            if shape.has_quad(curve) {
-                let radius = shape.radius();
-                let (top_left, bottom_right) = curve.quad_box();
-                min.x = min.x.fast_min(top_left.x + radius);
-                min.y = min.y.fast_min(top_left.y + radius);
-                max.x = max.x.fast_max(bottom_right.x - radius);
-                max.y = max.y.fast_max(bottom_right.y - radius);
-                length += bottom_right.x - top_left.x + bottom_right.y - top_left.y;
-                continue;
-            }
+            let (top_left, bottom_right) = shape.covered_box(curve);
+            min.x = min.x.fast_min(top_left.x);
+            min.y = min.y.fast_min(top_left.y);
+            max.x = max.x.fast_max(bottom_right.x);
+            max.y = max.y.fast_max(bottom_right.y);
             // The extents of a monotone curve can be computed from its endpoints.
-            min.x = min.x.fast_min(curve.min_x());
-            max.x = max.x.fast_max(curve.max_x());
-            min.y = min.y.fast_min(curve.p0.y);
-            max.y = max.y.fast_max(curve.p1.y);
-            length += curve.max_x() - curve.min_x() + curve.p1.y - curve.p0.y;
+            let (top_left, bottom_right) = if shape.has_quad(curve) {
+                (top_left, bottom_right)
+            } else {
+                curve.monotone_box()
+            };
+            length += bottom_right.x - top_left.x + bottom_right.y - top_left.y;
         }
         (min, max, length)
     }
@@ -698,7 +705,7 @@ impl Grid {
         length: f32,
         shape: Shape,
     ) -> Option<Self> {
-        let margin = shape.margin();
+        let margin = shape.pixel_margin();
         let mut left = (min.x - margin).floor();
         let mut top = (min.y - margin).floor();
         let mut end = point(max.x + margin, max.y + margin);
@@ -805,20 +812,11 @@ impl Cell {
         let mut min = point(f32::INFINITY, f32::INFINITY);
         let mut max = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
         for segment in segments {
-            let (top_left, bottom_right, radius) = if shape.has_quad(segment) {
-                let (top_left, bottom_right) = segment.quad_box();
-                (top_left, bottom_right, 0.)
-            } else {
-                (
-                    point(segment.min_x(), segment.p0.y),
-                    point(segment.max_x(), segment.p1.y),
-                    shape.radius(),
-                )
-            };
-            min.x = min.x.fast_min(top_left.x - radius);
-            max.x = max.x.fast_max(bottom_right.x + radius);
-            min.y = min.y.fast_min(top_left.y - radius);
-            max.y = max.y.fast_max(bottom_right.y + radius);
+            let (top_left, bottom_right) = shape.covered_box(segment);
+            min.x = min.x.fast_min(top_left.x);
+            max.x = max.x.fast_max(bottom_right.x);
+            min.y = min.y.fast_min(top_left.y);
+            max.y = max.y.fast_max(bottom_right.y);
         }
         let margin = shape.pixel_margin();
         let left = (min.x - margin).fast_max(self.left);
@@ -958,6 +956,15 @@ impl PathCurve {
 
     fn quad_corners(&self) -> [Point<f32>; 4] {
         [self.p0, self.p0 + self.a, self.p1, self.p0 + self.b]
+    }
+
+    /// The corners of the box around a curve that isn't a quadrilateral.
+    #[inline(always)]
+    fn monotone_box(&self) -> (Point<f32>, Point<f32>) {
+        (
+            point(self.min_x(), self.p0.y),
+            point(self.max_x(), self.p1.y),
+        )
     }
 
     /// The corners of the box around a quadrilateral.

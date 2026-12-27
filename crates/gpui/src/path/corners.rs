@@ -11,7 +11,11 @@
 //! Hairlines have ends that are much smaller than a pixel. There, only the area counts, so we make the
 //! line longer or shorter instead.
 
-use super::{CenterCurve, Contour, StrokeOptions, stroke::Flattener, winding::DIAGONAL_MARGIN};
+use super::{
+    CenterCurve, Contour, StrokeOptions,
+    stroke::{Flattener, NEARBY},
+    winding::DIAGONAL_MARGIN,
+};
 use crate::{Bounds, PathCurve, Point, point};
 use lyon_path::{LineCap, LineJoin, geom::Box2D};
 use std::f64::consts::{FRAC_PI_2, PI};
@@ -174,6 +178,15 @@ impl Corner {
         Self {
             between: Between::Arc,
             ..self
+        }
+    }
+
+    /// How far out it goes, for a radius of one.
+    fn reach(&self) -> f64 {
+        match self.between {
+            Between::Arc | Between::Straight => 1.,
+            Between::Point(tip) => length(tip),
+            Between::Clipped([from, to]) => length(from).max(length(to)),
         }
     }
 
@@ -649,6 +662,11 @@ impl<'a> Shaper<'a> {
         if (corner.excess() * self.radius * self.radius).abs() < NEGLIGIBLE_AREA {
             return Point::default();
         }
+        if corner.reach() * self.radius > 1. {
+            // It goes on for several pixels, getting thinner and thinner.
+            self.add_corner(&corner, before.to, false);
+            return Point::default();
+        }
         let offset = corner.outward * longer(corner.excess());
         if corner.excess() > 0. {
             self.add_segment(before.to, before.to + offset, None);
@@ -744,8 +762,47 @@ impl<'a> Shaper<'a> {
         let corners_box = box_around(&corners);
         // Shaders ignore edges without a length. If that's all of them, they would fill the pixel.
         let is_tiny = corners_box.width().max(corners_box.height()) < 4. * MIN_EDGE_LENGTH;
-        if !self.is_covered && !is_tiny && self.is_visible(&corners_box) {
+        if self.is_covered || is_tiny || !self.is_visible(&corners_box) {
+            return;
+        }
+        let nearby = self.visible_box.inflate(NEARBY, NEARBY);
+        if nearby.contains_box(&corners_box) {
             self.pieces.push(PathCurve::quad(corners));
+            return;
+        }
+
+        // Clips it, because `f32` isn't precise enough for corners that are very far away.
+        let mut polygon = corners.to_vec();
+        for (normal, limit) in [
+            (point(1., 0.), nearby.max.x),
+            (point(-1., 0.), -nearby.min.x),
+            (point(0., 1.), nearby.max.y),
+            (point(0., -1.), -nearby.min.y),
+        ] {
+            let beyond = |p: Point<f64>| dot(p, normal) - limit;
+            let count = polygon.len();
+            polygon = (0..count)
+                .flat_map(|index| {
+                    let (from, to) = (polygon[index], polygon[(index + 1) % count]);
+                    let (start, end) = (beyond(from), beyond(to));
+                    let crosses = start.min(end) < 0. && start.max(end) > 0.;
+                    let crossing = crosses.then(|| from + (to - from) * (start / (start - end)));
+                    [(start <= 0.).then_some(from), crossing]
+                })
+                .flatten()
+                .collect();
+        }
+        // These overlap, so that there is no gap between them.
+        for index in 3..polygon.len() {
+            self.pieces.push(PathCurve::quad([
+                polygon[0],
+                polygon[index - 2],
+                polygon[index - 1],
+                polygon[index],
+            ]));
+        }
+        if let &[a, b, c] = &polygon[..] {
+            self.pieces.push(PathCurve::quad([a, b, c, c]));
         }
     }
 
@@ -802,6 +859,34 @@ impl<'a> Shaper<'a> {
     }
 }
 
+fn cubic_at([from, ctrl1, ctrl2, to]: &[Point<f64>; 4], t: f64) -> Point<f64> {
+    let u = 1. - t;
+    *from * (u * u * u) + *ctrl1 * (3. * u * u * t) + *ctrl2 * (3. * u * t * t) + *to * (t * t * t)
+}
+
+/// The derivative of a cubic curve, without its factor of 3.
+fn cubic_speed([from, ctrl1, ctrl2, to]: &[Point<f64>; 4], t: f64) -> Point<f64> {
+    let u = 1. - t;
+    (*ctrl1 - *from) * (u * u) + (*ctrl2 - *ctrl1) * (2. * u * t) + (*to - *ctrl2) * (t * t)
+}
+
+/// Whether a curve could turn within less than `radius` somewhere. Is only wrong if it doesn't.
+fn is_tighter_than([from, ctrl1, ctrl2, to]: &[Point<f64>; 4], radius: f64) -> bool {
+    let steps = [*ctrl1 - *from, *ctrl2 - *ctrl1, *to - *ctrl2];
+    let bends = [steps[1] - steps[0], steps[2] - steps[1]];
+    let most_bend = length(bends[0]).max(length(bends[1]));
+    if most_bend == 0. {
+        return false;
+    }
+    let Some(along) = direction(*to - *from) else {
+        return true;
+    };
+    // The curvature is at most the second derivative divided by the square of the first.
+    let slowest = steps.map(|step| dot(step, along));
+    let slowest = slowest.into_iter().fold(f64::INFINITY, f64::min);
+    slowest <= 0. || 6. * most_bend * radius >= 9. * slowest * slowest
+}
+
 /// The corners of the box around what the stroke covers.
 pub(super) fn covered_bounds(
     line: &[CenterCurve],
@@ -854,6 +939,21 @@ pub(super) fn covered_bounds(
                 add(p - offset);
                 add(p + offset);
             });
+            let is_straight = matches!(curve, CenterCurve::Line { .. });
+            if !is_straight && is_tighter_than(&cubic, radius) {
+                // The edge on the inside turns back wherever the curve is as tight as the stroke is
+                // wide, which can be farther out than its ends.
+                const STEPS: usize = 64;
+                for step in 1..STEPS {
+                    let t = step as f64 / STEPS as f64;
+                    let [position, speed] = [cubic_at(&cubic, t), cubic_speed(&cubic, t)];
+                    if let Some(direction) = direction(speed) {
+                        let across = point(-direction.y, direction.x) * radius;
+                        add(position + across);
+                        add(position - across);
+                    }
+                }
+            }
         }
 
         let mut add_corner = |position: Point<f64>, corner: Corner| {
@@ -1075,14 +1175,10 @@ mod tests {
         };
         let position = position.map(f64::from);
         line.iter().any(|curve| {
-            let [from, ctrl1, ctrl2, to] = curve.as_cubic();
+            let cubic = curve.as_cubic();
             let points = (0..=STEPS).map(|step| {
                 let t = step as f64 / STEPS as f64;
-                let u = 1. - t;
-                from * (u * u * u)
-                    + ctrl1 * (3. * u * u * t)
-                    + ctrl2 * (3. * u * t * t)
-                    + to * (t * t * t)
+                cubic_at(&cubic, t)
             });
             let points: Vec<_> = points.collect();
             points.windows(2).any(|ends| {
@@ -1345,6 +1441,81 @@ mod tests {
                     pieces.len()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn huge_strokes_end_where_they_should() {
+        let line: Draw = |path| {
+            path.move_to(point(px(20.), px(20.)));
+            path.line_to(point(px(20.), px(40.)));
+        };
+        let bend: Draw = |path| {
+            path.move_to(point(px(20.), px(20.)));
+            path.line_to(point(px(40.), px(20.)));
+            path.line_to(point(px(40.), px(40.)));
+        };
+        let diagonal: Draw = |path| {
+            path.move_to(point(px(20.2), px(20.)));
+            path.line_to(point(px(40.2), px(40.)));
+        };
+        let is_in_line = |_: f32, y: f32| (20. ..40.).contains(&y);
+        let is_in_diagonal = |x: f32, y: f32| (40.2..80.2).contains(&(x + y));
+        // The bevel is far away, and so is everything between it and the corner.
+        let is_in_bend = |x: f32, y: f32| {
+            (20. ..40.).contains(&x) || (20. ..40.).contains(&y) || x > 40. && y < 20.
+        };
+        let shapes: [(&str, Draw, fn(f32, f32) -> bool); 3] = [
+            ("line", line, is_in_line),
+            ("diagonal", diagonal, is_in_diagonal),
+            ("bend", bend, is_in_bend),
+        ];
+        for line_width in [1e3, 1e5, 1e7, 1e9, 1e12] {
+            for (name, draw, is_inside) in shapes {
+                let options = StrokeOptions {
+                    line_width,
+                    line_join: LineJoin::Bevel,
+                    ..Default::default()
+                };
+                let path = build(draw, options, &[]).build().unwrap();
+                let visible = Bounds::new(point(0., 0.), crate::size(64., 64.));
+                let tiles = path.bin(1., visible.map(ScaledPixels));
+                for (x, y) in (0..64 * 64).map(|index| (index % 64, index / 64)) {
+                    let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+                    assert_eq!(
+                        covers(&tiles, line_width / 2., point(x, y)),
+                        is_inside(x, y),
+                        "{name}, {line_width} wide: ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_fit_around_tight_curves() {
+        let options = StrokeOptions {
+            line_width: 40.,
+            ..Default::default()
+        };
+        // Halfway, its cross section reaches farther than its ends do.
+        let curve: Draw = |path| {
+            path.move_to(point(px(20.), px(20.)));
+            path.cubic_bezier_to(
+                point(px(30.), px(30.)),
+                point(px(29.), px(20.)),
+                point(px(21.), px(30.)),
+            );
+        };
+        let path = build(curve, options, &[]).build().unwrap();
+        let bounds = path.bin(1., EVERYWHERE).bounds();
+        for (actual, expected) in [
+            (bounds.left(), 5.06),
+            (bounds.right(), 44.94),
+            (bounds.top(), 0.),
+            (bounds.bottom(), 50.),
+        ] {
+            assert!((actual.0 - expected).abs() < 0.1_f32, "{bounds:?}");
         }
     }
 }

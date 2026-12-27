@@ -903,6 +903,34 @@ fn strokes_much_smaller_than_a_pixel_are_faint() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn long_tips_of_hairlines_get_thinner() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: 0.28,
+        miter_limit: 64.,
+        ..Default::default()
+    }));
+    path.move_to(point(px(10.), px(20.1)));
+    path.line_to(point(px(30.), px(20.5)));
+    path.line_to(point(px(10.), px(20.9)));
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    scene.insert_primitive(painted_path(path, gpui::black())?);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    // It starts 0.28 high, and ends after 7 pixels.
+    for x in 30..40 {
+        let expected = 0.28 * ((37. - (x as f32 + 0.5)) / 7.).max(0.);
+        let actual = 1. - f32::from(rgba_pixel(&image, x, 20)[0]) / 255.;
+        assert!(
+            (actual - expected).abs() < 0.03,
+            "{x}: {actual} instead of {expected}"
+        );
+    }
+    Ok(())
+}
+
 /// The slope and the spacing of these hairlines are the same as those of the rows that the GPU
 /// divides pixels into, so all of them can be between rows, or all on one. The line across them is
 /// what makes it use rows in that direction.
