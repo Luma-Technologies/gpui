@@ -1289,8 +1289,7 @@ void rows_near(ThinSegment segment, float radius, float4 rows, float row_slope,
 }
 
 // The positions on four rows that are within `radius` of a segment.
-uint4 positions_near(ThinSegment segment, float radius, uint row_group, float row_slope) {
-    float4 rows = row_middles(row_group, row_slope);
+uint4 positions_near(ThinSegment segment, float radius, float4 rows, float row_slope) {
     float4 entry;
     float4 exit;
     rows_near(segment, radius, rows, row_slope, entry, exit);
@@ -1307,10 +1306,11 @@ struct HairlineRows {
     float missing;
 };
 
-void add_hairline(inout HairlineRows hairlines, ThinSegment segment, float radius) {
+void add_hairline(inout HairlineRows hairlines, ThinSegment segment, float radius,
+                  float row_shift) {
     [unroll]
     for (uint row_group = 0u; row_group < 2u; row_group++) {
-        float4 rows = row_middles(row_group, HAIRLINE_ROW_SLOPE);
+        float4 rows = row_middles(row_group, HAIRLINE_ROW_SLOPE) + row_shift;
         float4 entry;
         float4 exit;
         rows_near(segment, radius, rows, HAIRLINE_ROW_SLOPE, entry, exit);
@@ -1362,7 +1362,8 @@ float thin_stroke_coverage(
         }
         [unroll]
         for (uint row_group = 0u; row_group < 4u; row_group++) {
-            covered[row_group] |= positions_near(thin, radius, row_group, ROW_SLOPE);
+            float4 rows = row_middles(row_group, ROW_SLOPE);
+            covered[row_group] |= positions_near(thin, radius, rows, ROW_SLOPE);
         }
     }
     return (count_positions(covered[0], covered[1]) + count_positions(covered[2], covered[3]))
@@ -1374,6 +1375,7 @@ float thin_stroke_coverage(
 //
 // So, we count what those cover on columns instead. The rows only tell which share of it isn't
 // covered by the other lines, too.
+// `row_shift` moves the rows down.
 float hairline_coverage(
     PathTile tile,
     uint first,
@@ -1381,7 +1383,8 @@ float hairline_coverage(
     float radius,
     float reach,
     float2 center,
-    bool is_flat
+    bool is_flat,
+    float row_shift
 ) {
     HairlineRows on_rows = { { uint4(0u, 0u, 0u, 0u), uint4(0u, 0u, 0u, 0u) }, 0.0, 0.0 };
     HairlineRows on_columns = { { uint4(0u, 0u, 0u, 0u), uint4(0u, 0u, 0u, 0u) }, 0.0, 0.0 };
@@ -1403,11 +1406,12 @@ float hairline_coverage(
             has_parallel = true;
             [unroll]
             for (uint row_group = 0u; row_group < 2u; row_group++) {
-                parallel[row_group] |= positions_near(thin, radius, row_group, HAIRLINE_ROW_SLOPE);
+                float4 rows = row_middles(row_group, HAIRLINE_ROW_SLOPE) + row_shift;
+                parallel[row_group] |= positions_near(thin, radius, rows, HAIRLINE_ROW_SLOPE);
             }
-            add_hairline(on_columns, transposed(thin), radius);
+            add_hairline(on_columns, transposed(thin), radius, row_shift);
         } else {
-            add_hairline(on_rows, thin, radius);
+            add_hairline(on_rows, thin, radius, row_shift);
         }
     }
     float coverage = hairline_share(on_rows);
@@ -1469,7 +1473,19 @@ float stroke_coverage(PathTile tile, float radius, float2 center) {
     }
     [branch]
     if (radius < 0.25) {
-        return hairline_coverage(tile, first, last, radius, reach, center, is_flat);
+        // Where thinner lines cross each other, they overlap in areas so small that 8 rows can miss
+        // them. In dense hatching, that repeats from pixel to pixel, and shows as a pattern. So, we also
+        // count on rows halfway between those. That's faster than having all of them at once, which
+        // takes more registers than GPUs have.
+        uint count = radius < 0.1 ? 2u : 1u;
+        float coverage = 0.0;
+        [loop]
+        for (uint i = 0u; i < count; i++) {
+            float row_shift = count == 1u ? 0.0 : (float(i) - 0.5) / 16.0;
+            coverage += hairline_coverage(
+                tile, first, last, radius, reach, center, is_flat, row_shift);
+        }
+        return coverage / float(count);
     }
     return thin_stroke_coverage(tile, first, last, radius, reach, center, is_flat);
 }
