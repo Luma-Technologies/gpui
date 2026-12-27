@@ -644,6 +644,56 @@ fn hatching_with_hairlines_is_even() -> Result<()> {
     Ok(())
 }
 
+/// Two families of hairlines across each other, which can cover a pixel completely, about half of it,
+/// or nearly none of it twice.
+#[test]
+fn cross_hatching_with_hairlines_is_even() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    for (width, families) in [
+        // The first of these cover everything on their own.
+        (0.07, [(16., 0.0625), (1. / 16., 0.125)]),
+        (0.12, [(1. / 16., 0.25), (-16., 0.25)]),
+        (0.12, [(0.3, 0.1875), (-2.5, 0.3125)]),
+        (0.07, [(0.4, 0.13), (0.4, 0.13)]),
+        (0.07, [(1., 0.2), (-1., 0.15)]),
+        (0.25, [(0.5, 0.5), (-3., 0.4)]),
+        (0.45, [(0., 0.5625), (f32::INFINITY, 0.5625)]),
+    ] {
+        let mut segments = vec![];
+        for (slope, spacing) in families {
+            let (y, x) = f32::atan(slope).sin_cos();
+            for line in 0..(28. / spacing) as usize {
+                let across = (line as f32 + 0.5) * spacing - 14.;
+                let (middle_x, middle_y) = (32.5 - y * across, 32.5 + x * across);
+                segments.push([
+                    (middle_x - 14. * x, middle_y - 14. * y),
+                    (middle_x + 14. * x, middle_y + 14. * y),
+                ]);
+            }
+        }
+        let mut path = round_stroke_path(width);
+        for [from, to] in &segments {
+            path.move_to(point(px(from.0), px(from.1)));
+            path.line_to(point(px(to.0), px(to.1)));
+        }
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+        scene.insert_primitive(painted_path(path, gpui::black())?);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        for (x, y) in (26..40).flat_map(|y| (26..40).map(move |x| (x, y))) {
+            let expected = stroke_share(&segments, width / 2., x, y);
+            let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
+            assert!(
+                (actual - expected).abs() < 0.07,
+                "({x}, {y}) is {actual} covered instead of {expected}: \
+                {width} wide, with slopes and spacings of {families:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The nearest edge decides in which direction the GPU divides a pixel into rows. The other one is
 /// about parallel to them here, which is where they are the least precise.
 #[test]
