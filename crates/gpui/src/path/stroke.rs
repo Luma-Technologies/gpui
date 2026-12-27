@@ -9,7 +9,11 @@
 //! The segments are binned into tiles like the curves of a fill; see [`winding`](super::winding).
 
 pub(super) use super::corners::Shaper;
-use super::{CenterCurve, Contour, StrokeOptions, corners, winding::DIAGONAL_MARGIN};
+use super::{
+    CenterCurve, Contour, StrokeOptions,
+    corners::{self, is_same},
+    winding::DIAGONAL_MARGIN,
+};
 use crate::{Bounds, PathCurve, Point, point};
 use lyon_path::geom::{Box2D, CubicBezierSegment, QuadraticBezierSegment};
 
@@ -393,6 +397,13 @@ impl<'a, S: From<[Point<f64>; 2]>> Flattener<'a, S> {
             return;
         }
 
+        // A single segment from a point to itself has no direction. On a curve that isn't a point, one of
+        // the two points in between is always elsewhere.
+        let count = if end_radius.is_some() && is_same(from, to) {
+            count.max(3.)
+        } else {
+            count
+        };
         let count = (count as usize).min(MAX_EVEN_SEGMENTS).min(self.remaining);
         let cubed = to - from + (ctrl1 - ctrl2) * 3.;
         let squared = bends[0] * 3.;

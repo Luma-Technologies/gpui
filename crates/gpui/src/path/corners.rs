@@ -52,7 +52,11 @@ fn direction(v: Point<f64>) -> Option<Point<f64>> {
     (length > 0.).then(|| v * (1. / length))
 }
 
-fn is_same(a: Point<f64>, b: Point<f64>) -> bool {
+fn box_around(points: &[Point<f64>]) -> Box2D<f64> {
+    Box2D::from_points(points.iter().map(|p| lyon_path::geom::point(p.x, p.y)))
+}
+
+pub(super) fn is_same(a: Point<f64>, b: Point<f64>) -> bool {
     a.x == b.x && a.y == b.y
 }
 
@@ -688,17 +692,28 @@ impl<'a> Shaper<'a> {
                 };
                 let normal = |angle: f64| first * angle.cos() + along * angle.sin();
                 let overlap = OVERLAP / radius;
-                for index in 0..count as usize {
-                    let angle = index as f64 * step;
-                    let middle = normal(angle + step / 2.);
-                    let tip = middle * (1. / (step / 2.).cos());
-                    let inside = position - middle * OVERLAP;
-                    self.add_quad([
-                        inside,
-                        at(normal(angle - overlap)),
-                        at(tip),
-                        at(normal(angle + step + overlap)),
-                    ]);
+                // The wider the stroke is, the more parts there are, but only few of them matter.
+                let mut ranges = vec![[0., count]];
+                while let Some([from, to]) = ranges.pop() {
+                    let middle = ((from + to) / 2.).floor();
+                    let is_smallest = middle <= from;
+                    let half = (to - from) / 2. * step;
+                    if half < PI / 4. {
+                        let outward = normal((from + to) / 2. * step);
+                        let edge = [
+                            normal(from * step - overlap),
+                            outward * (1. / half.cos()),
+                            normal(to * step + overlap),
+                        ];
+                        let edge = edge.map(at);
+                        // One part is enough if nothing beyond a straight line across it is visible.
+                        if is_smallest || !self.is_visible(&box_around(&edge)) {
+                            let [start, tip, end] = edge;
+                            self.add_quad([position - outward * OVERLAP, start, tip, end]);
+                            continue;
+                        }
+                    }
+                    ranges.extend([[middle, to], [from, middle]]);
                 }
             }
             Between::Straight => self.add_quad([inside, start, end, end]),
@@ -726,8 +741,7 @@ impl<'a> Shaper<'a> {
 
     /// Adds a convex quadrilateral, unless it's hidden or too small to see.
     fn add_quad(&mut self, corners: [Point<f64>; 4]) {
-        let corners_box =
-            Box2D::from_points(corners.map(|corner| lyon_path::geom::point(corner.x, corner.y)));
+        let corners_box = box_around(&corners);
         // Shaders ignore edges without a length. If that's all of them, they would fill the pixel.
         let is_tiny = corners_box.width().max(corners_box.height()) < 4. * MIN_EDGE_LENGTH;
         if !self.is_covered && !is_tiny && self.is_visible(&corners_box) {
@@ -908,7 +922,16 @@ mod tests {
         px,
     };
 
-    const CORNERS: [(&str, Draw); 9] = [
+    const CORNERS: [(&str, Draw); 10] = [
+        ("curves back to their start", |path| {
+            let at = |x: f32, y: f32| point(px(x), px(y));
+            path.move_to(at(30., 30.));
+            path.curve_to(at(30., 30.), at(30.03, 30.));
+            path.move_to(at(70., 30.));
+            path.cubic_bezier_to(at(70., 30.), at(70.03, 30.02), at(69.97, 29.98));
+            path.move_to(at(40., 70.));
+            path.cubic_bezier_to(at(40., 70.), at(80., 60.), at(60., 90.));
+        }),
         ("angles", |path| {
             let at = |x: f32, y: f32| point(px(x), px(y));
             for (index, angle) in [
@@ -1288,6 +1311,38 @@ mod tests {
                     (covered / expected - 1.).abs() < 0.1,
                     "{covered} instead of {expected}: {options:?}, {dash} long, {} pieces",
                     pieces.len(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_of_huge_strokes_are_few() {
+        let bend: Draw = |path| {
+            path.move_to(point(px(8.), px(8.)));
+            path.line_to(point(px(16.), px(8.)));
+            path.line_to(point(px(16.), px(16.)));
+        };
+        for line_width in [1e4, 1e6, 2e8, 1e20] {
+            let options = StrokeOptions {
+                line_width,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Bevel,
+                ..Default::default()
+            };
+            let path = build(bend, options, &[]).build().unwrap();
+            let crate::path::PathShape::Stroke { line, .. } = &path.shape else {
+                unreachable!()
+            };
+            // Around the line, and around the edge.
+            for origin in [point(0., 0.), point(line_width / -2., 0.)] {
+                let mut pieces = Vec::new();
+                let visible = Bounds::new(origin, crate::size(100., 100.));
+                Shaper::new(&options, 1., visible, &mut pieces).add_contour(line, false);
+                assert!(
+                    pieces.len() < 50,
+                    "{} pieces, {line_width} wide, at {origin:?}",
+                    pieces.len()
                 );
             }
         }
