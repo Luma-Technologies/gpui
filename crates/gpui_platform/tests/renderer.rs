@@ -849,19 +849,57 @@ fn strokes_with_corners_do_not_change_other_paths() -> Result<()> {
             let points = [(34., y), (45., y + 3.7), (58., y + 1.1)];
             scene.insert_primitive(round_stroke(width, &points, gpui::blue())?);
         }
+        // Where edges cross, most depends on how precisely each pixel is divided.
+        for index in 0..5 {
+            let mut cross = round_stroke_path(6.);
+            let (x, y) = (5.485 + 12.37 * index as f32, 34.435 + 0.21 * index as f32);
+            for [from, to] in [[(x, y - 5.), (x, y + 5.)], [(x - 5., y), (x + 5., y)]] {
+                cross.move_to(point(px(from.0), px(from.1)));
+                cross.line_to(point(px(to.0), px(to.1)));
+            }
+            scene.insert_primitive(painted_path(cross, gpui::blue())?);
+        }
         if has_corners {
-            let points = [(6., 40.), (30., 58.), (58., 44.)];
+            let points = [(6., 50.), (30., 58.), (58., 50.)];
             let path = PathBuilder::stroke(px(5.));
             scene.insert_primitive(stroke_through(path, &points, gpui::black())?);
         }
         scene.finish();
         images.push(renderer.render_scene_to_image(&scene, device_size(64, 64))?);
     }
-    for (x, y) in (0..64 * 36).map(|index| (index % 64, index / 64)) {
-        assert_pixel(&images[1], x, y, rgba_pixel(&images[0], x, y));
+    for (x, y) in (0..64 * 44).map(|index| (index % 64, index / 64)) {
+        let [alone, together] = [0, 1].map(|index| rgba_pixel(&images[index], x, y));
+        assert_eq!(alone, together, "({x}, {y})");
     }
     assert_pixel(&images[1], 30, 57, BLACK);
     assert_pixel(&images[0], 30, 57, WHITE);
+    Ok(())
+}
+
+#[test]
+fn strokes_much_smaller_than_a_pixel_are_faint() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    let at = |x: f32, y: f32| point(px(x), px(y));
+    let mut dot = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: 0.0005,
+        line_cap: LineCap::Square,
+        ..Default::default()
+    }));
+    dot.move_to(at(10.5, 10.5));
+    dot.line_to(at(10.5, 10.5));
+    scene.insert_primitive(painted_path(dot, gpui::black())?);
+    let mut dashes = PathBuilder::stroke(px(0.14)).dash_array(&[px(0.01), px(0.09)]);
+    dashes.move_to(at(2.025, 20.5));
+    dashes.line_to(at(42.025, 20.5));
+    scene.insert_primitive(painted_path(dashes, gpui::black())?);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    assert_pixel(&image, 10, 10, WHITE);
+    let covered = |x| 1. - f32::from(rgba_pixel(&image, x, 20)[0]) / 255.;
+    let average = (8..36).map(covered).sum::<f32>() / 28.;
+    assert!((average - 0.014).abs() < 0.007, "{average}");
     Ok(())
 }
 

@@ -972,14 +972,15 @@ float wide_edge_distance(PathCurve segment, float2 to_segment, float radius, flo
 
 // `first` and `last` are the segments that can reach the pixel. If `is_flat`, rows are columns.
 float wide_stroke_coverage(PathTile tile, constant PathCurve *segments,
-                           uint first, uint last, float radius, float reach,
+                           bool is_shaped, uint first, uint last, float radius, float reach,
                            float2 center, bool is_flat) {
   const float row_slope = 1.0 / 16.0;
   uint4 covered[4] = {uint4(0u), uint4(0u), uint4(0u), uint4(0u)};
   for (uint i = first; i <= last; i++) {
     PathCurve segment = segments[tile.curve_start + i];
     float2 to_segment = offset_from_segment(segment, center);
-    if (length(to_segment) >= reach) {
+    if (length(to_segment) >= reach ||
+        (is_shaped && is_beyond_shape(segment, center))) {
       continue;
     }
     // Only one edge reaches the pixel.
@@ -1196,7 +1197,7 @@ void cut_positions(thread uint4 *positions, float2 normal, float distance, bool 
   }
 }
 
-// For wide strokes and pixels with edges of quadrilaterals or cuts, in strokes that have some.
+// For pixels with edges of quadrilaterals or cuts.
 float shaped_stroke_coverage(PathTile tile, constant PathCurve *segments,
                             uint first, uint last, float radius, float reach,
                             float2 center, bool is_flat) {
@@ -1422,12 +1423,12 @@ float stroke_coverage(PathTile tile, constant PathCurve *segments, bool is_shape
   }
   // Rows are the most precise for edges across them.
   bool is_flat = abs(normal.y) > abs(normal.x);
-  if (is_shaped && (has_shape_edges || radius > 2.0)) {
+  if (is_shaped && has_shape_edges) {
     return shaped_stroke_coverage(tile, segments, first, last, radius, reach, center,
                                  is_flat);
   }
   if (radius > 2.0) {
-    return wide_stroke_coverage(tile, segments, first, last, radius, reach, center,
+    return wide_stroke_coverage(tile, segments, is_shaped, first, last, radius, reach, center,
                                 is_flat);
   }
   if (radius < 0.25) {

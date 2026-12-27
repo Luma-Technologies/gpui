@@ -26,6 +26,10 @@ const HAIRLINE_RADIUS: f64 = 0.15;
 /// How far pieces next to each other overlap, in device pixels, so that rounding can't leave a gap.
 const OVERLAP: f64 = 1. / 64.;
 
+/// Shorter edges of quadrilaterals don't count, in device pixels. Rounding can also move two corners
+/// that are the same apart.
+pub(super) const MIN_EDGE_LENGTH: f64 = 1e-3;
+
 /// How far the edges of round parts may be from a circle, in device pixels.
 const ROUNDNESS: f64 = 0.02;
 
@@ -211,13 +215,6 @@ struct Chord {
     is_smooth: bool,
 }
 
-/// Where a part of a stroke that covers too much if it is round is.
-struct Spot {
-    position: Point<f64>,
-    /// The chord before it, and the one after it.
-    chords: [Option<usize>; 2],
-}
-
 /// The edge of a flat end. Segments nearby don't cover anything beyond it.
 #[derive(Clone, Copy)]
 pub(super) struct Cut {
@@ -350,7 +347,15 @@ impl<'a> Shaper<'a> {
             }
         }
 
-        // Parts of the line that are too far away are missing.
+        // Parts of the line that are too far away are missing. If a closed line starts in between two of
+        // those, both sides of its start still belong together.
+        if is_closed
+            && let Some(gap) = chords
+                .windows(2)
+                .position(|pair| !is_same(pair[0].to, pair[1].from))
+        {
+            chords.rotate_left(gap + 1);
+        }
         let mut rest = &chords[..];
         while !rest.is_empty() {
             let connected = rest
@@ -394,28 +399,35 @@ impl<'a> Shaper<'a> {
         let mut drawn = std::mem::take(&mut self.drawn);
         drawn.clear();
         drawn.resize(count, Drawn::Round);
-        for (index, corner) in corners.iter().enumerate() {
-            if corner.as_ref().is_some_and(|corner| corner.excess() < 0.) {
-                let spot = Spot {
-                    position: run[index].to,
-                    chords: [Some(index), Some((index + 1) % count)],
-                };
-                self.for_each_near(&spot, run, is_loop, |index| drawn[index] = Drawn::Box);
-            }
-        }
+        self.flatten_near_corners(run, &corners, is_loop, &mut drawn);
         if self.options.line_cap == LineCap::Butt {
             let (first, last) = (&run[0], &run[count - 1]);
+            let is_near = |a, b| length(a - b) <= self.near_distance();
+            let after_start = run[..count - 1]
+                .iter()
+                .take_while(|chord| is_near(chord.to, first.from));
+            let before_end = run[1..]
+                .iter()
+                .rev()
+                .take_while(|chord| is_near(chord.from, last.to));
             let ends = [
-                (first.from, first.direction * -1., [None, Some(0)]),
-                (last.to, last.direction, [Some(count - 1), None]),
+                (
+                    first.from,
+                    first.direction * -1.,
+                    0..after_start.count() + 1,
+                ),
+                (
+                    last.to,
+                    last.direction,
+                    count - 1 - before_end.count()..count,
+                ),
             ];
-            for ((position, normal, chords), is_end) in ends.into_iter().zip(are_ends) {
+            for ((position, normal, nearby), is_end) in ends.into_iter().zip(are_ends) {
                 if !is_end {
                     continue;
                 }
                 let cut = Cut { position, normal };
-                let spot = Spot { position, chords };
-                self.for_each_near(&spot, run, is_loop, |index| {
+                for index in nearby {
                     drawn[index] = match drawn[index] {
                         Drawn::Round => Drawn::Cut {
                             cut,
@@ -424,7 +436,7 @@ impl<'a> Shaper<'a> {
                         // There can only be one cut.
                         Drawn::Cut { .. } | Drawn::Box => Drawn::Box,
                     };
-                });
+                }
             }
         }
 
@@ -514,43 +526,59 @@ impl<'a> Shaper<'a> {
             && cut.distance_beyond(position) + self.radius > ROUNDNESS
     }
 
-    /// Finds the chords that could cover something at `spot` that the stroke doesn't, if they were
-    /// round.
+    /// How far from an end or a corner chords can be that would cover something there that the stroke
+    /// doesn't, if they were round.
     ///
-    /// A round stroke covers more than this one only where the nearest part of the line is a spot, so
-    /// within the radius of it. And if another part of the line reaches a pixel there, but the line goes
-    /// further away than that in between, then some part of it is nearest to the pixel that the stroke
-    /// covers it beside.
-    fn for_each_near(
+    /// A round stroke covers more than this one only where the nearest part of the line is an end or a
+    /// corner, so within the radius of it. And if another part of the line reaches a pixel there, but
+    /// the line goes further away than that in between, then some part of it is nearest to the pixel
+    /// that the stroke covers it beside.
+    fn near_distance(&self) -> f64 {
+        2. * self.radius + 0.1
+    }
+
+    /// Finds the chords near corners that cover less than round ones. `corners` are those at the end
+    /// of each chord.
+    fn flatten_near_corners(
         &self,
-        spot: &Spot,
         run: &[Chord],
+        corners: &[Option<Corner>],
         is_loop: bool,
-        mut visit: impl FnMut(usize),
+        drawn: &mut [Drawn],
     ) {
-        let is_near = |p: Point<f64>| length(p - spot.position) <= 2. * self.radius + 0.1;
-        let count = run.len();
-        let [before, after] = spot.chords;
-        let mut next = after;
-        for _ in 0..count {
-            let Some(index) = next else { break };
-            visit(index);
-            let following = index + 1;
-            next = match following == count {
-                true => is_loop.then_some(0),
-                false => Some(following),
-            }
-            .filter(|_| is_near(run[index].to));
+        let is_flat = |corner: &Option<Corner>| corner.as_ref().is_some_and(|c| c.excess() < 0.);
+        let are_flat: Vec<bool> = corners.iter().map(is_flat).collect();
+        if !are_flat.contains(&true) {
+            return;
         }
-        let mut next = before;
-        for _ in 0..count {
-            let Some(index) = next else { break };
-            visit(index);
-            next = match index {
-                0 => is_loop.then_some(count - 1),
-                _ => Some(index - 1),
+        let count = run.len();
+        // Corners this close to each other count as one. So there are never more than a few hundred
+        // that are near, however many there are.
+        let merged = self.radius / 4.;
+        let is_within = |a, b, distance| length(a - b) <= distance;
+        let mut near: Vec<Point<f64>> = Vec::new();
+        for is_forward in [true, false] {
+            near.clear();
+            // What is near the last corners of a loop can be after its start.
+            let steps = if is_loop { 2 * count } else { count };
+            for step in 0..steps {
+                let step = step % count;
+                let (index, corner, from, to) = if is_forward {
+                    let chord = &run[step];
+                    (step, (step + count - 1) % count, chord.from, chord.to)
+                } else {
+                    let index = count - 1 - step;
+                    (index, index, run[index].to, run[index].from)
+                };
+                if are_flat[corner] && !near.iter().any(|&at| is_within(at, from, merged)) {
+                    near.push(from);
+                }
+                if near.is_empty() {
+                    continue;
+                }
+                drawn[index] = Drawn::Box;
+                near.retain(|&at| is_within(at, to, self.near_distance() + merged));
             }
-            .filter(|_| is_near(run[index].from));
         }
     }
 
@@ -559,13 +587,8 @@ impl<'a> Shaper<'a> {
     fn add_hairline(&mut self, run: &[Chord], is_loop: bool, are_ends: [bool; 2]) -> bool {
         // How much longer or shorter the line must be for a difference in area.
         let radius = self.radius;
-        let longer = |excess: f64| {
-            if (excess * radius * radius).abs() < NEGLIGIBLE_AREA {
-                0.
-            } else {
-                excess * radius / 2.
-            }
-        };
+        let longer = |excess: f64| excess * radius / 2.;
+        // Ends always count, because there can be many short dashes within a pixel.
         let end = match self.options.line_cap {
             LineCap::Butt => longer(-FRAC_PI_2),
             LineCap::Round => 0.,
@@ -619,8 +642,11 @@ impl<'a> Shaper<'a> {
         longer: &impl Fn(f64) -> f64,
     ) -> Point<f64> {
         let corner = Corner::new(self.options, before.direction, after.direction);
+        if (corner.excess() * self.radius * self.radius).abs() < NEGLIGIBLE_AREA {
+            return Point::default();
+        }
         let offset = corner.outward * longer(corner.excess());
-        if corner.excess() > 0. && !is_same(offset, Point::default()) {
+        if corner.excess() > 0. {
             self.add_segment(before.to, before.to + offset, None);
             return Point::default();
         }
@@ -698,11 +724,13 @@ impl<'a> Shaper<'a> {
         self.add_quad([from + across, from - across, to - across, to + across]);
     }
 
-    /// Adds a convex quadrilateral, unless it's hidden.
+    /// Adds a convex quadrilateral, unless it's hidden or too small to see.
     fn add_quad(&mut self, corners: [Point<f64>; 4]) {
         let corners_box =
             Box2D::from_points(corners.map(|corner| lyon_path::geom::point(corner.x, corner.y)));
-        if !self.is_covered && self.is_visible(&corners_box) {
+        // Shaders ignore edges without a length. If that's all of them, they would fill the pixel.
+        let is_tiny = corners_box.width().max(corners_box.height()) < 4. * MIN_EDGE_LENGTH;
+        if !self.is_covered && !is_tiny && self.is_visible(&corners_box) {
             self.pieces.push(PathCurve::quad(corners));
         }
     }
@@ -880,7 +908,7 @@ mod tests {
         px,
     };
 
-    const CORNERS: [(&str, Draw); 8] = [
+    const CORNERS: [(&str, Draw); 9] = [
         ("angles", |path| {
             let at = |x: f32, y: f32| point(px(x), px(y));
             for (index, angle) in [
@@ -956,6 +984,17 @@ mod tests {
             path.line_to(at(70., 30.));
             path.line_to(at(70., 60.));
             path.line_to(at(30., 60.));
+            path.close();
+        }),
+        ("rectangle that starts beside a corner", |path| {
+            let at = |x: f32, y: f32| point(px(x), px(y));
+            path.move_to(at(31., 30.));
+            // So that the other corners are too far away to matter here.
+            path.line_to(at(42., 30.));
+            path.line_to(at(70., 30.));
+            path.line_to(at(70., 60.));
+            path.line_to(at(30., 60.));
+            path.line_to(at(30., 30.));
             path.close();
         }),
     ];
@@ -1034,6 +1073,51 @@ mod tests {
         })
     }
 
+    /// Whether a position is in the tip that the stroke has at some corner with `MiterClip`.
+    fn is_in_clipped_tip(path: &crate::Path, position: Point<f32>) -> bool {
+        let crate::path::PathShape::Stroke {
+            line,
+            contours,
+            options,
+            ..
+        } = &path.shape
+        else {
+            unreachable!()
+        };
+        let position = position.map(f64::from);
+        let radius = f64::from(options.line_width) / 2.;
+        let mut start = 0;
+        contours.iter().any(|contour| {
+            let curves: Vec<_> = line[start..contour.end]
+                .iter()
+                .map(CenterCurve::as_cubic)
+                .collect();
+            start = contour.end;
+            let count = curves.len();
+            let corners = if contour.closed { count } else { count - 1 };
+            (0..corners).any(|index| {
+                let ([from, ctrl1, ctrl2, at], [_, next1, next2, to]) =
+                    (curves[index], curves[(index + 1) % count]);
+                let before = [ctrl2, ctrl1, from].map(|p| direction(at - p));
+                let after = [next1, next2, to].map(|p| direction(p - at));
+                let (Some(before), Some(after)) = (
+                    before.into_iter().flatten().next(),
+                    after.into_iter().flatten().next(),
+                ) else {
+                    return false;
+                };
+                let offset = position - at;
+                // Its edges go on straight, up to where a third one clips them.
+                let middle = direction(before - after).unwrap_or(before);
+                dot(offset, before) >= 0.
+                    && dot(offset, after) <= 0.
+                    && cross(before, offset).abs() <= radius
+                    && cross(after, offset).abs() <= radius
+                    && dot(offset, middle) <= f64::from(options.miter_limit) * radius
+            })
+        })
+    }
+
     #[test]
     fn strokes_cover_what_their_outlines_do() {
         let dashes = [px(9.), px(5.)];
@@ -1070,7 +1154,11 @@ mod tests {
                             }
                             // Where a line about turns back, tiny-skia puts the clipped edge of a
                             // corner anywhere, even far away from the line.
-                            if style.line_join == LineJoin::MiterClip && expected {
+                            if style.line_join == LineJoin::MiterClip
+                                && expected
+                                && !is_beside(&path, point(x, y) / scale)
+                                && !is_in_clipped_tip(&path, point(x, y) / scale)
+                            {
                                 continue;
                             }
                             // And where curves are tighter than the stroke is wide, its outlines can
@@ -1116,5 +1204,92 @@ mod tests {
             failures.len(),
             failures[..failures.len().min(40)].join("\n")
         );
+    }
+    #[test]
+    fn parts_out_of_sight_do_not_change_strokes() {
+        for (name, draw) in LINES.into_iter().chain(CORNERS) {
+            for style in styles() {
+                for width in [2., 6., 20.] {
+                    let options = StrokeOptions {
+                        line_width: width,
+                        ..style
+                    };
+                    let path = build(draw, options, &[]).build().unwrap();
+                    let everything = path.bin(1., EVERYWHERE);
+                    for (x, y) in (0..16).map(|index| (index % 4, index / 4)) {
+                        let origin = point(x as f32 * 25., y as f32 * 25.);
+                        let visible = Bounds::new(origin, crate::size(25., 25.));
+                        let part = path.bin(1., visible.map(ScaledPixels));
+                        for index in 0..150 {
+                            let offset = point(index as f32 * 0.618_034, index as f32 * 0.414_214)
+                                .map(|share| share.fract() * 25.);
+                            let at = origin + offset;
+                            let is_covered = covers(&part, width / 2., at);
+                            if is_covered == covers(&everything, width / 2., at) {
+                                continue;
+                            }
+                            // Pieces may round differently.
+                            let is_at_edge = (0..8).any(|step| {
+                                let angle = step as f32 * std::f32::consts::PI / 4.;
+                                let near = at + point(angle.cos(), angle.sin()) * 0.03;
+                                covers(&everything, width / 2., near) == is_covered
+                            });
+                            assert!(is_at_edge, "{name}, {options:?}: {at:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_dashes_keep_their_size() {
+        for (width, [dash, gap]) in [
+            (0.14, [0.01, 0.09]),
+            (0.14, [0.2, 0.2]),
+            (0.02, [0.03, 0.05]),
+            (0.25, [0.1, 0.3]),
+        ] {
+            for (line_cap, longer) in [(LineCap::Butt, 0.), (LineCap::Square, width)] {
+                let options = StrokeOptions {
+                    line_width: width,
+                    line_cap,
+                    ..Default::default()
+                };
+                let line: Draw = |path| {
+                    path.move_to(point(px(2.), px(20.3)));
+                    path.line_to(point(px(12.), px(20.3)));
+                };
+                let path = build(line, options, &[px(dash), px(gap)]).build().unwrap();
+                let crate::path::PathShape::Stroke { line, contours, .. } = &path.shape else {
+                    unreachable!()
+                };
+                let mut pieces = Vec::new();
+                let everywhere = EVERYWHERE.map(|length| length.0);
+                let mut shaper = Shaper::new(&options, 1., everywhere, &mut pieces);
+                let mut start = 0;
+                for contour in contours.iter() {
+                    shaper.add_contour(&line[start..contour.end], contour.closed);
+                    start = contour.end;
+                }
+                let radius = width / 2.;
+                let area = |piece: &PathCurve| {
+                    if piece.sign != 0. {
+                        let along = piece.p1 - piece.p0;
+                        return width * along.x.hypot(along.y) + PI as f32 * radius * radius;
+                    }
+                    // Half of the cross product of its diagonals.
+                    let (first, second) = (piece.p1 - piece.p0, piece.b - piece.a);
+                    (first.x * second.y - first.y * second.x).abs() / 2.
+                };
+                let covered: f32 = pieces.iter().map(area).sum();
+                let expected = (dash + longer) * width * contours.len() as f32;
+                assert!(
+                    (covered / expected - 1.).abs() < 0.1,
+                    "{covered} instead of {expected}: {options:?}, {dash} long, {} pieces",
+                    pieces.len(),
+                );
+            }
+        }
     }
 }

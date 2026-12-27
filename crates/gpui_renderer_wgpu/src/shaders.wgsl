@@ -1414,6 +1414,7 @@ fn wide_edge_distance(
 // `first` and `last` are the segments that can reach the pixel. If `is_flat`, rows are columns.
 fn wide_stroke_coverage(
     tile: PathTile,
+    is_shaped: bool,
     first: u32,
     last: u32,
     radius: f32,
@@ -1425,7 +1426,7 @@ fn wide_stroke_coverage(
     for (var i = first; i <= last; i++) {
         let segment = load_path_curve(tile.curve_start + i);
         let to_segment = offset_from_segment(segment, center);
-        if (length(to_segment) >= reach) {
+        if (length(to_segment) >= reach || (is_shaped && is_beyond_shape(segment, center))) {
             continue;
         }
         // Only one edge reaches the pixel.
@@ -1661,7 +1662,7 @@ fn cut_positions(
     }
 }
 
-// For wide strokes and pixels with edges of quadrilaterals or cuts, in strokes that have some.
+// For pixels with edges of quadrilaterals or cuts.
 fn shaped_stroke_coverage(
     tile: PathTile,
     first: u32,
@@ -1914,11 +1915,12 @@ fn stroke_coverage(tile: PathTile, is_shaped: bool, radius: f32, center: vec2<f3
     }
     // Rows are the most precise for edges across them.
     let is_flat = abs(normal.y) > abs(normal.x);
-    if (is_shaped && (has_shape_edges || radius > 2.0)) {
+    if (is_shaped && has_shape_edges) {
         return shaped_stroke_coverage(tile, first, last, radius, reach, center, is_flat);
     }
     if (radius > 2.0) {
-        return wide_stroke_coverage(tile, first, last, radius, reach, center, is_flat);
+        return wide_stroke_coverage(
+            tile, is_shaped, first, last, radius, reach, center, is_flat);
     }
     if (radius < 0.25) {
         // Where hairlines cross each other, they overlap in areas so small that 8 rows can miss them. In

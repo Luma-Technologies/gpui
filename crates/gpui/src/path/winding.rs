@@ -32,6 +32,7 @@
 
 use super::{
     CenterCurve, Contour, StrokeOptions,
+    corners::MIN_EDGE_LENGTH,
     stroke::{Flattener, Shaper},
 };
 use crate::{Bounds, PathCurve, PathTile, Point, ScaledPixels, point};
@@ -989,13 +990,13 @@ impl PathCurve {
     }
 
     /// A corner on each edge of a quadrilateral, and the direction out of it there, or zero if the edge
-    /// has no length. Rounding can also move two corners that are the same apart.
+    /// is too short to count.
     pub(super) fn quad_edges(&self) -> [(Point<f32>, Point<f32>); 4] {
         let corners = self.quad_corners();
         [0, 1, 2, 3].map(|index| {
             let along = corners[(index + 1) % 4] - corners[index];
             let length = along.x.hypot(along.y);
-            let normal = if length >= 1e-3 {
+            let normal = if length >= MIN_EDGE_LENGTH as f32 {
                 point(along.y / length, -along.x / length)
             } else {
                 Point::default()
