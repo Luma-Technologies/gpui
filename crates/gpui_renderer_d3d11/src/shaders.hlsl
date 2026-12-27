@@ -1139,6 +1139,7 @@ float2 offset_from_segment(PathCurve segment, float2 center) {
 // or 16 rows, in groups of 4. `row_slope` is the distance between them.
 
 static const float ROW_SLOPE = 1.0 / 16.0;
+static const float SHAPED_ROW_SLOPE = 1.0 / 8.0;
 static const float HAIRLINE_ROW_SLOPE = 1.0 / 8.0;
 
 // The positions on four rows that are before `end`. Both are relative to the pixel's center.
@@ -1166,6 +1167,57 @@ float count_positions(uint4 first, uint4 second) {
     return float(counts.x + counts.y + counts.z + counts.w);
 }
 
+// An edge that is about straight within a pixel.
+struct StraightEdge {
+    float2 across;
+    float across_slope;
+    // How far it is from the pixel's center.
+    float distance;
+};
+
+StraightEdge straight_edge(float2 normal, float distance, bool is_flat, float row_slope) {
+    StraightEdge edge;
+    edge.across = is_flat ? normal.yx : normal;
+    edge.across_slope = edge.across.x + edge.across.y * row_slope;
+    edge.across_slope = abs(edge.across_slope) < 1e-6 ? 1e-6 : edge.across_slope;
+    edge.distance = distance;
+    return edge;
+}
+
+// The positions on four rows that are inside of an edge.
+uint4 positions_beside(StraightEdge edge, float4 rows) {
+    uint4 before =
+        positions_before(rows, (edge.distance - rows * edge.across.y) / edge.across_slope);
+    return edge.across_slope > 0.0 ? before : ~before & 0x7fffffffu;
+}
+
+// Segments nearby flat ends don't cover anything beyond a cut. If they have one, `a` is its direction,
+// and the sign is how far it is from the first point.
+bool has_cut(PathCurve segment) {
+    return segment.a.x != 0.0 || segment.a.y != 0.0;
+}
+
+// How far the cut of a segment is from a pixel's center.
+float cut_distance(PathCurve segment, float2 center) {
+    return segment.sign - dot(center - segment.p0, segment.a);
+}
+
+// Whether a piece of a stroke doesn't reach a pixel that no edge of a quadrilateral or cut does.
+bool is_beyond_shape(PathCurve segment, float2 center) {
+    return segment.sign == 0.0 || (has_cut(segment) && cut_distance(segment, center) < 0.0);
+}
+
+// How far the edge of a wide stroke is from the pixel's center.
+float wide_edge_distance(PathCurve segment, float2 to_segment, float radius, float2 center) {
+    float edge_distance = radius - length(to_segment);
+    // Around the ends, it's curved. There, this is how much less it covers on average.
+    float along = dot(center - segment.p0, segment.b);
+    if (along <= 0.0 || along >= dot(segment.b, segment.b)) {
+        edge_distance -= 1.0 / (24.0 * radius);
+    }
+    return edge_distance;
+}
+
 // `first` and `last` are the segments that can reach the pixel. If `is_flat`, rows are columns.
 float wide_stroke_coverage(
     PathTile tile,
@@ -1186,25 +1238,16 @@ float wide_stroke_coverage(
     for (uint i = first; i <= last; i++) {
         PathCurve segment = path_curves[tile.curve_start + i];
         float2 to_segment = offset_from_segment(segment, center);
-        float segment_distance = length(to_segment);
-        if (segment_distance >= reach) {
+        if (length(to_segment) >= reach) {
             continue;
         }
-        // Only one edge reaches the pixel, and it's about straight there.
-        float2 across = (is_flat ? to_segment.yx : to_segment) / segment_distance;
-        float across_slope = across.x + across.y * ROW_SLOPE;
-        across_slope = abs(across_slope) < 1e-6 ? 1e-6 : across_slope;
-        float edge = radius - segment_distance;
-        // Around the ends, it's curved. There, this is how much less it covers on average.
-        float along = dot(center - segment.p0, segment.b);
-        if (along <= 0.0 || along >= dot(segment.b, segment.b)) {
-            edge -= 1.0 / (24.0 * radius);
-        }
+        // Only one edge reaches the pixel.
+        float edge_distance = wide_edge_distance(segment, to_segment, radius, center);
+        StraightEdge edge =
+            straight_edge(normalize(to_segment), edge_distance, is_flat, ROW_SLOPE);
         [unroll]
         for (uint row_group = 0u; row_group < 4u; row_group++) {
-            float4 rows = row_middles(row_group, ROW_SLOPE);
-            uint4 before = positions_before(rows, (edge - rows * across.y) / across_slope);
-            covered[row_group] |= across_slope > 0.0 ? before : ~before & 0x7fffffffu;
+            covered[row_group] |= positions_beside(edge, row_middles(row_group, ROW_SLOPE));
         }
     }
     return (count_positions(covered[0], covered[1]) + count_positions(covered[2], covered[3]))
@@ -1336,6 +1379,7 @@ float hairline_share(HairlineRows hairlines) {
 // Like `wide_stroke_coverage`, but both edges can be within the pixel, and so can round ends.
 float thin_stroke_coverage(
     PathTile tile,
+    bool is_shaped,
     uint first,
     uint last,
     float radius,
@@ -1353,7 +1397,8 @@ float thin_stroke_coverage(
     for (uint i = first; i <= last; i++) {
         PathCurve segment = path_curves[tile.curve_start + i];
         float2 to_segment = offset_from_segment(segment, center);
-        if (dot(to_segment, to_segment) >= reach * reach) {
+        if (dot(to_segment, to_segment) >= reach * reach
+            || (is_shaped && is_beyond_shape(segment, center))) {
             continue;
         }
         ThinSegment thin = thin_segment(segment, to_segment, center);
@@ -1370,6 +1415,164 @@ float thin_stroke_coverage(
         / (31.0 * 16.0);
 }
 
+// The edges of a quadrilateral, relative to a pixel's center. What is at most `distance` in the
+// direction of the normal is on the inside.
+struct QuadEdges {
+    float4 normal_x;
+    float4 normal_y;
+    float4 distance;
+};
+
+// Segments with a sign of zero are convex quadrilaterals instead, which strokes have where their ends
+// and corners aren't round.
+QuadEdges quad_edges(PathCurve quad, float2 center) {
+    float2 p0 = quad.p0 - center;
+    float2 p1 = quad.p1 - center;
+    float4 x = float4(p0.x, p0.x + quad.a.x, p1.x, p0.x + quad.b.x);
+    float4 y = float4(p0.y, p0.y + quad.a.y, p1.y, p0.y + quad.b.y);
+    float4 along_x = x.yzwx - x;
+    float4 along_y = y.yzwx - y;
+    float4 length_squared = along_x * along_x + along_y * along_y;
+    float4 scale = 1.0 / sqrt(max(length_squared, 1e-12));
+    QuadEdges edges;
+    edges.normal_x = along_y * scale;
+    edges.normal_y = -along_x * scale;
+    edges.distance = edges.normal_x * x + edges.normal_y * y;
+    // Two corners can be the same, except for rounding. There is no edge between them.
+    bool4 is_missing = length_squared < 1e-6;
+    edges.distance = is_missing ? float4(1e10, 1e10, 1e10, 1e10) : edges.distance;
+    return edges;
+}
+
+// Whether the box around a quadrilateral reaches a pixel.
+bool is_quad_near(PathCurve quad, float2 center) {
+    float2 across = quad.p1 - quad.p0;
+    float2 top_left = quad.p0 + min(min(quad.a, quad.b), min(across, 0.0));
+    float2 bottom_right = quad.p0 + max(max(quad.a, quad.b), max(across, 0.0));
+    return all(center + 0.5 > top_left) && all(center - 0.5 < bottom_right);
+}
+
+// Leaves only positions on 8 rows that are inside of a straight edge. `distance` is how far the
+// edge is from the pixel's center, in the direction of `normal`.
+void cut_positions(inout uint4 positions[2], float2 normal, float distance, bool is_flat) {
+    // Beyond that, it doesn't reach the pixel.
+    if (distance < 0.7072) {
+        StraightEdge edge = straight_edge(normal, distance, is_flat, SHAPED_ROW_SLOPE);
+        [unroll]
+        for (uint row_group = 0u; row_group < 2u; row_group++) {
+            positions[row_group] &=
+                positions_beside(edge, row_middles(row_group, SHAPED_ROW_SLOPE));
+        }
+    }
+}
+
+// For wide strokes and pixels with edges of quadrilaterals or cuts, in strokes that have some.
+float shaped_stroke_coverage(
+    PathTile tile,
+    uint first,
+    uint last,
+    float radius,
+    float reach,
+    float2 center,
+    bool is_flat
+) {
+    uint4 covered[2] = { uint4(0u, 0u, 0u, 0u), uint4(0u, 0u, 0u, 0u) };
+    [loop]
+    for (uint i = first; i <= last; i++) {
+        PathCurve segment = path_curves[tile.curve_start + i];
+        // Most pieces have only one edge that reaches the pixel.
+        float2 normal = float2(0.0, 0.0);
+        float nearest_edge = 1e10;
+        uint edges = 0u;
+        float2 to_segment = float2(0.0, 0.0);
+        QuadEdges quad = (QuadEdges)0;
+        [branch]
+        if (segment.sign == 0.0) {
+            if (!is_quad_near(segment, center)) {
+                continue;
+            }
+            quad = quad_edges(segment, center);
+            [unroll]
+            for (uint index = 0u; index < 4u; index++) {
+                if (quad.distance[index] < 0.7072) {
+                    edges += 1u;
+                    normal = float2(quad.normal_x[index], quad.normal_y[index]);
+                    nearest_edge = min(nearest_edge, quad.distance[index]);
+                }
+            }
+            if (nearest_edge <= -0.7072) {
+                continue;
+            }
+        } else {
+            float to_cut = has_cut(segment) ? cut_distance(segment, center) : 1e10;
+            to_segment = offset_from_segment(segment, center);
+            if (dot(to_segment, to_segment) >= reach * reach || to_cut <= -0.7072) {
+                continue;
+            }
+            if (radius > 2.0) {
+                float edge_distance = wide_edge_distance(segment, to_segment, radius, center);
+                if (edge_distance < 0.7072) {
+                    edges = 1u;
+                    normal = normalize(to_segment);
+                    nearest_edge = edge_distance;
+                }
+            } else {
+                edges = 2u;
+            }
+            if (to_cut < 0.7072) {
+                edges += 1u;
+                if (edges == 1u) {
+                    normal = segment.a;
+                    nearest_edge = to_cut;
+                }
+            }
+        }
+        if (edges <= 1u) {
+            StraightEdge edge = straight_edge(normal, nearest_edge, is_flat, SHAPED_ROW_SLOPE);
+            [unroll]
+            for (uint row_group = 0u; row_group < 2u; row_group++) {
+                covered[row_group] |=
+                    positions_beside(edge, row_middles(row_group, SHAPED_ROW_SLOPE));
+            }
+            continue;
+        }
+        uint4 positions[2] = {
+            uint4(0x7fffffffu, 0x7fffffffu, 0x7fffffffu, 0x7fffffffu),
+            uint4(0x7fffffffu, 0x7fffffffu, 0x7fffffffu, 0x7fffffffu),
+        };
+        [branch]
+        if (segment.sign == 0.0) {
+            [unroll]
+            for (uint edge_index = 0u; edge_index < 4u; edge_index++) {
+                float2 quad_normal =
+                    float2(quad.normal_x[edge_index], quad.normal_y[edge_index]);
+                cut_positions(positions, quad_normal, quad.distance[edge_index], is_flat);
+            }
+        } else {
+            [branch]
+            if (radius > 2.0) {
+                cut_positions(positions, normal, nearest_edge, is_flat);
+            } else {
+                ThinSegment thin = thin_segment(segment, to_segment, center);
+                if (is_flat) {
+                    thin = transposed(thin);
+                }
+                [unroll]
+                for (uint thin_group = 0u; thin_group < 2u; thin_group++) {
+                    float4 rows = row_middles(thin_group, SHAPED_ROW_SLOPE);
+                    positions[thin_group] = positions_near(thin, radius, rows, SHAPED_ROW_SLOPE);
+                }
+            }
+            if (has_cut(segment)) {
+                cut_positions(positions, segment.a, cut_distance(segment, center), is_flat);
+            }
+        }
+        covered[0] |= positions[0];
+        covered[1] |= positions[1];
+    }
+    return count_positions(covered[0], covered[1]) / (31.0 * 8.0);
+}
+
 // Like `thin_stroke_coverage`, but for lines so thin that ones about parallel to the rows can be
 // between them, or on more of them than they cover.
 //
@@ -1378,6 +1581,7 @@ float thin_stroke_coverage(
 // `row_shift` moves the rows down.
 float hairline_coverage(
     PathTile tile,
+    bool is_shaped,
     uint first,
     uint last,
     float radius,
@@ -1394,7 +1598,8 @@ float hairline_coverage(
     for (uint i = first; i <= last; i++) {
         PathCurve segment = path_curves[tile.curve_start + i];
         float2 to_segment = offset_from_segment(segment, center);
-        if (dot(to_segment, to_segment) >= reach * reach) {
+        if (dot(to_segment, to_segment) >= reach * reach
+            || (is_shaped && is_beyond_shape(segment, center))) {
             continue;
         }
         ThinSegment thin = thin_segment(segment, to_segment, center);
@@ -1430,8 +1635,9 @@ float hairline_coverage(
     return saturate(coverage);
 }
 
-// How much of a pixel is within `radius` of the tile's segments.
-float stroke_coverage(PathTile tile, float radius, float2 center) {
+// How much of a pixel is within `radius` of the tile's segments, or in its quadrilaterals. If not
+// `is_shaped`, there are only segments, without cuts.
+float stroke_coverage(PathTile tile, bool is_shaped, float radius, float2 center) {
     // The corners of the pixel are 0.7071 away from its center.
     float reach = radius + 0.7072;
     float inside = max(radius - 0.7072, 0.0);
@@ -1439,16 +1645,72 @@ float stroke_coverage(PathTile tile, float radius, float2 center) {
     float2 normal = float2(0.0, 0.0);
     uint first = 1u;
     uint last = 0u;
+    bool has_shape_edges = false;
     [loop]
     for (uint i = 0u; i < tile.curve_count; i++) {
         PathCurve segment = path_curves[tile.curve_start + i];
         if (min(segment.p0.x, segment.p1.x) >= center.x + reach) {
             break;
         }
+        [branch]
+        if (is_shaped && segment.sign == 0.0) {
+            if (!is_quad_near(segment, center)) {
+                continue;
+            }
+            // How far out the pixel is, and beyond which edge.
+            QuadEdges quad = quad_edges(segment, center);
+            float2 nearer = min(quad.distance.xy, quad.distance.zw);
+            float outside = -min(nearer.x, nearer.y);
+            if (outside <= -0.7072) {
+                return 1.0;
+            }
+            if (outside >= 0.7072) {
+                continue;
+            }
+            has_shape_edges = true;
+            first = first > last ? i : first;
+            last = i;
+            // As if the edge were the one of a segment.
+            float quad_distance = max(radius + outside, 0.0);
+            if (quad_distance * quad_distance < nearest) {
+                nearest = quad_distance * quad_distance;
+                bool4 is_nearest = quad.distance == -outside;
+                normal = is_nearest.x ? float2(quad.normal_x.x, quad.normal_y.x)
+                    : is_nearest.y ? float2(quad.normal_x.y, quad.normal_y.y)
+                    : is_nearest.z ? float2(quad.normal_x.z, quad.normal_y.z)
+                    : float2(quad.normal_x.w, quad.normal_y.w);
+            }
+            continue;
+        }
         float2 to_segment = offset_from_segment(segment, center);
         float distance_squared = dot(to_segment, to_segment);
         if (distance_squared >= reach * reach) {
             continue;
+        }
+        // On the line itself, only its direction tells where the edges are.
+        float2 segment_normal =
+            distance_squared > 1e-4 ? to_segment : float2(-segment.b.y, segment.b.x);
+        [branch]
+        if (is_shaped && has_cut(segment)) {
+            float to_cut = cut_distance(segment, center);
+            if (to_cut <= -0.7072) {
+                continue;
+            }
+            if (to_cut < 0.7072) {
+                has_shape_edges = true;
+                first = first > last ? i : first;
+                last = i;
+                // As if the edge were the one of a segment.
+                float to_edge = max(radius - to_cut, 0.0);
+                float edge_squared = max(to_edge * to_edge, distance_squared);
+                if (edge_squared < nearest) {
+                    nearest = edge_squared;
+                    // Beyond the cut, there is no other edge that's nearer.
+                    bool is_cut_nearer = to_cut < 0.0 || to_edge * to_edge > distance_squared;
+                    normal = is_cut_nearer ? segment.a : segment_normal;
+                }
+                continue;
+            }
         }
         if (distance_squared < inside * inside) {
             return 1.0;
@@ -1457,8 +1719,7 @@ float stroke_coverage(PathTile tile, float radius, float2 center) {
         last = i;
         if (distance_squared < nearest) {
             nearest = distance_squared;
-            // On the line itself, only its direction tells where the edges are.
-            normal = distance_squared > 1e-4 ? to_segment : float2(-segment.b.y, segment.b.x);
+            normal = segment_normal;
         }
     }
     [branch]
@@ -1467,6 +1728,10 @@ float stroke_coverage(PathTile tile, float radius, float2 center) {
     }
     // Rows are the most precise for edges across them.
     bool is_flat = abs(normal.y) > abs(normal.x);
+    [branch]
+    if (is_shaped && (has_shape_edges || radius > 2.0)) {
+        return shaped_stroke_coverage(tile, first, last, radius, reach, center, is_flat);
+    }
     [branch]
     if (radius > 2.0) {
         return wide_stroke_coverage(tile, first, last, radius, reach, center, is_flat);
@@ -1482,14 +1747,14 @@ float stroke_coverage(PathTile tile, float radius, float2 center) {
         for (uint i = 0u; i < 2u; i++) {
             float row_shift = (float(i) - 0.5) / 16.0;
             coverage += hairline_coverage(
-                tile, first, last, radius, reach, center, is_flat, row_shift);
+                tile, is_shaped, first, last, radius, reach, center, is_flat, row_shift);
         }
         return coverage / 2.0;
     }
-    return thin_stroke_coverage(tile, first, last, radius, reach, center, is_flat);
+    return thin_stroke_coverage(tile, is_shaped, first, last, radius, reach, center, is_flat);
 }
 
-float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
+float4 path_tile_color(PathTileFragmentInput input, bool is_shaped) {
     float2 center = floor(input.position.xy) + 0.5;
     if (input.background.tag == 0u
         && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
@@ -1501,7 +1766,7 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
     if (paint.stroke_radius > 0.0 && tile.curve_count > 0u) {
         float4 stroke_color =
             background_color(input.background, paint.color, paint.bounds, input.position.xy);
-        stroke_color.a *= stroke_coverage(tile, paint.stroke_radius, center);
+        stroke_color.a *= stroke_coverage(tile, is_shaped, paint.stroke_radius, center);
         return stroke_color;
     }
 
@@ -1536,6 +1801,16 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
     float4 color =
         background_color(input.background, paint.color, paint.bounds, input.position.xy);
     return float4(color.rgb, color.a * coverage);
+}
+
+float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
+    return path_tile_color(input, false);
+}
+
+// Can also draw strokes with quadrilaterals and cuts. That takes more registers, which makes it
+// slower for everything else, too.
+float4 shaped_path_tile_fragment(PathTileFragmentInput input): SV_Target {
+    return path_tile_color(input, true);
 }
 
 /*

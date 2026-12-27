@@ -1422,8 +1422,9 @@ pub struct PathPaint {
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Background,
     pub even_odd: PaddedBool32,
-    /// If this isn't zero, the curves are straight segments, and the path covers everything
-    /// within this distance of them.
+    /// If this isn't zero, the path is a stroke. It covers everything within this distance of the
+    /// curves, which are straight segments. Some can be cut off or be quadrilaterals instead; see
+    /// `PathCurve`.
     pub stroke_radius: ScaledPixels,
 }
 
@@ -1484,6 +1485,11 @@ impl PaintedPath {
 
     pub fn tile_count(&self) -> usize {
         self.tiles.tiles().len()
+    }
+
+    /// Whether it is a stroke whose pieces aren't all round. These need a different shader.
+    pub fn is_shaped(&self) -> bool {
+        self.tiles.is_shaped()
     }
 
     pub fn append_to(

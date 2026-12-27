@@ -1319,6 +1319,7 @@ fn offset_from_segment(segment: PathCurve, center: vec2<f32>) -> vec2<f32> {
 // or 16 rows, in groups of 4. `row_slope` is the distance between them.
 
 const ROW_SLOPE = 1.0 / 16.0;
+const SHAPED_ROW_SLOPE = 1.0 / 8.0;
 const HAIRLINE_ROW_SLOPE = 1.0 / 8.0;
 
 // The positions on four rows that are before `end`. Both are relative to the pixel's center.
@@ -1348,6 +1349,68 @@ fn count_positions(first: vec4<u32>, second: vec4<u32>) -> f32 {
     return f32(counts.x + counts.y + counts.z + counts.w);
 }
 
+// An edge that is about straight within a pixel.
+struct StraightEdge {
+    across: vec2<f32>,
+    across_slope: f32,
+    // How far it is from the pixel's center.
+    distance: f32,
+}
+
+fn straight_edge(
+    normal: vec2<f32>,
+    distance: f32,
+    is_flat: bool,
+    row_slope: f32,
+) -> StraightEdge {
+    let across = select(normal, normal.yx, is_flat);
+    let across_slope = across.x + across.y * row_slope;
+    return StraightEdge(
+        across,
+        select(across_slope, 1e-6, abs(across_slope) < 1e-6),
+        distance,
+    );
+}
+
+// The positions on four rows that are inside of an edge.
+fn positions_beside(edge: StraightEdge, rows: vec4<f32>) -> vec4<u32> {
+    let before =
+        positions_before(rows, (edge.distance - rows * edge.across.y) / edge.across_slope);
+    return select(~before & vec4<u32>(0x7fffffffu), before, edge.across_slope > 0.0);
+}
+
+// Segments nearby flat ends don't cover anything beyond a cut. If they have one, `a` is its direction,
+// and the sign is how far it is from the first point.
+fn has_cut(segment: PathCurve) -> bool {
+    return segment.a.x != 0.0 || segment.a.y != 0.0;
+}
+
+// How far the cut of a segment is from a pixel's center.
+fn cut_distance(segment: PathCurve, center: vec2<f32>) -> f32 {
+    return segment.sign - dot(center - segment.p0, segment.a);
+}
+
+// Whether a piece of a stroke doesn't reach a pixel that no edge of a quadrilateral or cut does.
+fn is_beyond_shape(segment: PathCurve, center: vec2<f32>) -> bool {
+    return segment.sign == 0.0 || (has_cut(segment) && cut_distance(segment, center) < 0.0);
+}
+
+// How far the edge of a wide stroke is from the pixel's center.
+fn wide_edge_distance(
+    segment: PathCurve,
+    to_segment: vec2<f32>,
+    radius: f32,
+    center: vec2<f32>,
+) -> f32 {
+    let distance = radius - length(to_segment);
+    // Around the ends, it's curved. There, this is how much less it covers on average.
+    let along = dot(center - segment.p0, segment.b);
+    if (along <= 0.0 || along >= dot(segment.b, segment.b)) {
+        return distance - 1.0 / (24.0 * radius);
+    }
+    return distance;
+}
+
 // `first` and `last` are the segments that can reach the pixel. If `is_flat`, rows are columns.
 fn wide_stroke_coverage(
     tile: PathTile,
@@ -1362,28 +1425,14 @@ fn wide_stroke_coverage(
     for (var i = first; i <= last; i++) {
         let segment = load_path_curve(tile.curve_start + i);
         let to_segment = offset_from_segment(segment, center);
-        let distance = length(to_segment);
-        if (distance >= reach) {
+        if (length(to_segment) >= reach) {
             continue;
         }
-        // Only one edge reaches the pixel, and it's about straight there.
-        let across = select(to_segment, to_segment.yx, is_flat) / distance;
-        var across_slope = across.x + across.y * ROW_SLOPE;
-        across_slope = select(across_slope, 1e-6, abs(across_slope) < 1e-6);
-        var edge = radius - distance;
-        // Around the ends, it's curved. There, this is how much less it covers on average.
-        let along = dot(center - segment.p0, segment.b);
-        if (along <= 0.0 || along >= dot(segment.b, segment.b)) {
-            edge -= 1.0 / (24.0 * radius);
-        }
+        // Only one edge reaches the pixel.
+        let distance = wide_edge_distance(segment, to_segment, radius, center);
+        let edge = straight_edge(normalize(to_segment), distance, is_flat, ROW_SLOPE);
         for (var row_group = 0u; row_group < 4u; row_group++) {
-            let rows = row_middles(row_group, ROW_SLOPE);
-            let before = positions_before(rows, (edge - rows * across.y) / across_slope);
-            covered[row_group] |= select(
-                ~before & vec4<u32>(0x7fffffffu),
-                before,
-                across_slope > 0.0,
-            );
+            covered[row_group] |= positions_beside(edge, row_middles(row_group, ROW_SLOPE));
         }
     }
     return (count_positions(covered[0], covered[1]) + count_positions(covered[2], covered[3]))
@@ -1528,6 +1577,7 @@ fn hairline_share(hairlines: HairlineRows) -> f32 {
 // Like `wide_stroke_coverage`, but both edges can be within the pixel, and so can round ends.
 fn thin_stroke_coverage(
     tile: PathTile,
+    is_shaped: bool,
     first: u32,
     last: u32,
     radius: f32,
@@ -1539,7 +1589,8 @@ fn thin_stroke_coverage(
     for (var i = first; i <= last; i++) {
         let segment = load_path_curve(tile.curve_start + i);
         let to_segment = offset_from_segment(segment, center);
-        if (dot(to_segment, to_segment) >= reach * reach) {
+        if (dot(to_segment, to_segment) >= reach * reach
+            || (is_shaped && is_beyond_shape(segment, center))) {
             continue;
         }
         var thin = thin_segment(segment, to_segment, center);
@@ -1555,6 +1606,160 @@ fn thin_stroke_coverage(
         / (31.0 * 16.0);
 }
 
+// The edges of a quadrilateral, relative to a pixel's center. What is at most `distance` in the
+// direction of the normal is on the inside.
+struct QuadEdges {
+    normal_x: vec4<f32>,
+    normal_y: vec4<f32>,
+    distance: vec4<f32>,
+}
+
+// Segments with a sign of zero are convex quadrilaterals instead, which strokes have where their ends
+// and corners aren't round.
+fn quad_edges(quad: PathCurve, center: vec2<f32>) -> QuadEdges {
+    let p0 = quad.p0 - center;
+    let p1 = quad.p1 - center;
+    let x = vec4<f32>(p0.x, p0.x + quad.a.x, p1.x, p0.x + quad.b.x);
+    let y = vec4<f32>(p0.y, p0.y + quad.a.y, p1.y, p0.y + quad.b.y);
+    let along_x = x.yzwx - x;
+    let along_y = y.yzwx - y;
+    let length_squared = along_x * along_x + along_y * along_y;
+    let scale = 1.0 / sqrt(max(length_squared, vec4<f32>(1e-12)));
+    let normal_x = along_y * scale;
+    let normal_y = -along_x * scale;
+    let distance = normal_x * x + normal_y * y;
+    // Two corners can be the same, except for rounding. There is no edge between them.
+    let is_missing = length_squared < vec4<f32>(1e-6);
+    return QuadEdges(normal_x, normal_y, select(distance, vec4<f32>(1e10), is_missing));
+}
+
+// Whether the box around a quadrilateral reaches a pixel.
+fn is_quad_near(quad: PathCurve, center: vec2<f32>) -> bool {
+    let across = quad.p1 - quad.p0;
+    let zero = vec2<f32>(0.0);
+    let top_left = quad.p0 + min(min(quad.a, quad.b), min(across, zero));
+    let bottom_right = quad.p0 + max(max(quad.a, quad.b), max(across, zero));
+    return all(center + 0.5 > top_left) && all(center - 0.5 < bottom_right);
+}
+
+// Leaves only positions on 8 rows that are inside of a straight edge. `distance` is how far the
+// edge is from the pixel's center, in the direction of `normal`.
+fn cut_positions(
+    positions: ptr<function, array<vec4<u32>, 2>>,
+    normal: vec2<f32>,
+    distance: f32,
+    is_flat: bool,
+) {
+    // Beyond that, it doesn't reach the pixel.
+    if (distance >= 0.7072) {
+        return;
+    }
+    let edge = straight_edge(normal, distance, is_flat, SHAPED_ROW_SLOPE);
+    for (var row_group = 0u; row_group < 2u; row_group++) {
+        (*positions)[row_group] &=
+            positions_beside(edge, row_middles(row_group, SHAPED_ROW_SLOPE));
+    }
+}
+
+// For wide strokes and pixels with edges of quadrilaterals or cuts, in strokes that have some.
+fn shaped_stroke_coverage(
+    tile: PathTile,
+    first: u32,
+    last: u32,
+    radius: f32,
+    reach: f32,
+    center: vec2<f32>,
+    is_flat: bool,
+) -> f32 {
+    var covered: array<vec4<u32>, 2>;
+    for (var i = first; i <= last; i++) {
+        let segment = load_path_curve(tile.curve_start + i);
+        // Most pieces have only one edge that reaches the pixel.
+        var normal = vec2<f32>(0.0);
+        var distance = 1e10;
+        var edges = 0u;
+        var to_segment = vec2<f32>(0.0);
+        var quad: QuadEdges;
+        if (segment.sign == 0.0) {
+            if (!is_quad_near(segment, center)) {
+                continue;
+            }
+            quad = quad_edges(segment, center);
+            for (var index = 0u; index < 4u; index++) {
+                if (quad.distance[index] < 0.7072) {
+                    edges += 1u;
+                    normal = vec2<f32>(quad.normal_x[index], quad.normal_y[index]);
+                    distance = min(distance, quad.distance[index]);
+                }
+            }
+            if (distance <= -0.7072) {
+                continue;
+            }
+        } else {
+            let to_cut = select(1e10, cut_distance(segment, center), has_cut(segment));
+            to_segment = offset_from_segment(segment, center);
+            if (dot(to_segment, to_segment) >= reach * reach || to_cut <= -0.7072) {
+                continue;
+            }
+            if (radius > 2.0) {
+                let edge_distance = wide_edge_distance(segment, to_segment, radius, center);
+                if (edge_distance < 0.7072) {
+                    edges = 1u;
+                    normal = normalize(to_segment);
+                    distance = edge_distance;
+                }
+            } else {
+                edges = 2u;
+            }
+            if (to_cut < 0.7072) {
+                edges += 1u;
+                if (edges == 1u) {
+                    normal = segment.a;
+                    distance = to_cut;
+                }
+            }
+        }
+        if (edges <= 1u) {
+            let edge = straight_edge(normal, distance, is_flat, SHAPED_ROW_SLOPE);
+            for (var row_group = 0u; row_group < 2u; row_group++) {
+                covered[row_group] |=
+                    positions_beside(edge, row_middles(row_group, SHAPED_ROW_SLOPE));
+            }
+            continue;
+        }
+        var positions = array<vec4<u32>, 2>(
+            vec4<u32>(0x7fffffffu),
+            vec4<u32>(0x7fffffffu),
+        );
+        if (segment.sign == 0.0) {
+            for (var index = 0u; index < 4u; index++) {
+                let quad_normal = vec2<f32>(quad.normal_x[index], quad.normal_y[index]);
+                cut_positions(&positions, quad_normal, quad.distance[index], is_flat);
+            }
+        } else {
+            if (radius > 2.0) {
+                cut_positions(&positions, normal, distance, is_flat);
+            } else {
+                var thin = thin_segment(segment, to_segment, center);
+                if (is_flat) {
+                    thin = transposed(thin);
+                }
+                for (var row_group = 0u; row_group < 2u; row_group++) {
+                    let rows = row_middles(row_group, SHAPED_ROW_SLOPE);
+                    positions[row_group] = positions_near(thin, radius, rows, SHAPED_ROW_SLOPE);
+                }
+            }
+            if (has_cut(segment)) {
+                cut_positions(&positions, segment.a, cut_distance(segment, center), is_flat);
+            }
+        }
+        for (var row_group = 0u; row_group < 2u; row_group++) {
+            covered[row_group] |= positions[row_group];
+        }
+    }
+    return count_positions(covered[0], covered[1]) / (31.0 * 8.0);
+}
+
 // Like `thin_stroke_coverage`, but for lines so thin that ones about parallel to the rows can be
 // between them, or on more of them than they cover.
 //
@@ -1563,6 +1768,7 @@ fn thin_stroke_coverage(
 // `row_shift` moves the rows down.
 fn hairline_coverage(
     tile: PathTile,
+    is_shaped: bool,
     first: u32,
     last: u32,
     radius: f32,
@@ -1578,7 +1784,8 @@ fn hairline_coverage(
     for (var i = first; i <= last; i++) {
         let segment = load_path_curve(tile.curve_start + i);
         let to_segment = offset_from_segment(segment, center);
-        if (dot(to_segment, to_segment) >= reach * reach) {
+        if (dot(to_segment, to_segment) >= reach * reach
+            || (is_shaped && is_beyond_shape(segment, center))) {
             continue;
         }
         var thin = thin_segment(segment, to_segment, center);
@@ -1611,8 +1818,9 @@ fn hairline_coverage(
     return saturate(coverage);
 }
 
-// How much of a pixel is within `radius` of the tile's segments.
-fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
+// How much of a pixel is within `radius` of the tile's segments, or in its quadrilaterals. If not
+// `is_shaped`, there are only segments, without cuts.
+fn stroke_coverage(tile: PathTile, is_shaped: bool, radius: f32, center: vec2<f32>) -> f32 {
     // The corners of the pixel are 0.7071 away from its center.
     let reach = radius + 0.7072;
     let inside = max(radius - 0.7072, 0.0);
@@ -1620,15 +1828,76 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
     var normal = vec2<f32>(0.0);
     var first = 1u;
     var last = 0u;
+    var has_shape_edges = false;
     for (var i = 0u; i < tile.curve_count; i++) {
         let segment = load_path_curve(tile.curve_start + i);
         if (min(segment.p0.x, segment.p1.x) >= center.x + reach) {
             break;
         }
+        if (is_shaped && segment.sign == 0.0) {
+            if (!is_quad_near(segment, center)) {
+                continue;
+            }
+            // How far out the pixel is, and beyond which edge.
+            let quad = quad_edges(segment, center);
+            let nearer = min(quad.distance.xy, quad.distance.zw);
+            let outside = -min(nearer.x, nearer.y);
+            if (outside <= -0.7072) {
+                return 1.0;
+            }
+            if (outside >= 0.7072) {
+                continue;
+            }
+            has_shape_edges = true;
+            first = select(first, i, first > last);
+            last = i;
+            // As if the edge were the one of a segment.
+            let quad_distance = max(radius + outside, 0.0);
+            if (quad_distance * quad_distance < nearest) {
+                nearest = quad_distance * quad_distance;
+                if (quad.distance.x == -outside) {
+                    normal = vec2<f32>(quad.normal_x.x, quad.normal_y.x);
+                } else if (quad.distance.y == -outside) {
+                    normal = vec2<f32>(quad.normal_x.y, quad.normal_y.y);
+                } else if (quad.distance.z == -outside) {
+                    normal = vec2<f32>(quad.normal_x.z, quad.normal_y.z);
+                } else {
+                    normal = vec2<f32>(quad.normal_x.w, quad.normal_y.w);
+                }
+            }
+            continue;
+        }
         let to_segment = offset_from_segment(segment, center);
         let distance_squared = dot(to_segment, to_segment);
         if (distance_squared >= reach * reach) {
             continue;
+        }
+        // On the line itself, only its direction tells where the edges are.
+        let segment_normal = select(
+            vec2<f32>(-segment.b.y, segment.b.x),
+            to_segment,
+            distance_squared > 1e-4,
+        );
+        if (is_shaped && has_cut(segment)) {
+            let to_cut = cut_distance(segment, center);
+            if (to_cut <= -0.7072) {
+                continue;
+            }
+            if (to_cut < 0.7072) {
+                has_shape_edges = true;
+                first = select(first, i, first > last);
+                last = i;
+                // As if the edge were the one of a segment.
+                let to_edge = max(radius - to_cut, 0.0);
+                let edge_squared = max(to_edge * to_edge, distance_squared);
+                if (edge_squared < nearest) {
+                    nearest = edge_squared;
+                    // Beyond the cut, there is no other edge that's nearer.
+                    let is_cut_nearer = to_cut < 0.0 || to_edge * to_edge > distance_squared;
+                    normal = select(segment_normal, segment.a, is_cut_nearer);
+                }
+                continue;
+            }
         }
         if (distance_squared < inside * inside) {
             return 1.0;
@@ -1637,12 +1906,7 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
         last = i;
         if (distance_squared < nearest) {
             nearest = distance_squared;
-            // On the line itself, only its direction tells where the edges are.
-            normal = select(
-                vec2<f32>(-segment.b.y, segment.b.x),
-                to_segment,
-                distance_squared > 1e-4,
-            );
+            normal = segment_normal;
         }
     }
     if (first > last) {
@@ -1650,6 +1914,9 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
     }
     // Rows are the most precise for edges across them.
     let is_flat = abs(normal.y) > abs(normal.x);
+    if (is_shaped && (has_shape_edges || radius > 2.0)) {
+        return shaped_stroke_coverage(tile, first, last, radius, reach, center, is_flat);
+    }
     if (radius > 2.0) {
         return wide_stroke_coverage(tile, first, last, radius, reach, center, is_flat);
     }
@@ -1662,15 +1929,14 @@ fn stroke_coverage(tile: PathTile, radius: f32, center: vec2<f32>) -> f32 {
         for (var i = 0u; i < 2u; i++) {
             let row_shift = (f32(i) - 0.5) / 16.0;
             coverage += hairline_coverage(
-                tile, first, last, radius, reach, center, is_flat, row_shift);
+                tile, is_shaped, first, last, radius, reach, center, is_flat, row_shift);
         }
         return coverage / 2.0;
     }
-    return thin_stroke_coverage(tile, first, last, radius, reach, center, is_flat);
+    return thin_stroke_coverage(tile, is_shaped, first, last, radius, reach, center, is_flat);
 }
 
-@fragment
-fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
+fn path_tile_color(input: PathTileVarying, is_shaped: bool) -> vec4<f32> {
     let center = floor(input.position.xy) + 0.5;
     if (input.background_tag == 0u
         && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
@@ -1682,7 +1948,7 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
         input.background_tag);
     if (paint.stroke_radius > 0.0 && tile.curve_count > 0u) {
         let color = background_color(prepared, paint.color, paint.bounds, input.position.xy);
-        return blend_color(color, stroke_coverage(tile, paint.stroke_radius, center));
+        return blend_color(color, stroke_coverage(tile, is_shaped, paint.stroke_radius, center));
     }
 
     var winding = vec2<f32>(f32(tile.backdrop));
@@ -1716,6 +1982,18 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
 
     let color = background_color(prepared, paint.color, paint.bounds, input.position.xy);
     return blend_color(color, coverage);
+}
+
+@fragment
+fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
+    return path_tile_color(input, false);
+}
+
+// Can also draw strokes with quadrilaterals and cuts. That takes more registers, which makes it
+// slower for everything else, too.
+@fragment
+fn fs_shaped_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
+    return path_tile_color(input, true);
 }
 
 // --- underlines --- //

@@ -27,9 +27,13 @@
 //!
 //! Strokes that are drawn by their distance from a line (see [`stroke`](super::stroke)) are binned
 //! in the same way, but have no winding. A cell lists the segments that some pixel in it could be
-//! within the stroke's radius of, or none if the stroke fills it.
+//! within the stroke's radius of, or none if the stroke fills it. Some strokes also have
+//! quadrilaterals, which are listed if they reach some pixel in the cell.
 
-use super::{CenterCurve, stroke::Flattener};
+use super::{
+    CenterCurve, Contour, StrokeOptions,
+    stroke::{Flattener, Shaper},
+};
 use crate::{Bounds, PathCurve, PathTile, Point, ScaledPixels, point};
 use std::cell::RefCell;
 
@@ -75,6 +79,8 @@ pub(crate) struct PathTiles {
     tiles: Vec<PathTile>,
     /// Every tile's curve list, concatenated.
     curves: Vec<PathCurve>,
+    /// Whether some of the curves are quadrilaterals, or segments with a cut.
+    is_shaped: bool,
 }
 
 impl PathTiles {
@@ -111,6 +117,10 @@ impl PathTiles {
         &self.curves
     }
 
+    pub(crate) fn is_shaped(&self) -> bool {
+        self.is_shaped
+    }
+
     /// Drops the tiles that lie entirely outside `mask`.
     pub(crate) fn retain_visible(&mut self, mask: Bounds<ScaledPixels>) {
         self.tiles.retain(|tile| {
@@ -127,7 +137,8 @@ impl PathTiles {
 enum Shape {
     /// They enclose the area to fill.
     Fill { even_odd: bool },
-    /// They are straight segments of a line, and the area to fill is within `radius` of them.
+    /// They are straight segments of a line, and the area to fill is within `radius` of them. Those
+    /// with a sign of zero are quadrilaterals to fill.
     Stroke { radius: f32 },
 }
 
@@ -143,6 +154,10 @@ impl Shape {
     /// A tile lists every curve within this distance of its bounds.
     fn margin(self) -> f32 {
         self.radius() + self.pixel_margin()
+    }
+
+    fn has_quad(self, curve: &PathCurve) -> bool {
+        matches!(self, Shape::Stroke { .. }) && curve.sign == 0.
     }
 
     /// How far outside of the shape the centers of partly covered pixels can be.
@@ -164,12 +179,13 @@ pub(super) fn bin_fill(curves: &[PathCurve], even_odd: bool, scale: f32) -> Path
 /// visible part of a segment is, and eventually, squares of distances overflow in `f32`.
 const MAX_STROKE_EXTENT: f32 = (1_u64 << 40) as f32;
 
-/// Bins the visible part of a stroke that covers everything within `radius` of `line`, in logical
-/// pixels. `line_bounds` are the corners of the box around the line.
+/// Bins the visible part of a stroke along `line`, in logical pixels. `bounds` are the corners of the
+/// box around what it covers.
 pub(super) fn bin_stroke(
     line: &[CenterCurve],
-    line_bounds: [Point<f32>; 2],
-    radius: f32,
+    contours: &[Contour],
+    bounds: [Point<f32>; 2],
+    options: &StrokeOptions,
     scale: f32,
     visible: Bounds<ScaledPixels>,
 ) -> PathTiles {
@@ -177,10 +193,10 @@ pub(super) fn bin_stroke(
         return PathTiles::default();
     }
     let shape = Shape::Stroke {
-        radius: radius * scale,
+        radius: options.line_width / 2. * scale,
     };
-    let [min, max] = line_bounds.map(|corner| corner * scale);
-    let bounds = device_bounds(min, max).dilate(ScaledPixels(shape.radius()));
+    let [min, max] = bounds.map(|corner| corner * scale);
+    let bounds = device_bounds(min, max);
     let edges = [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()];
     if !edges.iter().all(|edge| edge.0.abs() <= MAX_STROKE_EXTENT) {
         log::warn!("stroke spanning {min:?} to {max:?} device pixels is too large; skipping");
@@ -190,6 +206,16 @@ pub(super) fn bin_stroke(
     PathTiles {
         bounds,
         ..bin(shape, scale, Some(visible), |input| {
+            if !options.is_round() {
+                let mut shaper = Shaper::new(options, scale, visible, input);
+                let mut start = 0;
+                for contour in contours {
+                    let curves = line.get(start..contour.end).unwrap_or_default();
+                    shaper.add_contour(curves, contour.closed);
+                    start = contour.end;
+                }
+                return;
+            }
             let mut flattener = Flattener::new(scale, visible, shape.radius(), input);
             for curve in line {
                 flattener.add(curve);
@@ -218,7 +244,7 @@ fn bin(
         if binner.input.is_empty() {
             return PathTiles::default();
         }
-        let (min, max, length) = binner.extent();
+        let (min, max, length) = binner.extent(shape);
         let count = binner.input.len();
         let Some(grid) = Grid::covering(min, max, visible, count, length, shape) else {
             log::warn!("path spanning {min:?} to {max:?} device pixels overflows; skipping");
@@ -229,6 +255,8 @@ fn bin(
         let (tiles, curves) = binner.merge_cells(&grid, shape);
         PathTiles {
             bounds: device_bounds(min, max).dilate(ScaledPixels(shape.radius())),
+            is_shaped: matches!(shape, Shape::Stroke { .. })
+                && curves.iter().any(PathCurve::is_shaped),
             tiles,
             curves,
         }
@@ -352,12 +380,23 @@ struct Span {
 }
 
 impl Binner {
-    /// The corners of the curves' bounds, and their length along both axes.
-    fn extent(&self) -> (Point<f32>, Point<f32>, f32) {
+    /// The corners of the curves' bounds, and their length along both axes. What the shape covers is
+    /// within its radius of them.
+    fn extent(&self, shape: Shape) -> (Point<f32>, Point<f32>, f32) {
         let mut min = point(f32::INFINITY, f32::INFINITY);
         let mut max = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
         let mut length = 0.0;
         for curve in &self.input {
+            if shape.has_quad(curve) {
+                let radius = shape.radius();
+                let (top_left, bottom_right) = curve.quad_box();
+                min.x = min.x.fast_min(top_left.x + radius);
+                min.y = min.y.fast_min(top_left.y + radius);
+                max.x = max.x.fast_max(bottom_right.x - radius);
+                max.y = max.y.fast_max(bottom_right.y - radius);
+                length += bottom_right.x - top_left.x + bottom_right.y - top_left.y;
+                continue;
+            }
             // The extents of a monotone curve can be computed from its endpoints.
             min.x = min.x.fast_min(curve.min_x());
             max.x = max.x.fast_max(curve.max_x());
@@ -369,7 +408,6 @@ impl Binner {
     }
 
     fn find_spans(&mut self, grid: &Grid, shape: Shape) {
-        let margin = shape.margin();
         let cells = grid.rows * grid.columns;
         self.spans.clear();
         self.cell_ends.clear();
@@ -380,9 +418,21 @@ impl Binner {
             // This key sorts curves by leftmost x, which is used by the shader's early exit;
             // then by index, so that curves are totally ordered.
             let key = u64::from(ordered_bits(curve.min_x())) << 32 | index as u64;
-            for row in grid.row_of(curve.p0.y - margin)..=grid.row_of(curve.p1.y + margin) {
+            let is_quad = shape.has_quad(curve);
+            let (margin, top, bottom) = if is_quad {
+                let (top_left, bottom_right) = curve.quad_box();
+                (shape.pixel_margin(), top_left.y, bottom_right.y)
+            } else {
+                (shape.margin(), curve.p0.y, curve.p1.y)
+            };
+            for row in grid.row_of(top - margin)..=grid.row_of(bottom + margin) {
                 let row_top = grid.y(row);
-                let (low, high) = curve.x_range(row_top - margin, grid.y(row + 1) + margin);
+                let (row_start, row_end) = (row_top - margin, grid.y(row + 1) + margin);
+                let (low, high) = if is_quad {
+                    curve.quad_x_range(row_start, row_end)
+                } else {
+                    curve.x_range(row_start, row_end)
+                };
                 let first = grid.column_of(low - margin);
                 let last = grid.column_of(high + margin);
                 let cell = row * grid.columns + first;
@@ -486,7 +536,7 @@ impl Binner {
                             winding = 1;
                             Some((cell.top_left(), cell.bottom_right()))
                         } else {
-                            cell.near(shape.margin(), listed(keys, input, list))
+                            cell.near(shape, listed(keys, input, list))
                         }
                     }
                 };
@@ -716,9 +766,23 @@ impl Cell {
         point(self.right, self.bottom)
     }
 
-    /// Whether every pixel is entirely within `radius` of the same segment.
+    /// Whether every pixel is entirely within `radius` of the same segment, or in the same
+    /// quadrilateral.
     fn is_within(self, radius: f32, segment: &PathCurve) -> bool {
+        if segment.sign == 0. {
+            let center = point((self.left + self.right) / 2., (self.top + self.bottom) / 2.);
+            let half = point(self.right - center.x, self.bottom - center.y);
+            return segment.quad_edges().into_iter().all(|(corner, normal)| {
+                let offset = center - corner;
+                let reach = normal.x.abs() * half.x + normal.y.abs() * half.y + DIAGONAL_MARGIN;
+                offset.x * normal.x + offset.y * normal.y + reach <= 0.
+            });
+        }
         let radius = radius - DIAGONAL_MARGIN;
+        let has_cut = |corner| {
+            let beyond = segment.distance_beyond_cut(corner);
+            beyond.is_some_and(|distance| distance > -DIAGONAL_MARGIN)
+        };
         // What is within a distance of a segment is convex, so checking the corners is enough.
         radius > 0.0
             && [
@@ -728,23 +792,34 @@ impl Cell {
                 self.bottom_right(),
             ]
             .into_iter()
-            .all(|corner| segment.distance_squared(corner) <= radius * radius)
+            .all(|corner| segment.distance_squared(corner) <= radius * radius && !has_cut(corner))
     }
 
-    /// The part of the cell that is within `margin` of the bounds of `segments`, if any.
+    /// The part of the cell that is near what the bounds of `segments` cover, if any.
     fn near<'a>(
         self,
-        margin: f32,
+        shape: Shape,
         segments: impl Iterator<Item = &'a PathCurve>,
     ) -> Option<(Point<f32>, Point<f32>)> {
         let mut min = point(f32::INFINITY, f32::INFINITY);
         let mut max = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
         for segment in segments {
-            min.x = min.x.fast_min(segment.min_x());
-            max.x = max.x.fast_max(segment.max_x());
-            min.y = min.y.fast_min(segment.p0.y);
-            max.y = max.y.fast_max(segment.p1.y);
+            let (top_left, bottom_right, radius) = if shape.has_quad(segment) {
+                let (top_left, bottom_right) = segment.quad_box();
+                (top_left, bottom_right, 0.)
+            } else {
+                (
+                    point(segment.min_x(), segment.p0.y),
+                    point(segment.max_x(), segment.p1.y),
+                    shape.radius(),
+                )
+            };
+            min.x = min.x.fast_min(top_left.x - radius);
+            max.x = max.x.fast_max(bottom_right.x + radius);
+            min.y = min.y.fast_min(top_left.y - radius);
+            max.y = max.y.fast_max(bottom_right.y + radius);
         }
+        let margin = shape.pixel_margin();
         let left = (min.x - margin).fast_max(self.left);
         let top = (min.y - margin).fast_max(self.top);
         let right = (max.x + margin).fast_min(self.right);
@@ -866,6 +941,67 @@ impl PathCurve {
             0.0
         };
         offset - self.b * t
+    }
+
+    /// How far `position` is beyond the cut of a segment, if it has one.
+    pub(super) fn distance_beyond_cut(&self, position: Point<f32>) -> Option<f32> {
+        let normal = self.a;
+        let offset = position - self.p0;
+        (normal != Point::default()).then(|| offset.x * normal.x + offset.y * normal.y - self.sign)
+    }
+
+    /// Whether a piece of a stroke isn't a segment that is round everywhere.
+    fn is_shaped(&self) -> bool {
+        self.sign == 0. || self.a != Point::default()
+    }
+
+    fn quad_corners(&self) -> [Point<f32>; 4] {
+        [self.p0, self.p0 + self.a, self.p1, self.p0 + self.b]
+    }
+
+    /// The corners of the box around a quadrilateral.
+    fn quad_box(&self) -> (Point<f32>, Point<f32>) {
+        let corners = self.quad_corners();
+        let [min, max] = [f32::fast_min, f32::fast_max].map(|pick: fn(f32, f32) -> f32| {
+            corners[1..]
+                .iter()
+                .fold(corners[0], |a, b| point(pick(a.x, b.x), pick(a.y, b.y)))
+        });
+        (min, max)
+    }
+
+    /// The x extent of a quadrilateral between two heights.
+    fn quad_x_range(&self, top: f32, bottom: f32) -> (f32, f32) {
+        let corners = self.quad_corners();
+        let mut range = (f32::INFINITY, f32::NEG_INFINITY);
+        for index in 0..4 {
+            let edge = Self::line(corners[index], corners[(index + 1) % 4]);
+            if edge.p0.y <= bottom && edge.p1.y >= top {
+                let (low, high) = edge.x_range(top, bottom);
+                range = (range.0.fast_min(low), range.1.fast_max(high));
+            }
+        }
+        if range.0 > range.1 {
+            // Rounding can put a cell just outside of it.
+            return (self.p0.x, self.p0.x);
+        }
+        range
+    }
+
+    /// A corner on each edge of a quadrilateral, and the direction out of it there, or zero if the edge
+    /// has no length. Rounding can also move two corners that are the same apart.
+    pub(super) fn quad_edges(&self) -> [(Point<f32>, Point<f32>); 4] {
+        let corners = self.quad_corners();
+        [0, 1, 2, 3].map(|index| {
+            let along = corners[(index + 1) % 4] - corners[index];
+            let length = along.x.hypot(along.y);
+            let normal = if length >= 1e-3 {
+                point(along.y / length, -along.x / length)
+            } else {
+                Point::default()
+            };
+            (corners[index], normal)
+        })
     }
 
     fn step(&self) -> i32 {
@@ -1014,29 +1150,15 @@ mod tests {
         );
         curved_fill.close();
 
-        let mut stroke = PathBuilder::stroke(px(2.));
-        stroke.move_to(point(px(80.3), px(500.7)));
-        stroke.cubic_bezier_to(
+        let mut cubic_fill = PathBuilder::fill();
+        cubic_fill.move_to(point(px(80.3), px(500.7)));
+        cubic_fill.cubic_bezier_to(
             point(px(900.), px(250.)),
             point(px(300.), px(50.)),
             point(px(700.), px(800.)),
         );
 
-        let mut dashed = PathBuilder::stroke(px(3.)).dash_array(&[px(9.), px(4.)]);
-        dashed.move_to(point(px(50.3), px(10.7)));
-        dashed.arc_to(
-            point(px(40.), px(40.)),
-            px(0.),
-            false,
-            true,
-            point(px(90.3), px(50.7)),
-        );
-
-        for (name, builder) in [
-            ("curved fill", curved_fill),
-            ("stroke", stroke),
-            ("dashed stroke", dashed),
-        ] {
+        for (name, builder) in [("curved fill", curved_fill), ("cubic fill", cubic_fill)] {
             let PathShape::Fill { curves, .. } = builder.build().unwrap().shape else {
                 panic!("{name} isn't filled");
             };

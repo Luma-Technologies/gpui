@@ -1,3 +1,4 @@
+mod corners;
 mod stroke;
 mod winding;
 
@@ -35,8 +36,8 @@ pub enum PathStyle {
 
 /// How to stroke a path.
 ///
-/// Strokes with both [`LineCap::Round`] and [`LineJoin::Round`] are by far the cheapest to draw,
-/// because they don't need an outline. Prefer them for freehand drawing.
+/// Strokes with both [`LineCap::Round`] and [`LineJoin::Round`] are the cheapest to draw. Prefer them
+/// for freehand drawing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StrokeOptions {
     /// Width of the stroke.
@@ -308,20 +309,12 @@ impl PathBuilder {
         let shape = match self.style {
             PathStyle::Stroke(options) => {
                 let line = Self::dashed_line(&path, self.dash_array.as_deref());
-                let is_round =
-                    options.line_cap == LineCap::Round && options.line_join == LineJoin::Round;
-                if is_round {
-                    let line = stroke::center_line(line.as_ref(), options.line_width);
-                    PathShape::Stroke {
-                        bounds: stroke::line_bounds(&line),
-                        line: line.into(),
-                        width: options.line_width,
-                    }
-                } else {
-                    PathShape::Fill {
-                        curves: Self::stroke_outline(line, &options)?.into(),
-                        even_odd: false,
-                    }
+                let (line, contours) = stroke::center_line(line.as_ref(), options.line_width);
+                PathShape::Stroke {
+                    bounds: stroke::covered_bounds(&line, &contours, &options),
+                    line: line.into(),
+                    contours: contours.into(),
+                    options,
                 }
             }
             PathStyle::Fill(options) => PathShape::Fill {
@@ -349,51 +342,6 @@ impl PathBuilder {
         })
     }
 
-    fn stroke_outline(
-        line: Option<tiny_skia_path::Path>,
-        options: &StrokeOptions,
-    ) -> Result<Vec<PathCurve>, Error> {
-        let outline = line.and_then(|line| {
-            line.stroke(
-                &tiny_skia_path::Stroke {
-                    width: options.line_width,
-                    miter_limit: options.miter_limit,
-                    line_cap: match options.line_cap {
-                        LineCap::Butt => tiny_skia_path::LineCap::Butt,
-                        LineCap::Square => tiny_skia_path::LineCap::Square,
-                        LineCap::Round => tiny_skia_path::LineCap::Round,
-                    },
-                    line_join: match options.line_join {
-                        LineJoin::Miter => tiny_skia_path::LineJoin::Miter,
-                        LineJoin::MiterClip => tiny_skia_path::LineJoin::MiterClip,
-                        LineJoin::Round => tiny_skia_path::LineJoin::Round,
-                        LineJoin::Bevel => tiny_skia_path::LineJoin::Bevel,
-                    },
-                    dash: None,
-                },
-                STROKE_RESOLUTION_SCALE,
-            )
-        });
-        let Some(outline) = outline else {
-            return Ok(Vec::new());
-        };
-
-        let mut output = Outline::default();
-        let at = |p: tiny_skia_path::Point| point(p.x, p.y);
-        for segment in outline.segments() {
-            match segment {
-                tiny_skia_path::PathSegment::MoveTo(p) => output.move_to(at(p)),
-                tiny_skia_path::PathSegment::LineTo(p) => output.line_to(at(p)),
-                tiny_skia_path::PathSegment::QuadTo(ctrl, p) => output.curve_to(at(p), at(ctrl)),
-                tiny_skia_path::PathSegment::CubicTo(ctrl1, ctrl2, p) => {
-                    output.cubic_to(at(p), at(ctrl1), at(ctrl2))
-                }
-                tiny_skia_path::PathSegment::Close => output.close(),
-            }
-        }
-        output.into_curves()
-    }
-
     /// Convert a lyon path into a fill, closing every subpath.
     fn fill_outline(path: &lyon_path::Path) -> Result<Vec<PathCurve>, Error> {
         let mut output = Outline::default();
@@ -417,6 +365,9 @@ impl PathBuilder {
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PathCurve {
+    // Strokes use straight segments, where `a` and `sign` have another meaning. If the sign is zero,
+    // these are the corners of a quadrilateral instead. Otherwise, `a` is the direction of a cut, or
+    // zero. See `quad` and `with_cut`.
     pub p0: Point<f32>,
     pub p1: Point<f32>,
     pub a: Point<f32>,
@@ -454,13 +405,23 @@ enum PathShape {
         curves: Arc<[PathCurve]>,
         even_odd: bool,
     },
-    /// Everything within half of `width` of the line.
+    /// What is beside a line, and what its ends and corners add.
     Stroke {
         line: Arc<[CenterCurve]>,
-        /// The corners of the box around the line.
+        contours: Arc<[Contour]>,
+        /// The corners of the box around what the stroke covers.
         bounds: [Point<f32>; 2],
-        width: f32,
+        options: StrokeOptions,
     },
+}
+
+/// A connected part of a line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Contour {
+    /// The index after its last curve.
+    end: usize,
+    /// Whether it has a corner instead of ends where it started.
+    closed: bool,
 }
 
 /// A piece of the line through the middle of a stroke.
@@ -504,14 +465,19 @@ impl Path {
             },
             PathShape::Stroke {
                 line,
+                contours,
                 bounds,
-                width,
+                options,
             } => {
                 let transform = |p: Point<f32>| p * scale + offset;
                 PathShape::Stroke {
                     line: line.iter().map(|curve| curve.map(transform)).collect(),
+                    contours: contours.clone(),
                     bounds: bounds.map(transform),
-                    width: width * scale,
+                    options: StrokeOptions {
+                        line_width: options.line_width * scale,
+                        ..*options
+                    },
                 }
             }
         };
@@ -525,12 +491,11 @@ impl Path {
         }
     }
 
-    /// Half of the width of a stroke that is painted from its center line, in logical pixels, or
-    /// zero for anything else.
+    /// Half of the width of a stroke, in logical pixels, or zero for a fill.
     pub(crate) fn stroke_radius(&self) -> f32 {
         match self.shape {
             PathShape::Fill { .. } => 0.,
-            PathShape::Stroke { width, .. } => width / 2.,
+            PathShape::Stroke { options, .. } => options.line_width / 2.,
         }
     }
 
@@ -541,9 +506,10 @@ impl Path {
             PathShape::Fill { curves, even_odd } => winding::bin_fill(curves, *even_odd, scale),
             PathShape::Stroke {
                 line,
+                contours,
                 bounds,
-                width,
-            } => winding::bin_stroke(line, *bounds, width / 2., scale, visible),
+                options,
+            } => winding::bin_stroke(line, contours, *bounds, options, scale, visible),
         }
     }
 }
@@ -649,6 +615,50 @@ impl PathCurve {
             a: point(0.0, 0.0),
             b: point(p1.x - p0.x, p1.y - p0.y),
             sign,
+            pad: 0,
+        }
+    }
+
+    /// Leaves out what is beyond a cut from what a segment of a stroke covers.
+    ///
+    /// Segments don't have a use for `a` and `sign` otherwise. They become the direction of the cut and
+    /// how far it is from the first point in that direction.
+    fn with_cut(self, cut: corners::Cut) -> Self {
+        let offset = cut.position - self.p0.map(f64::from);
+        let distance = (offset.x * cut.normal.x + offset.y * cut.normal.y) as f32;
+        Self {
+            a: cut.normal.map(|length| length as f32),
+            // Zero is for quadrilaterals.
+            sign: if distance == 0. { 1e-6 } else { distance },
+            ..self
+        }
+    }
+
+    /// A convex quadrilateral, for strokes. Two of its corners can be the same.
+    ///
+    /// The other points are relative to the first corner, which is the leftmost one. The shader relies
+    /// on that. The corners are in the order `p0`, `a`, `p1`, `b`, and clockwise if y points down.
+    fn quad(mut corners: [Point<f64>; 4]) -> Self {
+        let diagonals = [corners[2] - corners[0], corners[3] - corners[1]];
+        if diagonals[0].x * diagonals[1].y < diagonals[0].y * diagonals[1].x {
+            corners.reverse();
+        }
+        let mut corners = corners.map(|corner| corner.map(|length| length as f32));
+        let leftmost = (1..4).fold(0, |leftmost, index| {
+            if corners[index].x < corners[leftmost].x {
+                index
+            } else {
+                leftmost
+            }
+        });
+        corners.rotate_left(leftmost);
+        let [p0, a, p1, b] = corners;
+        Self {
+            p0,
+            p1,
+            a: a - p0,
+            b: b - p0,
+            sign: 0.,
             pad: 0,
         }
     }

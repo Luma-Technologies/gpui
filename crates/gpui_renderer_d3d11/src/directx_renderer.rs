@@ -171,6 +171,8 @@ struct DirectXRenderPipelines {
     quad_pipeline: PipelineState<Quad>,
     opaque_quad_pipeline: OpaqueQuadPipeline,
     path_tile_pipeline: PipelineState<PathTile>,
+    /// Replaces the pipeline's fragment shader for paths that include shaped strokes.
+    shaped_path_tile_fragment: ID3D11PixelShader,
     path_curves: StructuredBuffer<PathCurve>,
     path_paints: StructuredBuffer<PathPaint>,
     underline_pipeline: PipelineState<Underline>,
@@ -627,11 +629,10 @@ impl D3D11Renderer {
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
+                    let paths = &scene.paths[range];
+                    path_tile_cursor += paths.iter().map(PaintedPath::tile_count).sum::<usize>();
+                    let is_shaped = paths.iter().any(PaintedPath::is_shaped);
+                    self.draw_paths(tiles_start..path_tile_cursor, is_shaped)
                 }
                 PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
@@ -982,13 +983,21 @@ impl D3D11Renderer {
         )
     }
 
-    fn draw_paths(&mut self, tile_range: Range<usize>) -> Result<()> {
+    /// `is_shaped` is whether some of the paths are shaped strokes.
+    fn draw_paths(&mut self, tile_range: Range<usize>, is_shaped: bool) -> Result<()> {
         if tile_range.is_empty() {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.path_tile_pipeline.draw_range(
+        let pipeline = &self.pipelines.path_tile_pipeline;
+        let fragment = if is_shaped {
+            &self.pipelines.shaped_path_tile_fragment
+        } else {
+            &pipeline.fragment
+        };
+        pipeline.draw_range_with_fragment(
             &devices.device_context,
+            fragment,
             self.globals
                 .batch_params_buffer
                 .as_ref()
@@ -1270,6 +1279,10 @@ impl DirectXRenderPipelines {
             64,
             create_blend_state(device)?,
         )?;
+        let shaped_path_tile_fragment = create_fragment_shader(
+            device,
+            shader_bytes(ShaderModule::ShapedPathTile, ShaderStage::Fragment)?,
+        )?;
         let path_curves = StructuredBuffer::new(device, "path_curves", 256)?;
         let path_paints = StructuredBuffer::new(device, "path_paints", 64)?;
         let underline_pipeline = PipelineState::new(
@@ -1319,6 +1332,7 @@ impl DirectXRenderPipelines {
             quad_pipeline,
             opaque_quad_pipeline,
             path_tile_pipeline,
+            shaped_path_tile_fragment,
             path_curves,
             path_paints,
             underline_pipeline,
@@ -1510,6 +1524,23 @@ impl<T> PipelineState<T> {
         first_instance: u32,
         instance_count: u32,
     ) -> Result<()> {
+        self.draw_range_with_fragment(
+            device_context,
+            &self.fragment,
+            batch_params_buffer,
+            first_instance,
+            instance_count,
+        )
+    }
+
+    fn draw_range_with_fragment(
+        &self,
+        device_context: &ID3D11DeviceContext,
+        fragment: &ID3D11PixelShader,
+        batch_params_buffer: &ID3D11Buffer,
+        first_instance: u32,
+        instance_count: u32,
+    ) -> Result<()> {
         self.ensure_range(first_instance, instance_count)?;
         update_batch_start(device_context, batch_params_buffer, first_instance)?;
         set_pipeline_state(
@@ -1517,7 +1548,7 @@ impl<T> PipelineState<T> {
             slice::from_ref(&self.instances.view),
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             &self.vertex,
-            &self.fragment,
+            fragment,
             &self.blend_state,
             &self.depth_stencil_state,
         );
@@ -2199,6 +2230,8 @@ pub(crate) mod shader_resources {
         Shadow,
         Underline,
         PathTile,
+        /// Only has a fragment shader of its own.
+        ShapedPathTile,
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
@@ -2227,8 +2260,13 @@ pub(crate) mod shader_resources {
             (ShaderModule::Shadow, ShaderStage::Fragment) => compiled_shader!("shadow_ps"),
             (ShaderModule::Underline, ShaderStage::Vertex) => compiled_shader!("underline_vs"),
             (ShaderModule::Underline, ShaderStage::Fragment) => compiled_shader!("underline_ps"),
-            (ShaderModule::PathTile, ShaderStage::Vertex) => compiled_shader!("path_tile_vs"),
+            (ShaderModule::PathTile | ShaderModule::ShapedPathTile, ShaderStage::Vertex) => {
+                compiled_shader!("path_tile_vs")
+            }
             (ShaderModule::PathTile, ShaderStage::Fragment) => compiled_shader!("path_tile_ps"),
+            (ShaderModule::ShapedPathTile, ShaderStage::Fragment) => {
+                compiled_shader!("shaped_path_tile_ps")
+            }
             (ShaderModule::MonochromeSprite, ShaderStage::Vertex) => {
                 compiled_shader!("monochrome_sprite_vs")
             }

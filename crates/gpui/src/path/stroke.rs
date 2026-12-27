@@ -1,13 +1,15 @@
-//! Strokes with round caps and joins, by distance.
+//! Strokes, by their distance from a line.
 //!
-//! Such a stroke covers everything within half of its width of the line through its middle. So
-//! instead of outlining it, we split the line into straight segments, and the GPU calculates which
-//! parts of each pixel are that close to any of them. Parts that several segments cover count once,
-//! so they don't show through each other in translucent strokes.
+//! A stroke with round caps and joins covers everything within half of its width of the line through
+//! its middle. So instead of outlining it, we split the line into straight segments, and the GPU
+//! calculates which parts of each pixel are that close to any of them. Parts that several segments
+//! cover count once, so they don't show through each other in translucent strokes. For other caps and
+//! joins, see [`corners`](super::corners).
 //!
 //! The segments are binned into tiles like the curves of a fill; see [`winding`](super::winding).
 
-use super::{CenterCurve, winding::DIAGONAL_MARGIN};
+pub(super) use super::corners::Shaper;
+use super::{CenterCurve, Contour, StrokeOptions, corners, winding::DIAGONAL_MARGIN};
 use crate::{Bounds, PathCurve, Point, point};
 use lyon_path::geom::{Box2D, CubicBezierSegment, QuadraticBezierSegment};
 
@@ -16,7 +18,7 @@ use lyon_path::geom::{Box2D, CubicBezierSegment, QuadraticBezierSegment};
 const FLATNESS: f64 = 0.02;
 
 impl CenterCurve {
-    fn is_point(&self) -> bool {
+    pub(super) fn is_point(&self) -> bool {
         match self {
             Self::Line { from, to } => from == to,
             Self::Quadratic { from, ctrl, to } => from == ctrl && from == to,
@@ -54,7 +56,76 @@ impl CenterCurve {
         }
     }
 
-    fn end(&self) -> Point<f32> {
+    pub(super) fn as_cubic(&self) -> [Point<f64>; 4] {
+        let precise = |p: Point<f32>| p.map(f64::from);
+        match *self {
+            Self::Line { from, to } => [from, from, to, to].map(precise),
+            Self::Quadratic { from, ctrl, to } => {
+                let [from, ctrl, to] = [from, ctrl, to].map(precise);
+                let two_thirds = |p: Point<f64>| p + (ctrl - p) * (2. / 3.);
+                [from, two_thirds(from), two_thirds(to), to]
+            }
+            Self::Cubic {
+                from,
+                ctrl1,
+                ctrl2,
+                to,
+            } => [from, ctrl1, ctrl2, to].map(precise),
+        }
+    }
+
+    /// Calls `f` with where the curve turns around, and whether that's horizontally.
+    pub(super) fn for_each_extremum(&self, mut f: impl FnMut(Point<f64>, bool)) {
+        let at = |p: Point<f32>| lyon_path::geom::point(f64::from(p.x), f64::from(p.y));
+        match *self {
+            Self::Line { .. } => {}
+            Self::Quadratic { from, ctrl, to } => {
+                let [from, ctrl, to] = [from, ctrl, to].map(at);
+                let curve = QuadraticBezierSegment { from, ctrl, to };
+                for (t, is_horizontal) in [
+                    (curve.local_x_extremum_t(), true),
+                    (curve.local_y_extremum_t(), false),
+                ] {
+                    if let Some(t) = t {
+                        let p = curve.sample(t);
+                        f(point(p.x, p.y), is_horizontal);
+                    }
+                }
+            }
+            Self::Cubic {
+                from,
+                ctrl1,
+                ctrl2,
+                to,
+            } => {
+                let [from, ctrl1, ctrl2, to] = [from, ctrl1, ctrl2, to].map(at);
+                let curve = CubicBezierSegment {
+                    from,
+                    ctrl1,
+                    ctrl2,
+                    to,
+                };
+                curve.for_each_local_x_extremum_t(&mut |t| {
+                    let p = curve.sample(t);
+                    f(point(p.x, p.y), true);
+                });
+                curve.for_each_local_y_extremum_t(&mut |t| {
+                    let p = curve.sample(t);
+                    f(point(p.x, p.y), false);
+                });
+            }
+        }
+    }
+
+    pub(super) fn start(&self) -> Point<f32> {
+        match *self {
+            Self::Line { from, .. } | Self::Quadratic { from, .. } | Self::Cubic { from, .. } => {
+                from
+            }
+        }
+    }
+
+    pub(super) fn end(&self) -> Point<f32> {
         match *self {
             Self::Line { to, .. } | Self::Quadratic { to, .. } | Self::Cubic { to, .. } => to,
         }
@@ -62,12 +133,16 @@ impl CenterCurve {
 }
 
 /// The line through the middle of a stroke of `path`, or nothing if it can't be stroked.
-pub(super) fn center_line(path: Option<&tiny_skia_path::Path>, width: f32) -> Vec<CenterCurve> {
+pub(super) fn center_line(
+    path: Option<&tiny_skia_path::Path>,
+    width: f32,
+) -> (Vec<CenterCurve>, Vec<Contour>) {
     let Some(path) = path.filter(|_| width > 0. && width.is_finite()) else {
-        return Vec::new();
+        return Default::default();
     };
     let at = |p: tiny_skia_path::Point| point(p.x, p.y);
     let mut line = Vec::with_capacity(path.len());
+    let mut contours: Vec<Contour> = Vec::new();
     let mut start = Point::default();
     let mut from = start;
     let mut is_empty = true;
@@ -97,8 +172,11 @@ pub(super) fn center_line(path: Option<&tiny_skia_path::Path>, width: f32) -> Ve
             }
             // Closing a contour without length draws a dot.
             tiny_skia_path::PathSegment::Close => {
-                if !is_empty && from == start {
-                    continue;
+                if !is_empty && let Some(contour) = contours.last_mut() {
+                    contour.closed = true;
+                    if from == start {
+                        continue;
+                    }
                 }
                 line.push(CenterCurve::Line { from, to: start });
             }
@@ -111,14 +189,42 @@ pub(super) fn center_line(path: Option<&tiny_skia_path::Path>, width: f32) -> Ve
                 line.swap_remove(line.len() - 2);
             }
         }
+        if is_empty {
+            contours.push(Contour {
+                end: 0,
+                closed: false,
+            });
+        }
+        if let Some(contour) = contours.last_mut() {
+            contour.end = line.len();
+        }
         is_empty = false;
         from = line.last().map_or(start, CenterCurve::end);
     }
-    line
+    (line, contours)
+}
+
+/// The corners of the box around what a stroke covers, or zero if there is no line.
+pub(super) fn covered_bounds(
+    line: &[CenterCurve],
+    contours: &[Contour],
+    options: &StrokeOptions,
+) -> [Point<f32>; 2] {
+    if !options.is_round() {
+        return corners::covered_bounds(line, contours, options);
+    }
+    let [min, max] = line_bounds(line);
+    let radius = if line.is_empty() {
+        0.
+    } else {
+        options.line_width / 2.
+    };
+    let radius = point(radius, radius);
+    [min - radius, max + radius]
 }
 
 /// The corners of the box around `line`, or zero if there is no line.
-pub(super) fn line_bounds(line: &[CenterCurve]) -> [Point<f32>; 2] {
+fn line_bounds(line: &[CenterCurve]) -> [Point<f32>; 2] {
     let at = |p: Point<f32>| lyon_path::geom::point(f64::from(p.x), f64::from(p.y));
     let boxes = line.iter().map(|curve| match *curve {
         CenterCurve::Line { from, to } => Box2D::from_points([at(from), at(to)]),
@@ -148,7 +254,7 @@ pub(super) fn line_bounds(line: &[CenterCurve]) -> [Point<f32>; 2] {
 }
 
 /// Splits a line into the straight segments that it is drawn as, in device pixels.
-pub(super) struct Flattener<'a> {
+pub(super) struct Flattener<'a, S = PathCurve> {
     scale: f32,
     visible: Box2D<f64>,
     /// How far from a segment pixels can be covered. Farther ones are left out.
@@ -161,7 +267,9 @@ pub(super) struct Flattener<'a> {
     nearby: Box2D<f64>,
     /// How much of the current curve can still be split.
     remaining: usize,
-    segments: &'a mut Vec<PathCurve>,
+    /// If ends aren't round, how wide they are. Their direction shows, then.
+    end_radius: Option<f64>,
+    segments: &'a mut Vec<S>,
 }
 
 /// How many segments a curve is split into evenly, and at most.
@@ -176,13 +284,42 @@ const MAX_DEPTH: u32 = 64;
 /// GPU could not tell neighboring pixels apart, because it calculates in `f32`.
 const NEARBY: f64 = 4096.;
 
-impl<'a> Flattener<'a> {
+impl From<[Point<f64>; 2]> for PathCurve {
+    fn from(ends: [Point<f64>; 2]) -> Self {
+        let [from, to] = ends.map(|p| p.map(|length| length as f32));
+        Self::line(from, to)
+    }
+}
+
+impl<'a> Flattener<'a, [Point<f64>; 2]> {
+    /// For a stroke whose ends and corners aren't round. It covers pixels up to `reach` times its
+    /// radius away.
+    pub(super) fn for_shaping(
+        scale: f32,
+        visible: Bounds<f32>,
+        radius: f32,
+        reach: f64,
+        segments: &'a mut Vec<[Point<f64>; 2]>,
+    ) -> Self {
+        let reach = f64::from(radius) * reach + f64::from(DIAGONAL_MARGIN);
+        let flattener = Self::new(scale, visible, radius, segments);
+        Self {
+            reach,
+            covering_distance: None,
+            nearby: flattener.visible.inflate(reach + NEARBY, reach + NEARBY),
+            end_radius: Some(f64::from(radius)),
+            ..flattener
+        }
+    }
+}
+
+impl<'a, S: From<[Point<f64>; 2]>> Flattener<'a, S> {
     /// `visible` and `radius` are in device pixels.
     pub(super) fn new(
         scale: f32,
         visible: Bounds<f32>,
         radius: f32,
-        segments: &'a mut Vec<PathCurve>,
+        segments: &'a mut Vec<S>,
     ) -> Self {
         let radius = f64::from(radius);
         let reach = radius + f64::from(DIAGONAL_MARGIN);
@@ -203,6 +340,7 @@ impl<'a> Flattener<'a> {
             is_covered: false,
             nearby: visible.inflate(reach + NEARBY, reach + NEARBY),
             remaining: 0,
+            end_radius: None,
             segments,
         }
     }
@@ -238,6 +376,7 @@ impl<'a> Flattener<'a> {
             return;
         }
         let [from, ctrl1, ctrl2, to] = curve;
+        let end_radius = self.end_radius;
         // Splitting a cubic curve evenly into `n` segments leaves them at most `3 bend / 4n²` away
         // (Wang's formula).
         let bends = [from - ctrl1 * 2. + ctrl2, ctrl1 - ctrl2 * 2. + to];
@@ -258,14 +397,41 @@ impl<'a> Flattener<'a> {
         let cubed = to - from + (ctrl1 - ctrl2) * 3.;
         let squared = bends[0] * 3.;
         let linear = (ctrl1 - from) * 3.;
+        let at = |t: f64| ((cubed * t + squared) * t + linear) * t + from;
         let mut previous = from;
-        for index in 1..count {
-            let t = index as f64 / count as f64;
-            let next = ((cubed * t + squared) * t + linear) * t + from;
+        let mut add = |t: f64| {
+            let next = if t == 1. { to } else { at(t) };
             self.add_segment(previous, next);
             previous = next;
+        };
+        let step = 1. / count as f64;
+        let halvings = |end: Point<f64>, sign: f64, end_t: f64| {
+            // The direction of the first segment is about halfway between that of the curve here and
+            // at the other end of the segment, and halving it halves that.
+            let radius = end_radius?;
+            let near = at(end_t + sign * step * 1e-3) - end;
+            let far = at(end_t + sign * step) - end;
+            let turn = (near.x * far.y - near.y * far.x)
+                .abs()
+                .atan2(near.x * far.x + near.y * far.y);
+            Some((turn * radius / FLATNESS).log2().ceil().clamp(0., 12.) as i32)
+        };
+        let first = halvings(from, 1., 0.).unwrap_or(0);
+        let last = halvings(to, -1., 1.).unwrap_or(0);
+        if count == 1 && (first > 0 || last > 0) {
+            // Both ends are in the same one.
+            (1..=first).rev().for_each(|n| add(0.5_f64.powi(n + 1)));
+            add(0.5);
+            (1..=last).for_each(|n| add(1. - 0.5_f64.powi(n + 1)));
+            add(1.);
+            return;
         }
-        self.add_segment(previous, to);
+        (1..=first).rev().for_each(|n| add(step * 0.5_f64.powi(n)));
+        for index in 1..count {
+            add(index as f64 / count as f64);
+        }
+        (1..=last).for_each(|n| add(1. - step * 0.5_f64.powi(n)));
+        add(1.);
     }
 
     fn add_segment(&mut self, from: Point<f64>, to: Point<f64>) {
@@ -280,8 +446,7 @@ impl<'a> Flattener<'a> {
             self.is_covered = true;
             self.segments.clear();
         }
-        let [from, to] = [from, to].map(|p| p.map(|length| length as f32));
-        self.segments.push(PathCurve::line(from, to));
+        self.segments.push([from, to].into());
     }
 
     /// The part of a segment that is nearby.
@@ -323,7 +488,7 @@ impl<'a> Flattener<'a> {
         x * x + y * y > self.reach * self.reach
     }
 
-    fn covers_everything(&self, from: Point<f64>, to: Point<f64>) -> bool {
+    pub(super) fn covers_everything(&self, from: Point<f64>, to: Point<f64>) -> bool {
         let Some(distance) = self.covering_distance else {
             return false;
         };
@@ -352,12 +517,12 @@ impl<'a> Flattener<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         Background, ContentMask, PaintedPath, PathBuilder, PathStyle, Pixels, ScaledPixels, Scene,
         StrokeOptions, black,
-        path::{EVERYWHERE, PathShape},
+        path::{EVERYWHERE, Outline, PathShape},
         px, size,
     };
     use lyon_path::{LineCap, LineJoin};
@@ -375,10 +540,10 @@ mod tests {
         point(px(x), px(y))
     }
 
-    type Draw = fn(&mut PathBuilder);
+    pub(in crate::path) type Draw = fn(&mut PathBuilder);
 
     /// Lines with everything a stroke can have, within 100 by 100 pixels.
-    const LINES: [(&str, Draw); 9] = [
+    pub(in crate::path) const LINES: [(&str, Draw); 9] = [
         ("polyline", |path| {
             path.move_to(at(20., 20.));
             path.line_to(at(80., 30.));
@@ -434,7 +599,11 @@ mod tests {
         }),
     ];
 
-    fn build(draw: Draw, options: StrokeOptions, dashes: &[Pixels]) -> PathBuilder {
+    pub(in crate::path) fn build(
+        draw: Draw,
+        options: StrokeOptions,
+        dashes: &[Pixels],
+    ) -> PathBuilder {
         let mut path = PathBuilder::default().with_style(PathStyle::Stroke(options));
         if !dashes.is_empty() {
             path = path.dash_array(dashes);
@@ -449,13 +618,71 @@ mod tests {
         segments
     }
 
-    /// Whether the outline that other strokes are drawn with contains a position.
-    fn outline(draw: Draw, width: f32, dashes: &[Pixels]) -> impl Fn(Point<f32>) -> bool {
-        let options = round(width);
-        let path = build(draw, options, dashes).raw.build();
+    /// The outline that the stroke has according to tiny-skia.
+    fn stroke_outline(
+        line: Option<tiny_skia_path::Path>,
+        options: &StrokeOptions,
+    ) -> Vec<PathCurve> {
+        let outline = line.and_then(|line| {
+            line.stroke(
+                &tiny_skia_path::Stroke {
+                    width: options.line_width,
+                    miter_limit: options.miter_limit,
+                    line_cap: match options.line_cap {
+                        LineCap::Butt => tiny_skia_path::LineCap::Butt,
+                        LineCap::Square => tiny_skia_path::LineCap::Square,
+                        LineCap::Round => tiny_skia_path::LineCap::Round,
+                    },
+                    line_join: match options.line_join {
+                        LineJoin::Miter => tiny_skia_path::LineJoin::Miter,
+                        LineJoin::MiterClip => tiny_skia_path::LineJoin::MiterClip,
+                        LineJoin::Round => tiny_skia_path::LineJoin::Round,
+                        LineJoin::Bevel => tiny_skia_path::LineJoin::Bevel,
+                    },
+                    dash: None,
+                },
+                super::super::STROKE_RESOLUTION_SCALE,
+            )
+        });
+        let Some(outline) = outline else {
+            return Vec::new();
+        };
+
+        let mut output = Outline::default();
+        let at = |p: tiny_skia_path::Point| point(p.x, p.y);
+        for segment in outline.segments() {
+            match segment {
+                tiny_skia_path::PathSegment::MoveTo(p) => output.move_to(at(p)),
+                tiny_skia_path::PathSegment::LineTo(p) => output.line_to(at(p)),
+                tiny_skia_path::PathSegment::QuadTo(ctrl, p) => output.curve_to(at(p), at(ctrl)),
+                tiny_skia_path::PathSegment::CubicTo(ctrl1, ctrl2, p) => {
+                    output.cubic_to(at(p), at(ctrl1), at(ctrl2))
+                }
+                tiny_skia_path::PathSegment::Close => output.close(),
+            }
+        }
+        output.into_curves().unwrap()
+    }
+
+    /// Whether the outline of a stroke contains a position.
+    pub(in crate::path) fn outline(
+        draw: Draw,
+        options: &StrokeOptions,
+        dashes: &[Pixels],
+    ) -> impl Fn(Point<f32>) -> bool + use<> {
+        // Larger outlines are more precise.
+        const SCALE: f32 = 16.;
+        let path = build(draw, *options, dashes).raw.build();
         let line = PathBuilder::dashed_line(&path, (!dashes.is_empty()).then_some(dashes));
-        let curves = PathBuilder::stroke_outline(line, &options).unwrap();
+        let line = line
+            .and_then(|line| line.transform(tiny_skia_path::Transform::from_scale(SCALE, SCALE)));
+        let options = StrokeOptions {
+            line_width: options.line_width * SCALE,
+            ..*options
+        };
+        let curves = stroke_outline(line, &options);
         move |position| {
+            let position = position * SCALE;
             let winding: f32 = curves
                 .iter()
                 .filter(|curve| curve.p0.y <= position.y && position.y < curve.p1.y)
@@ -704,7 +931,7 @@ mod tests {
             for (width, dashes) in [(3., &[][..]), (14., &[]), (45., &[]), (6., &dashes)] {
                 let path = build(draw, round(width), dashes).build().unwrap();
                 assert!(matches!(path.shape, PathShape::Stroke { .. }));
-                let covers = outline(draw, width, dashes);
+                let covers = outline(draw, &round(width), dashes);
                 for scale in [0.5, 1.25, 4.] {
                     // Beyond the pixel's corners by as much as the outline can be off.
                     let reach = 0.75 + 0.2 * scale;
@@ -1207,7 +1434,7 @@ mod tests {
             let PathShape::Stroke { line, .. } = &path.shape else {
                 unreachable!()
             };
-            let mut segments = Vec::new();
+            let mut segments = Vec::<PathCurve>::new();
             let visible = WINDOW.map(|length| length.0);
             let mut flattener = Flattener::new(1., visible, width / 2., &mut segments);
             for curve in line.iter() {

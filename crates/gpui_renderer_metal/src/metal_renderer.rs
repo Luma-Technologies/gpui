@@ -130,6 +130,7 @@ pub struct MetalRenderer {
     shows_native_views: bool,
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    shaped_path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -302,6 +303,14 @@ impl MetalRenderer {
             "path_tile_fragment",
             Some(Blending::STRAIGHT_ALPHA),
         )?;
+        let shaped_path_tiles_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "shaped_path_tiles",
+            "path_tile_vertex",
+            "shaped_path_tile_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
         let shadows_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -414,6 +423,7 @@ impl MetalRenderer {
             shows_native_views: false,
             command_queue,
             path_tiles_pipeline_state,
+            shaped_path_tiles_pipeline_state,
             shadows_pipeline_state,
             quads_pipeline_state,
             opaque_quads_pipeline_state,
@@ -867,12 +877,16 @@ impl MetalRenderer {
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
+                    let paths = &scene.paths[range];
+                    path_tile_cursor += paths.iter().map(PaintedPath::tile_count).sum::<usize>();
+                    let pipeline_state = if paths.iter().any(PaintedPath::is_shaped) {
+                        &self.shaped_path_tiles_pipeline_state
+                    } else {
+                        &self.path_tiles_pipeline_state
+                    };
                     self.draw_path_tiles(
                         tiles_start..path_tile_cursor,
+                        pipeline_state,
                         instance_bindings,
                         &command_encoder,
                     )
@@ -1068,6 +1082,7 @@ impl MetalRenderer {
     fn draw_path_tiles(
         &self,
         tiles: Range<usize>,
+        pipeline_state: &ProtocolObject<dyn MTLRenderPipelineState>,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
@@ -1075,7 +1090,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.path_tiles_pipeline_state);
+        command_encoder.setRenderPipelineState(pipeline_state);
         // SAFETY: The scene's tile range and its curves and paints match the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {

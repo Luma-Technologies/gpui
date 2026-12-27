@@ -153,6 +153,7 @@ struct WgpuPipelines {
     opaque_quads: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_tiles: wgpu::RenderPipeline,
+    shaped_path_tiles: wgpu::RenderPipeline,
     underlines: wgpu::RenderPipeline,
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
@@ -1048,6 +1049,19 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let shaped_path_tiles = create_pipeline(
+            "shaped_path_tiles",
+            "vs_path_tile",
+            "fs_shaped_path_tile",
+            &layouts.globals,
+            &layouts.path_tiles,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            false,
+            &shader_module,
+        );
+
         let underlines = create_pipeline(
             "underlines",
             "vs_underline",
@@ -1176,6 +1190,7 @@ impl WgpuRendererCore {
             opaque_quads,
             shadows,
             path_tiles,
+            shaped_path_tiles,
             underlines,
             mono_sprites,
             subpixel_sprites,
@@ -1809,13 +1824,17 @@ impl WgpuRendererCore {
                     ),
                     PrimitiveBatch::Paths(range) => {
                         let tiles_start = path_tile_cursor;
-                        path_tile_cursor += scene.paths[range]
-                            .iter()
-                            .map(PaintedPath::tile_count)
-                            .sum::<usize>();
+                        let paths = &scene.paths[range];
+                        path_tile_cursor +=
+                            paths.iter().map(PaintedPath::tile_count).sum::<usize>();
+                        let pipeline = if paths.iter().any(PaintedPath::is_shaped) {
+                            &pipelines.shaped_path_tiles
+                        } else {
+                            &pipelines.path_tiles
+                        };
                         self.draw_instances(
                             &instance_bindings.path_tiles.tiles,
-                            &pipelines.path_tiles,
+                            pipeline,
                             instance_range(tiles_start..path_tile_cursor),
                             &mut pass,
                         )

@@ -188,7 +188,14 @@ fn painted_path(path: PathBuilder, color: Hsla) -> Result<PaintedPath> {
 
 /// A stroke of these points with round caps and joins.
 fn round_stroke(width: f32, points: &[(f32, f32)], color: Hsla) -> Result<PaintedPath> {
-    let mut path = round_stroke_path(width);
+    stroke_through(round_stroke_path(width), points, color)
+}
+
+fn stroke_through(
+    mut path: PathBuilder,
+    points: &[(f32, f32)],
+    color: Hsla,
+) -> Result<PaintedPath> {
     for (index, &(x, y)) in points.iter().enumerate() {
         let position = point(px(x), px(y));
         if index == 0 {
@@ -592,6 +599,269 @@ fn round_strokes_cover_as_much_of_each_pixel_as_they_should() -> Result<()> {
             assert!(mean < 0.012, "{name}: {mean} off on average, {width} wide");
         }
     }
+    Ok(())
+}
+
+/// The convex parts that a stroke without round ends and corners consists of: what is beside each
+/// segment, and what its corners and ends add.
+fn stroke_parts(points: &[(f32, f32)], options: &StrokeOptions) -> Vec<Vec<(f32, f32)>> {
+    let radius = options.line_width / 2.;
+    let add = |a: (f32, f32), b: (f32, f32), scale: f32| (a.0 + b.0 * scale, a.1 + b.1 * scale);
+    let segments: Vec<_> = segments_through(points)
+        .into_iter()
+        .map(|[from, to]| {
+            let along = (to.0 - from.0, to.1 - from.1);
+            let length = f32::hypot(along.0, along.1);
+            (from, to, (along.0 / length, along.1 / length))
+        })
+        .collect();
+    let beside = |from, to, along: (f32, f32)| {
+        let across = (-along.1, along.0);
+        vec![
+            add(from, across, radius),
+            add(to, across, radius),
+            add(to, across, -radius),
+            add(from, across, -radius),
+        ]
+    };
+    let mut parts: Vec<_> = segments
+        .iter()
+        .map(|&(from, to, along)| beside(from, to, along))
+        .collect();
+    if options.line_cap == LineCap::Square {
+        let (start, _, first) = segments[0];
+        let (_, end, last) = segments[segments.len() - 1];
+        parts.push(beside(add(start, first, -radius), start, first));
+        parts.push(beside(end, add(end, last, radius), last));
+    }
+    for corner in segments.windows(2) {
+        let ((_, at, before), (_, _, after)) = (corner[0], corner[1]);
+        // On the outside of the turn.
+        let side = if before.0 * after.1 < before.1 * after.0 {
+            -radius
+        } else {
+            radius
+        };
+        let from = add(at, (before.1, -before.0), side);
+        let to = add(at, (after.1, -after.0), side);
+        let mut part = vec![at, from];
+        let half_cos = ((1. + before.0 * after.0 + before.1 * after.1) / 2.).sqrt();
+        match options.line_join {
+            LineJoin::Miter if 1. / half_cos <= options.miter_limit => {
+                let half_sin = (1. - half_cos * half_cos).sqrt();
+                part.push(add(from, before, radius * half_sin / half_cos));
+            }
+            LineJoin::Miter | LineJoin::Bevel => {}
+            join => unreachable!("{join:?}"),
+        }
+        part.push(to);
+        parts.push(part);
+    }
+    parts
+}
+
+/// How much of the pixel at `(x, y)` these convex parts cover, by checking many positions in it.
+fn parts_share(parts: &[Vec<(f32, f32)>], x: usize, y: usize) -> f32 {
+    const STEPS: usize = 32;
+    let (left, top) = (x as f32, y as f32);
+    let is_inside = |part: &[(f32, f32)], (x, y): (f32, f32)| {
+        let sides = (0..part.len()).map(|index| {
+            let (from, to) = (part[index], part[(index + 1) % part.len()]);
+            (to.0 - from.0) * (y - from.1) - (to.1 - from.1) * (x - from.0)
+        });
+        sides.clone().all(|side| side >= 0.) || sides.clone().all(|side| side <= 0.)
+    };
+    let near: Vec<_> = parts
+        .iter()
+        .filter(|part| {
+            part.iter().any(|corner| corner.0 >= left)
+                && part.iter().any(|corner| corner.0 <= left + 1.)
+                && part.iter().any(|corner| corner.1 >= top)
+                && part.iter().any(|corner| corner.1 <= top + 1.)
+        })
+        .collect();
+    let pixel_corners = [(0., 0.), (1., 0.), (0., 1.), (1., 1.)].map(|(x, y)| (left + x, top + y));
+    if near.is_empty() {
+        return 0.;
+    }
+    if near
+        .iter()
+        .any(|part| pixel_corners.iter().all(|&corner| is_inside(part, corner)))
+    {
+        return 1.;
+    }
+    let covered = (0..STEPS * STEPS)
+        .filter(|index| {
+            let (column, row) = ((index % STEPS) as f32, (index / STEPS) as f32);
+            let steps = STEPS as f32;
+            let x = left + (column + (row + 0.5) / steps) / steps;
+            let y = top + (row + (column + 0.5) / steps) / steps;
+            near.iter().any(|part| is_inside(part, (x, y)))
+        })
+        .count();
+    covered as f32 / (STEPS * STEPS) as f32
+}
+
+/// They are drawn like round strokes, except near ends and corners.
+#[test]
+fn flat_ends_and_sharp_corners_cover_as_much_of_each_pixel_as_they_should() -> Result<()> {
+    const SIZE: usize = 64;
+    // The points are so close to each other that many are near both ends.
+    let wave = |points: usize| -> Vec<(f32, f32)> {
+        (0..points)
+            .map(|step| {
+                let t = step as f32 / (points - 1) as f32;
+                (14.3 + 35. * t, 32. + 11. * (t * 9.).sin())
+            })
+            .collect()
+    };
+    let star = (0..9)
+        .map(|step| {
+            let angle = step as f32 * 2.3;
+            (32. + 16. * angle.cos(), 32. + 16. * angle.sin())
+        })
+        .collect();
+    let lines: [(&str, Vec<(f32, f32)>); 5] = [
+        ("line", vec![(12.3, 40.1), (50.6, 23.4)]),
+        ("corner", vec![(16.2, 45.7), (30.4, 18.9), (47.3, 43.2)]),
+        ("sparse wave", wave(12)),
+        ("dense wave", wave(60)),
+        ("star", star),
+    ];
+    let styles = [
+        (LineCap::Butt, LineJoin::Miter),
+        (LineCap::Butt, LineJoin::Bevel),
+        (LineCap::Square, LineJoin::Miter),
+        (LineCap::Square, LineJoin::Bevel),
+    ];
+
+    let mut renderer = headless_renderer()?;
+    for ((name, points), (line_cap, line_join)) in lines
+        .iter()
+        .flat_map(|line| styles.map(|style| (line, style)))
+    {
+        for width in [0.25, 0.5, 1.5, 3.9, 4.1, 12.] {
+            let options = StrokeOptions {
+                line_width: width,
+                line_cap,
+                line_join,
+                ..Default::default()
+            };
+            let parts = stroke_parts(points, &options);
+            let path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+            scene.insert_primitive(stroke_through(path, points, gpui::black())?);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+            let (mut sum, mut edges) = (0., 0);
+            for (x, y) in (0..SIZE * SIZE).map(|index| (index % SIZE, index / SIZE)) {
+                let expected = parts_share(&parts, x, y);
+                let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
+                let error = (actual - expected).abs();
+                assert!(
+                    error < 0.06,
+                    "({x}, {y}) of the {name} is {actual} covered instead of {expected}, {options:?}"
+                );
+                if expected > 0. && expected < 1. {
+                    sum += error;
+                    edges += 1;
+                }
+            }
+            let mean = sum / edges as f32;
+            assert!(mean < 0.012, "{name}: {mean} off on average, {options:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Its pieces overlap, which must not show.
+#[test]
+fn translucent_strokes_with_corners_are_even() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    for (line_cap, line_join) in [
+        (LineCap::Butt, LineJoin::Miter),
+        (LineCap::Square, LineJoin::Bevel),
+        (LineCap::Butt, LineJoin::Round),
+    ] {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 128., 128., gpui::white()));
+        let path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+            line_width: 24.,
+            line_cap,
+            line_join,
+            ..Default::default()
+        }));
+        // Crosses itself at (40, 40).
+        let points = [
+            (20., 40.),
+            (100., 40.),
+            (100., 100.),
+            (40., 100.),
+            (40., 16.),
+        ];
+        let color = gpui::black().opacity(0.5);
+        scene.insert_primitive(stroke_through(path, &points, color)?);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(128, 128))?;
+        let is_square = line_cap == LineCap::Square;
+        let is_mitered = line_join == LineJoin::Miter;
+        for (x, y, is_covered) in [
+            (21, 29, true),
+            (21, 50, true),
+            (18, 40, is_square),
+            (9, 29, is_square),
+            (6, 40, false),
+            (29, 17, true),
+            (50, 13, is_square),
+            (40, 2, false),
+            (40, 40, true),
+            (48, 48, true),
+            (70, 50, true),
+            (100, 70, true),
+            (110, 29, is_mitered),
+            (110, 110, is_mitered),
+            (29, 110, is_mitered),
+            (113, 40, false),
+            (70, 70, false),
+        ] {
+            let level = if is_covered { 128 } else { 255 };
+            assert_pixel(&image, x, y, [level, level, level, 255]);
+        }
+    }
+    Ok(())
+}
+
+/// Paths next to each other are drawn together, with a different shader if a stroke needs that.
+#[test]
+fn strokes_with_corners_do_not_change_other_paths() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut images = Vec::new();
+    for has_corners in [false, true] {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+        let mut fill = PathBuilder::fill();
+        fill.move_to(point(px(4.3), px(6.1)));
+        fill.curve_to(point(px(28.4), px(26.6)), point(px(30.2), px(3.5)));
+        fill.close();
+        scene.insert_primitive(painted_path(fill, gpui::red())?);
+        for (width, y) in [(0.3, 8.), (1.2, 16.), (6., 26.)] {
+            let points = [(34., y), (45., y + 3.7), (58., y + 1.1)];
+            scene.insert_primitive(round_stroke(width, &points, gpui::blue())?);
+        }
+        if has_corners {
+            let points = [(6., 40.), (30., 58.), (58., 44.)];
+            let path = PathBuilder::stroke(px(5.));
+            scene.insert_primitive(stroke_through(path, &points, gpui::black())?);
+        }
+        scene.finish();
+        images.push(renderer.render_scene_to_image(&scene, device_size(64, 64))?);
+    }
+    for (x, y) in (0..64 * 36).map(|index| (index % 64, index / 64)) {
+        assert_pixel(&images[1], x, y, rgba_pixel(&images[0], x, y));
+    }
+    assert_pixel(&images[1], 30, 57, BLACK);
+    assert_pixel(&images[0], 30, 57, WHITE);
     Ok(())
 }
 
