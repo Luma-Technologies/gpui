@@ -39,8 +39,9 @@ impl CenterCurve {
         }
     }
 
-    /// Moves control points to the ends that they are very close to, like tiny-skia. Only rounding could
-    /// have put them elsewhere, and the curve would turn there within much less than a pixel.
+    /// If the curve is about straight, moves control points to the ends that they are very close to.
+    /// Only rounding could have put them elsewhere, and the curve would turn there within much less
+    /// than a pixel. tiny-skia draws such curves as lines, too.
     fn settled(self) -> Self {
         const NEARLY_ZERO: f32 = 1. / 4096.;
         // Tiny curves can be scaled up, so this must be tiny compared to them as well.
@@ -59,6 +60,21 @@ impl CenterCurve {
                 .max(distance(from, to)),
         };
         let nearby = NEARLY_ZERO.min(size * RELATIVELY_ZERO);
+        let ends = self.end().map(f64::from) - self.start().map(f64::from);
+        let is_straight = |ctrl: Point<f32>| {
+            let offset = ctrl.map(f64::from) - self.start().map(f64::from);
+            let sideways = ends.x * offset.y - ends.y * offset.x;
+            sideways.abs() <= f64::from(nearby) * ends.x.hypot(ends.y)
+        };
+        let is_straight = self.start() != self.end()
+            && match self {
+                Self::Line { .. } => true,
+                Self::Quadratic { ctrl, .. } => is_straight(ctrl),
+                Self::Cubic { ctrl1, ctrl2, .. } => is_straight(ctrl1) && is_straight(ctrl2),
+            };
+        if !is_straight {
+            return self;
+        }
         let settle = |ctrl: Point<f32>, ends: [Point<f32>; 2]| {
             let is_near = |end: &Point<f32>| distance(ctrl, *end) <= nearby;
             ends.into_iter().find(is_near).unwrap_or(ctrl)

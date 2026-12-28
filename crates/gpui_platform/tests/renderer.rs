@@ -939,6 +939,54 @@ fn long_tips_of_hairlines_get_thinner() -> Result<()> {
     Ok(())
 }
 
+/// The long line is near enough to the end of the short one to be cut off there. Tiles still have to
+/// list it wherever its edge is. The other lines only make tiles smaller.
+#[test]
+fn long_lines_before_a_flat_end_have_no_gaps() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut path = PathBuilder::stroke(px(4.));
+    let line = [(-1., 0.), (39., 0.), (2039., 34.8), (2039., 37.8)];
+    path.move_to(point(px(line[0].0), px(line[0].1)));
+    for (x, y) in &line[1..] {
+        path.line_to(point(px(*x), px(*y)));
+    }
+    for index in 0..60 {
+        let x = 33. * index as f32;
+        path.move_to(point(px(x), px(210.)));
+        path.line_to(point(px(x + 1.), px(211.)));
+    }
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 2048., 256., gpui::white()));
+    let path = path.build()?;
+    let mask = ContentMask {
+        bounds: Bounds {
+            origin: Default::default(),
+            size: Size {
+                width: px(2048.),
+                height: px(256.),
+            },
+        },
+    };
+    scene.insert_primitive(PaintedPath::new(path, 1., mask, gpui::black().into()));
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(2048, 256))?;
+    let slope = 34.8 / 2000.;
+    let half_height = 2. * f32::hypot(1., slope);
+    for x in 60..2030 {
+        let middle = (x as f32 + 0.5 - 39.) * slope;
+        let (top, bottom) = (middle - half_height, middle + half_height);
+        for y in 0..48 {
+            let expected = (bottom.min(y as f32 + 1.) - top.max(y as f32)).clamp(0., 1.);
+            let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
+            assert!(
+                (actual - expected).abs() < 0.05,
+                "({x}, {y}): {actual} instead of {expected}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The slope and the spacing of these hairlines are the same as those of the rows that the GPU
 /// divides pixels into, so all of them can be between rows, or all on one. The line across them is
 /// what makes it use rows in that direction.

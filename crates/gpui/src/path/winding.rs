@@ -479,13 +479,21 @@ impl Binner {
             } else {
                 (shape.margin(), curve.p0.y, curve.p1.y)
             };
+            let outline = match shape {
+                Shape::Fill { .. } => *curve,
+                // Its `a` is the direction of a cut.
+                Shape::Stroke { .. } => PathCurve {
+                    a: Point::default(),
+                    ..*curve
+                },
+            };
             for row in grid.row_of(top - margin)..=grid.row_of(bottom + margin) {
                 let row_top = grid.y(row);
                 let (row_start, row_end) = (row_top - margin, grid.y(row + 1) + margin);
                 let (low, high) = if is_quad {
                     curve.quad_x_range(row_start, row_end)
                 } else {
-                    curve.x_range(row_start, row_end)
+                    outline.x_range(row_start, row_end)
                 };
                 let first = grid.column_of(low - margin);
                 let last = grid.column_of(high + margin);

@@ -145,6 +145,10 @@ impl Corner {
         }
     }
 
+    fn between(options: &StrokeOptions, before: &Chord, after: &Chord) -> Self {
+        Self::new(options, before.end_directions[1], after.end_directions[0])
+    }
+
     /// The other side of it.
     fn inside(&self) -> Self {
         Self {
@@ -228,6 +232,9 @@ struct Chord {
     from: Point<f64>,
     to: Point<f64>,
     direction: Point<f64>,
+    /// The directions of the line where it starts and ends. If there is a corner, these are exact, even
+    /// if the chord is a part of a curve that turns.
+    end_directions: [Point<f64>; 2],
     /// Whether round segments cover what is between the previous one and this one, as within a curve.
     is_smooth: bool,
 }
@@ -377,6 +384,7 @@ impl<'a> Shaper<'a> {
             )
             .add(curve);
             self.fix_ends(curve, shows_direction, &mut segments);
+            let first_chord = chords.len();
             let mut is_smooth = match joint {
                 Joint::Smooth => true,
                 Joint::Corner => false,
@@ -391,9 +399,26 @@ impl<'a> Shaper<'a> {
                     from,
                     to,
                     direction,
+                    end_directions: [direction; 2],
                     is_smooth,
                 });
                 is_smooth = true;
+            }
+            // Parts of the curve can be out of sight.
+            let cubic = curve.as_cubic();
+            if let Some([first, last]) = end_directions(&cubic)
+                && !matches!(curve, CenterCurve::Line { .. })
+                && let [chord, ..] = &mut chords[first_chord..]
+            {
+                if shows_direction[0] && is_same(chord.from, cubic[0] * scale) {
+                    chord.end_directions[0] = first;
+                }
+                if let Some(chord) = chords.last_mut()
+                    && shows_direction[1]
+                    && is_same(chord.to, cubic[3] * scale)
+                {
+                    chord.end_directions[1] = last;
+                }
             }
         }
 
@@ -435,7 +460,17 @@ impl<'a> Shaper<'a> {
         let [Some([_, before]), Some([after, _])] = directions else {
             return Joint::Corner;
         };
-        let corner = Corner::new(self.options, before, after).simplified(self.radius);
+        // Around corners, round segments cover what the direction of a curve changes. But near flat ends,
+        // others replace them.
+        let line_join = match (self.options.line_join, self.options.line_cap) {
+            (LineJoin::Round, LineCap::Butt) => LineJoin::Bevel,
+            (line_join, _) => line_join,
+        };
+        let options = StrokeOptions {
+            line_join,
+            ..*self.options
+        };
+        let corner = Corner::new(&options, before, after).simplified(self.radius);
         match corner.between {
             Between::Arc => Joint::Smooth,
             Between::Straight | Between::Point(_) | Between::Clipped(_) => Joint::Corner,
@@ -503,7 +538,7 @@ impl<'a> Shaper<'a> {
                 let next = index + 1;
                 let next = if next == count && is_loop { 0 } else { next };
                 let (before, after) = (run.get(index)?, run.get(next)?);
-                let corner = Corner::new(self.options, before.direction, after.direction);
+                let corner = Corner::between(self.options, before, after);
                 Some(if after.is_smooth {
                     corner.rounded()
                 } else {
@@ -594,10 +629,17 @@ impl<'a> Shaper<'a> {
                 // it sweeps over. On the inside, that goes beyond what is beside the segments.
                 let chord_length = |chord: &Chord| length(chord.to - chord.from);
                 let shortest = chord_length(chord).min(chord_length(&run[next]));
-                if is_flat
-                    && run[next].is_smooth
-                    && self.radius * 2. * corner.half_turn[0] * corner.half_turn[1] > shortest
-                {
+                // How far that goes back along the segments, for a radius of one.
+                let [sin, cos] = corner.half_turn;
+                let depth = if sin < cos {
+                    2. * sin * cos
+                } else if cos > 1e-6 {
+                    1.
+                } else {
+                    // The line turns back at once, so it doesn't sweep over anything there.
+                    0.
+                };
+                if is_flat && run[next].is_smooth && self.radius * depth > shortest {
                     self.add_corner(&corner.inside(), chord.to, true);
                 }
             }
@@ -757,7 +799,7 @@ impl<'a> Shaper<'a> {
         after: &Chord,
         longer: &impl Fn(f64) -> f64,
     ) -> Point<f64> {
-        let corner = Corner::new(self.options, before.direction, after.direction);
+        let corner = Corner::between(self.options, before, after);
         if (corner.excess() * self.radius * self.radius).abs() < NEGLIGIBLE_AREA {
             return Point::default();
         }
@@ -1183,7 +1225,7 @@ pub(super) fn covered_bounds(
 mod tests {
     use super::*;
     use crate::{
-        ScaledPixels,
+        PathBuilder, PathStyle, ScaledPixels,
         path::{
             EVERYWHERE,
             stroke::tests::{Draw, LINES, build, outline},
@@ -1613,6 +1655,91 @@ mod tests {
                     pieces.len(),
                 );
             }
+        }
+    }
+
+    /// The tangent of the curve is just within the miter limit, but segments along it only have about
+    /// the same direction.
+    #[test]
+    fn miters_depend_on_the_exact_direction_of_curves() {
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        let options = StrokeOptions {
+            line_width: 20.,
+            ..Default::default()
+        };
+        let mut path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+        path.move_to(at(20., 64.));
+        path.curve_to(at(120., 84.), at(70., 64.));
+        path.line_to(at(70.39046, 90.23642));
+        let tiles = path.build().unwrap().bin(1., EVERYWHERE);
+        assert!(covers(&tiles, 10., point(149.5, 88.5)));
+        assert!(!covers(&tiles, 10., point(162., 88.5)));
+    }
+
+    /// However short a handle is, the curve starts in its direction.
+    #[test]
+    fn round_corners_after_curves_have_no_gaps_near_flat_ends() {
+        let draw: Draw = |path| {
+            path.move_to(point(px(30.9), px(62.8)));
+            path.line_to(point(px(31.3), px(63.3)));
+            path.curve_to(point(px(30.3), px(64.2)), point(px(31.1), px(64.5)));
+            path.line_to(point(px(30.3), px(65.1)));
+        };
+        let options = StrokeOptions {
+            line_width: 20.,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Round,
+            miter_limit: 4.,
+        };
+        let path = build(draw, options, &[]).build().unwrap();
+        let tiles = path.bin(3., EVERYWHERE);
+        // Beside the very end of the curve, on the outside.
+        let end = point(30.3, 64.2);
+        let along = point(-0.8, -0.3) * (1. / 0.8f32.hypot(0.3));
+        let position = end + point(along.y, -along.x) * 9.5 - along * 0.05;
+        assert!(outline(draw, &options, &[])(position));
+        assert!(covers(&tiles, path.stroke_radius() * 3., position * 3.));
+    }
+
+    #[test]
+    fn insides_of_tight_curves_have_no_gaps() {
+        // Turns around within a fraction of a pixel.
+        let draw: Draw = |path| {
+            path.move_to(point(px(48.228), px(71.558)));
+            path.cubic_bezier_to(
+                point(px(48.029), px(72.245)),
+                point(px(48.237), px(70.593)),
+                point(px(48.254), px(72.313)),
+            );
+            path.line_to(point(px(48.697), px(72.032)));
+        };
+        let options = StrokeOptions {
+            line_width: 6.,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Bevel,
+            miter_limit: 4.,
+        };
+        let path = build(draw, options, &[]).build().unwrap();
+        let tiles = path.bin(3., EVERYWHERE);
+        let position = point(45.618, 72.015);
+        assert!(outline(draw, &options, &[])(position));
+        assert!(covers(&tiles, path.stroke_radius() * 3., position * 3.));
+    }
+
+    #[test]
+    fn caps_follow_the_shortest_handles() {
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        let options = StrokeOptions {
+            line_width: 20.,
+            line_cap: LineCap::Square,
+            ..Default::default()
+        };
+        let mut path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+        path.move_to(at(40., 40.));
+        path.cubic_bezier_to(at(80., 40.), at(40., 40.0001), at(60., 50.));
+        let tiles = path.build().unwrap().bin(1., EVERYWHERE);
+        for (x, y, is_covered) in [(31.5, 31.5, true), (48.5, 31.5, true), (29., 40., false)] {
+            assert_eq!(covers(&tiles, 10., point(x, y)), is_covered, "({x}, {y})");
         }
     }
 
