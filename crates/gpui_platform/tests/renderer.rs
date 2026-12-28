@@ -906,27 +906,35 @@ fn strokes_much_smaller_than_a_pixel_are_faint() -> Result<()> {
 #[test]
 fn long_tips_of_hairlines_get_thinner() -> Result<()> {
     let mut renderer = headless_renderer()?;
-    let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
-        line_width: 0.28,
-        miter_limit: 64.,
-        ..Default::default()
-    }));
-    path.move_to(point(px(10.), px(20.1)));
-    path.line_to(point(px(30.), px(20.5)));
-    path.line_to(point(px(10.), px(20.9)));
-    let mut scene = Scene::default();
-    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
-    scene.insert_primitive(painted_path(path, gpui::black())?);
-    scene.finish();
-    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-    // It starts 0.28 high, and ends after 7 pixels.
-    for x in 30..40 {
-        let expected = 0.28 * ((37. - (x as f32 + 0.5)) / 7.).max(0.);
-        let actual = 1. - f32::from(rgba_pixel(&image, x, 20)[0]) / 255.;
-        assert!(
-            (actual - expected).abs() < 0.03,
-            "{x}: {actual} instead of {expected}"
-        );
+    for (line_width, is_curve) in [(0.28, false), (0.28, true), (0.14, false), (0.14, true)] {
+        let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+            line_width,
+            miter_limit: 64.,
+            ..Default::default()
+        }));
+        path.move_to(point(px(10.), px(20.1)));
+        let tip = point(px(30.), px(20.5));
+        if is_curve {
+            path.curve_to(tip, point(px(20.), px(20.3)));
+        } else {
+            path.line_to(tip);
+        }
+        path.line_to(point(px(10.), px(20.9)));
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+        scene.insert_primitive(painted_path(path, gpui::black())?);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        // It starts as high as the line is wide, and ends after 7 pixels if that is 0.28.
+        let end = 30. + line_width * 25.;
+        for x in 30..40 {
+            let expected = ((end - (x as f32 + 0.5)) / 25.).max(0.);
+            let actual = 1. - f32::from(rgba_pixel(&image, x, 20)[0]) / 255.;
+            assert!(
+                (actual - expected).abs() < 0.03,
+                "{x}: {actual} instead of {expected}, {line_width} wide, curve: {is_curve}"
+            );
+        }
     }
     Ok(())
 }

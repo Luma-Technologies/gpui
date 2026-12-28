@@ -43,11 +43,24 @@ impl CenterCurve {
     /// have put them elsewhere, and the curve would turn there within much less than a pixel.
     fn settled(self) -> Self {
         const NEARLY_ZERO: f32 = 1. / 4096.;
+        // Tiny curves can be scaled up, so this must be tiny compared to them as well.
+        const RELATIVELY_ZERO: f32 = 1. / 65536.;
+        let distance = |a: Point<f32>, b: Point<f32>| (a - b).x.hypot((a - b).y);
+        let size = match self {
+            Self::Line { from, to } => distance(from, to),
+            Self::Quadratic { from, ctrl, to } => distance(from, ctrl).max(distance(from, to)),
+            Self::Cubic {
+                from,
+                ctrl1,
+                ctrl2,
+                to,
+            } => distance(from, ctrl1)
+                .max(distance(from, ctrl2))
+                .max(distance(from, to)),
+        };
+        let nearby = NEARLY_ZERO.min(size * RELATIVELY_ZERO);
         let settle = |ctrl: Point<f32>, ends: [Point<f32>; 2]| {
-            let is_near = |end: &Point<f32>| {
-                let offset = ctrl - *end;
-                offset.x.hypot(offset.y) <= NEARLY_ZERO
-            };
+            let is_near = |end: &Point<f32>| distance(ctrl, *end) <= nearby;
             ends.into_iter().find(is_near).unwrap_or(ctrl)
         };
         match self {
@@ -1858,6 +1871,18 @@ pub(super) mod tests {
                 assert!((actual - expected).abs() < 0.2, "{name} at {center:?}");
             }
         }
+    }
+
+    /// Such as in a drawing whose coordinates go from zero to one.
+    #[test]
+    fn tiny_curves_keep_their_shape_when_scaled() {
+        let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round(5e-5)));
+        path.move_to(at(0., 0.));
+        path.curve_to(at(5e-4, 0.), at(0., 2.4e-4));
+        let path = path.build().unwrap().scaled(1e4, at(0., 0.));
+        let bounds = path.bin(1., EVERYWHERE).bounds();
+        let height = bounds.bottom().0;
+        assert!((height - 1.45).abs() < 0.01, "{height}");
     }
 
     #[test]

@@ -228,14 +228,14 @@ struct Chord {
     from: Point<f64>,
     to: Point<f64>,
     direction: Point<f64>,
-    /// Whether it continues the previous one without a corner, as within a curve.
+    /// Whether round segments cover what is between the previous one and this one, as within a curve.
     is_smooth: bool,
 }
 
 /// What is between two curves that a line consists of.
 #[derive(Clone, Copy)]
 enum Joint {
-    /// The line goes on in about the same direction, as within a curve.
+    /// Round segments cover what the join does, as within a curve.
     Smooth,
     Corner,
 }
@@ -435,15 +435,8 @@ impl<'a> Shaper<'a> {
         let [Some([_, before]), Some([after, _])] = directions else {
             return Joint::Corner;
         };
-        // Whether it looks round, whatever the joins are.
-        let options = StrokeOptions {
-            line_join: LineJoin::Bevel,
-            ..*self.options
-        };
-        match Corner::new(&options, before, after)
-            .simplified(self.radius)
-            .between
-        {
+        let corner = Corner::new(self.options, before, after).simplified(self.radius);
+        match corner.between {
             Between::Arc => Joint::Smooth,
             Between::Straight | Between::Point(_) | Between::Clipped(_) => Joint::Corner,
         }
