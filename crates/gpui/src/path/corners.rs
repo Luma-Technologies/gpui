@@ -300,6 +300,9 @@ pub(super) struct Shaper<'a> {
     pieces: &'a mut Vec<PathCurve>,
     /// Kept apart, so that connected segments are next to each other.
     quads: Vec<PathCurve>,
+    /// How many dots the parts of a hairline would cover that are too short to draw, minus those that
+    /// we drew for them.
+    dots: f64,
 }
 
 impl<'a> Shaper<'a> {
@@ -328,6 +331,7 @@ impl<'a> Shaper<'a> {
             drawn: Vec::new(),
             pieces,
             quads: Vec::new(),
+            dots: 0.,
         }
     }
 
@@ -530,7 +534,8 @@ impl<'a> Shaper<'a> {
     /// Adds chords that each start where the previous one ends. `are_ends` is whether the line starts
     /// and ends there.
     fn add_run(&mut self, run: &[Chord], is_loop: bool, are_ends: [bool; 2]) {
-        if self.radius < HAIRLINE_RADIUS && self.add_hairline(run, is_loop, are_ends) {
+        if self.radius < HAIRLINE_RADIUS {
+            self.add_hairline(run, is_loop, are_ends);
             return;
         }
 
@@ -744,8 +749,8 @@ impl<'a> Shaper<'a> {
     }
 
     /// Adds round segments that cover the same area as the stroke, which are more precise for lines
-    /// this thin. Returns whether that is possible.
-    fn add_hairline(&mut self, run: &[Chord], is_loop: bool, are_ends: [bool; 2]) -> bool {
+    /// this thin.
+    fn add_hairline(&mut self, run: &[Chord], is_loop: bool, are_ends: [bool; 2]) {
         // How much longer or shorter the line must be for a difference in area.
         let radius = self.radius;
         let longer = |excess: f64| excess * radius / 2.;
@@ -758,7 +763,17 @@ impl<'a> Shaper<'a> {
         let [start, end] = are_ends.map(|is_end| if is_end { end } else { 0. });
         let total: f64 = run.iter().map(|chord| length(chord.to - chord.from)).sum();
         if total <= -(start + end) {
-            return false;
+            // Even without a length, segments would cover more. Quadrilaterals would be exact, but in the
+            // same pixel, shaders would be less precise for other hairlines. So, we only draw some of these
+            // as dots, for the same area in total.
+            self.dots += total * 2. / (PI * radius);
+            if self.dots >= 0.5 {
+                self.dots -= 1.;
+                let middle = &run[run.len() / 2];
+                let middle = (middle.from + middle.to) * 0.5;
+                self.add_segment(middle, middle, None);
+            }
+            return;
         }
 
         let count = run.len();
@@ -791,7 +806,6 @@ impl<'a> Shaper<'a> {
             }
             self.add_segment(from, to, None);
         }
-        true
     }
 
     /// How far to move the corner between two chords for a beveled corner. For a pointed one, this adds
@@ -1045,9 +1059,12 @@ fn for_each_tight_turn(
     // split until it is about straight in between.
     const STEPS: u32 = 16;
     const MAX_DEPTH: u32 = 24;
-    let mut parts: Vec<_> = (0..STEPS)
-        .map(|step| [step, step + 1].map(|step| f64::from(step) / f64::from(STEPS)))
-        .map(|ends| (ends, 0))
+    let mut splits = sudden_turns(curve, 1. / f64::from(STEPS));
+    splits.extend((0..=STEPS).map(|step| f64::from(step) / f64::from(STEPS)));
+    splits.sort_by(f64::total_cmp);
+    let mut parts: Vec<_> = splits
+        .windows(2)
+        .map(|ends| ([ends[0], ends[1]], 0))
         .collect();
     while let Some(([start, end], depth)) = parts.pop() {
         let middle = (start + end) / 2.;
@@ -1097,7 +1114,7 @@ pub(super) fn sudden_turns(curve: &[Point<f64>; 4], step: f64) -> Vec<f64> {
     );
     // Rounding could change the directions of shorter segments.
     let farthest = curve.iter().map(|p| p.x.abs().max(p.y.abs()));
-    let shortest = 1e-12 * farthest.fold(0., f64::max);
+    let shortest = 1e-14 * farthest.fold(0., f64::max);
     let mut splits = Vec::new();
     for t in slowest {
         let speed = length(start + (bend + change * t) * t);
@@ -1678,13 +1695,9 @@ mod tests {
                 shaper.finish();
                 let radius = width / 2.;
                 let area = |piece: &PathCurve| {
-                    if piece.sign != 0. {
-                        let along = piece.p1 - piece.p0;
-                        return width * along.x.hypot(along.y) + PI as f32 * radius * radius;
-                    }
-                    // Half of the cross product of its diagonals.
-                    let (first, second) = (piece.p1 - piece.p0, piece.b - piece.a);
-                    (first.x * second.y - first.y * second.x).abs() / 2.
+                    assert!(piece.sign != 0., "{piece:?} hides other hairlines");
+                    let along = piece.p1 - piece.p0;
+                    width * along.x.hypot(along.y) + PI as f32 * radius * radius
                 };
                 let covered: f32 = pieces.iter().map(area).sum();
                 let expected = (dash + longer) * width * contours.len() as f32;
@@ -1848,6 +1861,37 @@ mod tests {
             .bin(3., EVERYWHERE);
         for (x, y) in [(57.5, 47.5), (42.5, 52.5)] {
             assert!(covers(&tiles, 30., point(x, y) * 3.), "{x}, {y}");
+        }
+    }
+
+    #[test]
+    fn sudden_turns_are_the_same_everywhere() {
+        // Goes sideways for a moment, soon after its start.
+        fn draw(path: &mut PathBuilder, x: f32) {
+            path.move_to(point(px(x), px(0.)));
+            path.cubic_bezier_to(
+                point(px(x + 122.09375), px(0.000005)),
+                point(px(x + 0.03125), px(0.000005 / 3.)),
+                point(px(x - 1.9375), px(0.00001 / 3.)),
+            );
+        }
+        let options = StrokeOptions {
+            line_width: 20.,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Bevel,
+            miter_limit: 4.,
+        };
+        let draws: [(f32, Draw); 3] = [
+            (20., |path| draw(path, 20.)),
+            (1000., |path| draw(path, 1000.)),
+            (8000., |path| draw(path, 8000.)),
+        ];
+        for (x, draw) in draws {
+            let tiles = build(draw, options, &[])
+                .build()
+                .unwrap()
+                .bin(1., EVERYWHERE);
+            assert!(covers(&tiles, 10., point(x - 5.5, 0.5)), "{x}");
         }
     }
 
@@ -2030,8 +2074,18 @@ mod tests {
                 point(px(-0.00001), px(0.05)),
             );
         };
+        // It almost stops soon after its start, and goes sideways there.
+        let early: Draw = |path| {
+            path.move_to(point(px(20.), px(0.)));
+            path.cubic_bezier_to(
+                point(px(142.09375), px(0.000005)),
+                point(px(20.03125), px(0.000005 / 3.)),
+                point(px(18.0625), px(0.00001 / 3.)),
+            );
+        };
         for (name, draw, line_width, left, right) in [
             ("tiny loop", tiny_loop, 40., -15., 25.),
+            ("early", early, 20., 10., 142.09),
             ("halfway", halfway, 40., 5.06, 44.94),
             ("near end", near_end, 200., 75.94, 2200.35),
             ("sudden", sudden, 200., 71.27, 1128.17),

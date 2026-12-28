@@ -987,6 +987,57 @@ fn long_lines_before_a_flat_end_have_no_gaps() -> Result<()> {
     Ok(())
 }
 
+/// The line is between the rows that the GPU divides pixels into where they are drawn with a short
+/// piece, too.
+#[test]
+fn short_pieces_do_not_hide_hairlines() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut render = |has_pieces: bool| -> Result<_> {
+        let mut path = PathBuilder::stroke(px(0.1));
+        path.move_to(point(px(8.5), px(17.625)));
+        path.line_to(point(px(48.5), px(22.625)));
+        if has_pieces {
+            for x in 9..48 {
+                let (x, y) = (x as f32 + 0.5, 17.5 + (x as f32 - 8.) / 8.);
+                path.move_to(point(px(x - 0.035), px(y)));
+                path.line_to(point(px(x + 0.035), px(y)));
+            }
+        }
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+        let mask = ContentMask {
+            bounds: Bounds {
+                origin: Default::default(),
+                size: Size {
+                    width: px(64.),
+                    height: px(64.),
+                },
+            },
+        };
+        scene.insert_primitive(PaintedPath::new(
+            path.build()?,
+            1.,
+            mask,
+            gpui::black().into(),
+        ));
+        scene.finish();
+        renderer.render_scene_to_image(&scene, device_size(64, 64))
+    };
+    let (line, with_pieces) = (render(false)?, render(true)?);
+    for y in 0..64 {
+        for x in 0..64 {
+            let [line, with_pieces] = [&line, &with_pieces]
+                .map(|image| 1. - f32::from(rgba_pixel(image, x, y)[0]) / 255.);
+            // The pieces cover less than a hundredth of a pixel each.
+            assert!(
+                with_pieces > line - 0.01 && with_pieces < line + 0.03,
+                "({x}, {y}): {with_pieces} instead of {line}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The slope and the spacing of these hairlines are the same as those of the rows that the GPU
 /// divides pixels into, so all of them can be between rows, or all on one. The line across them is
 /// what makes it use rows in that direction.
