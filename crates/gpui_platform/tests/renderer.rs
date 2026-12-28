@@ -992,15 +992,26 @@ fn long_lines_before_a_flat_end_have_no_gaps() -> Result<()> {
 #[test]
 fn short_pieces_do_not_hide_hairlines() -> Result<()> {
     let mut renderer = headless_renderer()?;
-    let mut render = |has_pieces: bool| -> Result<_> {
-        let mut path = PathBuilder::stroke(px(0.1));
+    let mut render = |line_cap: LineCap, has_pieces: bool| -> Result<_> {
+        let options = StrokeOptions {
+            line_width: 0.1,
+            line_cap,
+            ..Default::default()
+        };
+        let mut path = PathBuilder::default().with_style(PathStyle::Stroke(options));
         path.move_to(point(px(8.5), px(17.625)));
         path.line_to(point(px(48.5), px(22.625)));
         if has_pieces {
             for x in 9..48 {
                 let (x, y) = (x as f32 + 0.5, 17.5 + (x as f32 - 8.) / 8.);
-                path.move_to(point(px(x - 0.035), px(y)));
-                path.line_to(point(px(x + 0.035), px(y)));
+                // Square caps add half of the width to both sides.
+                let half = if line_cap == LineCap::Square {
+                    0.
+                } else {
+                    0.035
+                };
+                path.move_to(point(px(x - half), px(y)));
+                path.line_to(point(px(x + half), px(y)));
             }
         }
         let mut scene = Scene::default();
@@ -1023,16 +1034,18 @@ fn short_pieces_do_not_hide_hairlines() -> Result<()> {
         scene.finish();
         renderer.render_scene_to_image(&scene, device_size(64, 64))
     };
-    let (line, with_pieces) = (render(false)?, render(true)?);
-    for y in 0..64 {
-        for x in 0..64 {
-            let [line, with_pieces] = [&line, &with_pieces]
-                .map(|image| 1. - f32::from(rgba_pixel(image, x, y)[0]) / 255.);
-            // The pieces cover less than a hundredth of a pixel each.
-            assert!(
-                with_pieces > line - 0.01 && with_pieces < line + 0.03,
-                "({x}, {y}): {with_pieces} instead of {line}"
-            );
+    for line_cap in [LineCap::Butt, LineCap::Square] {
+        let (line, with_pieces) = (render(line_cap, false)?, render(line_cap, true)?);
+        for y in 0..64 {
+            for x in 0..64 {
+                let [line, with_pieces] = [&line, &with_pieces]
+                    .map(|image| 1. - f32::from(rgba_pixel(image, x, y)[0]) / 255.);
+                // The pieces cover about a hundredth of a pixel each.
+                assert!(
+                    with_pieces > line - 0.01 && with_pieces < line + 0.03,
+                    "({x}, {y}), {line_cap:?}: {with_pieces} instead of {line}"
+                );
+            }
         }
     }
     Ok(())

@@ -697,11 +697,9 @@ fn downward(from: Point<f32>, to: Point<f32>) -> (Point<f32>, Point<f32>, f32) {
     }
 }
 
-/// Strokes are expanded in logical pixels. tiny-skia keeps offset curves
-/// within `0.25 / STROKE_RESOLUTION_SCALE` of exact, a quarter device pixel at
-/// 2x, and flattens curves to within `0.5 / STROKE_RESOLUTION_SCALE` to measure
-/// dashes. Round joins and caps ignore it: their arcs are approximated to 0.25
-/// logical pixels.
+/// Lines are divided into dashes in logical pixels. To measure curves for that,
+/// tiny-skia flattens them to within `0.5 / STROKE_RESOLUTION_SCALE`, a quarter
+/// logical pixel.
 const STROKE_RESOLUTION_SCALE: f32 = 2.0;
 
 /// Returns [`None`] for empty geometry.

@@ -17,6 +17,7 @@ use super::{
     winding::DIAGONAL_MARGIN,
 };
 use crate::{Bounds, PathCurve, Point, point};
+use gpui_util::collections::FxHashMap;
 use lyon_path::{
     LineCap, LineJoin,
     geom::{Box2D, utils::cubic_polynomial_roots},
@@ -300,9 +301,9 @@ pub(super) struct Shaper<'a> {
     pieces: &'a mut Vec<PathCurve>,
     /// Kept apart, so that connected segments are next to each other.
     quads: Vec<PathCurve>,
-    /// How many dots the parts of a hairline would cover that are too short to draw, minus those that
-    /// we drew for them.
-    dots: f64,
+    /// How much more the shortest hairlines in a pixel cover than what we drew for them. It's apart for
+    /// each pixel, so that it doesn't depend on what else is visible.
+    missing_areas: FxHashMap<[i64; 2], f64>,
 }
 
 impl<'a> Shaper<'a> {
@@ -331,7 +332,7 @@ impl<'a> Shaper<'a> {
             drawn: Vec::new(),
             pieces,
             quads: Vec::new(),
-            dots: 0.,
+            missing_areas: FxHashMap::default(),
         }
     }
 
@@ -356,6 +357,11 @@ impl<'a> Shaper<'a> {
             match self.options.line_cap {
                 LineCap::Butt => {}
                 LineCap::Round => self.add_segment(start, start, None),
+                LineCap::Square if self.radius < HAIRLINE_RADIUS => {
+                    // It has the same area. See `add_short_hairline`.
+                    let along = point(self.radius * (1. - PI / 4.), 0.);
+                    self.add_segment(start - along, start + along, None);
+                }
                 LineCap::Square => {
                     let along = point(self.radius, 0.);
                     self.add_box(start - along, start + along);
@@ -763,16 +769,7 @@ impl<'a> Shaper<'a> {
         let [start, end] = are_ends.map(|is_end| if is_end { end } else { 0. });
         let total: f64 = run.iter().map(|chord| length(chord.to - chord.from)).sum();
         if total <= -(start + end) {
-            // Even without a length, segments would cover more. Quadrilaterals would be exact, but in the
-            // same pixel, shaders would be less precise for other hairlines. So, we only draw some of these
-            // as dots, for the same area in total.
-            self.dots += total * 2. / (PI * radius);
-            if self.dots >= 0.5 {
-                self.dots -= 1.;
-                let middle = &run[run.len() / 2];
-                let middle = (middle.from + middle.to) * 0.5;
-                self.add_segment(middle, middle, None);
-            }
+            self.add_short_hairline(run, total);
             return;
         }
 
@@ -805,6 +802,48 @@ impl<'a> Shaper<'a> {
                 to += chord.direction * left;
             }
             self.add_segment(from, to, None);
+        }
+    }
+
+    /// Adds something with about the same area as a hairline with flat ends that is so short that even
+    /// a dot covers more.
+    ///
+    /// Quadrilaterals would be exact, but in the same pixel, shaders would be less precise for other
+    /// hairlines. So, only some of those in a pixel become dots, for the same area in total.
+    fn add_short_hairline(&mut self, run: &[Chord], total: f64) {
+        let square = self.radius * self.radius;
+        let mut round_area = total * 2. * self.radius;
+        let mut largest_tip = (0., Point::default());
+        for pair in run.windows(2) {
+            let corner = Corner::between(self.options, &pair[0], &pair[1]);
+            let corner = if pair[1].is_smooth {
+                corner.rounded()
+            } else {
+                corner
+            };
+            let excess = corner.excess() * square;
+            round_area += corner.turn() / 2. * square + excess.min(0.);
+            if corner.reach() * self.radius > 1. {
+                // It goes on for several pixels, getting thinner and thinner.
+                self.add_corner(&corner, pair[0].to, false);
+            } else if excess > largest_tip.0 {
+                largest_tip = (excess, corner.outward);
+            }
+        }
+        let dot = PI * square;
+        let (tip_area, outward) = largest_tip;
+        let area = round_area.min(dot) + tip_area;
+
+        let middle = &run[run.len() / 2];
+        let middle = (middle.from + middle.to) * 0.5;
+        let pixel = [middle.x, middle.y].map(|length| length.floor() as i64);
+        let missing = self.missing_areas.entry(pixel).or_default();
+        *missing += area;
+        if *missing >= dot / 2. {
+            let longer = (*missing - dot).clamp(0., tip_area);
+            *missing -= dot + longer;
+            let to = middle + outward * (longer / (2. * self.radius));
+            self.add_segment(middle, to, None);
         }
     }
 
@@ -1699,15 +1738,118 @@ mod tests {
                     let along = piece.p1 - piece.p0;
                     width * along.x.hypot(along.y) + PI as f32 * radius * radius
                 };
+                // In each pixel, up to half of a dot can be missing or too much, and pieces on the
+                // edge can count for either side.
+                let half_dot = PI as f32 * radius * radius / 2.;
+                let pixels = 10.;
                 let covered: f32 = pieces.iter().map(area).sum();
-                let expected = (dash + longer) * width * contours.len() as f32;
+                // The last dash can be far shorter than the others.
+                let length: f32 = line.iter().map(|c| c.end().x - c.start().x).sum();
+                let expected = (length + longer * contours.len() as f32) * width;
+                let is_shorter_than_dot = dash + longer < PI as f32 / 2. * radius;
+                let tolerance = if is_shorter_than_dot {
+                    pixels * half_dot
+                } else {
+                    0.01 * expected
+                };
                 assert!(
-                    (covered / expected - 1.).abs() < 0.1,
+                    (covered - expected).abs() < tolerance,
                     "{covered} instead of {expected}: {options:?}, {dash} long, {} pieces",
                     pieces.len(),
                 );
+                for pixel in 2..12 {
+                    let is_inside = |piece: &&PathCurve| piece.p0.x.floor() == pixel as f32;
+                    let covered: f32 = pieces.iter().filter(is_inside).map(area).sum();
+                    let expected = (dash + longer) * width / (dash + gap);
+                    let one = (dash + longer) * width;
+                    assert!(
+                        (covered - expected).abs() <= half_dot + one,
+                        "{pixel}: {covered} instead of {expected}: {options:?}, {dash} long"
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn clips_do_not_move_tiny_dashes() {
+        // Each dash is followed by one that is far to the right.
+        let draw: Draw = |path| {
+            for index in 0..24 {
+                let (x, y) = (
+                    10.02 + 0.12 * (index % 8) as f32,
+                    10.15 + 0.3 * (index / 8) as f32,
+                );
+                for x in [x, x + 30.] {
+                    path.move_to(point(px(x), px(y)));
+                    path.line_to(point(px(x + 0.1), px(y)));
+                }
+            }
+        };
+        let options = StrokeOptions {
+            line_width: 0.28,
+            ..Default::default()
+        };
+        let path = build(draw, options, &[]).build().unwrap();
+        let dots = |width: f32| {
+            let visible = Bounds::new(Point::default(), crate::size(width, 64.));
+            let tiles = path.bin(1., visible.map(ScaledPixels));
+            let mut dots: Vec<_> = tiles
+                .curves()
+                .iter()
+                .map(|dot| [dot.p0.x, dot.p0.y])
+                .collect();
+            dots.retain(|dot| dot[0] < 20.);
+            dots.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            dots.dedup();
+            dots
+        };
+        // About half of a dot is as large as a dash.
+        assert!((10..=12).contains(&dots(64.).len()), "{:?}", dots(64.));
+        assert_eq!(dots(64.), dots(25.));
+    }
+
+    #[test]
+    fn short_hairlines_keep_their_tips() {
+        let draw: Draw = |path| {
+            path.move_to(point(px(28.425), px(30.5)));
+            path.line_to(point(px(28.5), px(30.5)));
+            let (sin, cos) = 174_f32.to_radians().sin_cos();
+            path.line_to(point(px(28.5 + 0.075 * cos), px(30.5 + 0.075 * sin)));
+        };
+        for (miter_limit, is_covered) in [(20., true), (4., false)] {
+            let options = StrokeOptions {
+                line_width: 0.28,
+                miter_limit,
+                ..Default::default()
+            };
+            let path = build(draw, options, &[]).build().unwrap();
+            let tiles = path.bin(1., EVERYWHERE);
+            for x in [29., 30.] {
+                assert_eq!(covers(&tiles, 0.14, point(x, 30.45)), is_covered, "{x}");
+            }
+        }
+    }
+
+    #[test]
+    fn square_dots_of_hairlines_keep_their_size() {
+        let draw: Draw = |path| {
+            path.move_to(point(px(28.5), px(30.5)));
+            path.line_to(point(px(28.5), px(30.5)));
+        };
+        let options = StrokeOptions {
+            line_width: 0.2,
+            line_cap: LineCap::Square,
+            ..Default::default()
+        };
+        let path = build(draw, options, &[]).build().unwrap();
+        let tiles = path.bin(1., EVERYWHERE);
+        let [dot] = tiles.curves() else {
+            panic!("{:?}", tiles.curves());
+        };
+        assert!(dot.sign != 0., "{dot:?} hides other hairlines");
+        let area = 0.2 * (dot.p1.x - dot.p0.x) + PI as f32 * 0.1 * 0.1;
+        assert!((area - 0.2 * 0.2).abs() < 1e-4, "{area}");
     }
 
     /// The tangent of the curve is just within the miter limit, but segments along it only have about
