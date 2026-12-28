@@ -17,7 +17,10 @@ use super::{
     winding::DIAGONAL_MARGIN,
 };
 use crate::{Bounds, PathCurve, Point, point};
-use lyon_path::{LineCap, LineJoin, geom::Box2D};
+use lyon_path::{
+    LineCap, LineJoin,
+    geom::{Box2D, utils::cubic_polynomial_roots},
+};
 use std::f64::consts::{FRAC_PI_2, PI};
 
 /// Ends and corners that differ from round ones by less than this are drawn like them, in square
@@ -1076,6 +1079,40 @@ fn for_each_tight_turn(
     }
 }
 
+/// Where to split a curve in addition to every `step`, because it turns so suddenly in between that
+/// segments of that length would hide it. What a wide stroke covers there still depends on it.
+pub(super) fn sudden_turns(curve: &[Point<f64>; 4], step: f64) -> Vec<f64> {
+    let [from, ctrl1, ctrl2, to] = *curve;
+    // The speed is `start + bend * t + change * t²`, except for a factor.
+    let start = ctrl1 - from;
+    let bend = (ctrl2 - ctrl1 * 2. + from) * 2.;
+    let change = to - from + (ctrl1 - ctrl2) * 3.;
+    // It turns the fastest where it is the slowest, so where the square of its speed changes from
+    // falling to rising.
+    let slowest = cubic_polynomial_roots(
+        2. * dot(change, change),
+        3. * dot(bend, change),
+        dot(bend, bend) + 2. * dot(start, change),
+        dot(start, bend),
+    );
+    // Rounding could change the directions of shorter segments.
+    let farthest = curve.iter().map(|p| p.x.abs().max(p.y.abs()));
+    let shortest = 1e-12 * farthest.fold(0., f64::max);
+    let mut splits = Vec::new();
+    for t in slowest {
+        let speed = length(start + (bend + change * t) * t);
+        let acceleration = length(bend + change * (2. * t));
+        // Within this distance to both sides, it turns by up to about a right angle.
+        let distance = (speed / acceleration).min((speed / length(change)).sqrt());
+        if distance < step && speed * distance > shortest {
+            splits.extend([-4., -1., -0.25, 0.25, 1., 4.].map(|side| t + side * distance));
+        }
+    }
+    splits.retain(|&t| t > 0. && t < 1.);
+    splits.sort_by(f64::total_cmp);
+    splits
+}
+
 /// Whether a curve could turn within less than `radius` somewhere. Is only wrong if it doesn't.
 pub(super) fn is_tighter_than(curve: &[Point<f64>; 4], radius: f64) -> bool {
     let [from, ctrl1, ctrl2, to] = curve;
@@ -1207,12 +1244,14 @@ pub(super) fn covered_bounds(
         if is_inside {
             continue;
         }
+        let mut add = |p: Point<f64>| {
+            min = point(min.x.min(p.x), min.y.min(p.y));
+            max = point(max.x.max(p.x), max.y.max(p.y));
+        };
         for_each_tight_turn(&cubic, radius, |position, direction| {
             let across = point(-direction.y, direction.x) * radius;
-            for p in [position + across, position - across] {
-                min = point(min.x.min(p.x), min.y.min(p.y));
-                max = point(max.x.max(p.x), max.y.max(p.y));
-            }
+            add(position + across);
+            add(position - across);
         });
     }
     if min.x > max.x {
@@ -1727,6 +1766,92 @@ mod tests {
     }
 
     #[test]
+    fn strokes_without_a_radius_on_the_gpu_are_left_out() {
+        for line_width in [f32::from_bits(1), f32::MIN_POSITIVE] {
+            for line_cap in [LineCap::Butt, LineCap::Round] {
+                let options = StrokeOptions {
+                    line_width,
+                    line_cap,
+                    line_join: LineJoin::Round,
+                    miter_limit: 4.,
+                };
+                let path = build(LINES[0].1, options, &[]).build().unwrap();
+                assert!(path.bin(1., EVERYWHERE).tiles().is_empty(), "{options:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_loops_in_curves_turn_the_stroke_around() {
+        let options = StrokeOptions {
+            line_width: 20.,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Bevel,
+            miter_limit: 4.,
+        };
+        fn draw(path: &mut PathBuilder, height: f32) {
+            path.move_to(point(px(20.), px(20.)));
+            path.cubic_bezier_to(
+                point(px(30.), px(20.)),
+                point(px(30.01), px(20. - height)),
+                point(px(19.99), px(20. - height)),
+            );
+        }
+        // The first ones make loops that are only a hundredth of a pixel wide. The last one goes back and
+        // forth on a line.
+        let loops: [Draw; 4] = [
+            |path| draw(path, 0.05),
+            |path| draw(path, -0.05),
+            |path| draw(path, 0.001),
+            |path| draw(path, 0.),
+        ];
+        for (index, draw) in loops.into_iter().enumerate() {
+            let tiles = build(draw, options, &[])
+                .build()
+                .unwrap()
+                .bin(1., EVERYWHERE);
+            for position in [
+                point(17.5, 18.5),
+                point(17.5, 21.5),
+                point(32.5, 18.5),
+                point(32.5, 21.5),
+            ] {
+                assert!(
+                    outline(draw, &options, &[])(position),
+                    "{index}, {position:?}"
+                );
+                assert!(covers(&tiles, 10., position), "{index}, {position:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn strokes_turn_where_curves_almost_stop() {
+        // Halfway, it only goes sideways for a moment.
+        let draw: Draw = |path| {
+            path.move_to(point(px(48.), px(50.)));
+            path.cubic_bezier_to(
+                point(px(52.), px(50.0001)),
+                point(px(52.), px(50.)),
+                point(px(48.), px(50.0001)),
+            );
+        };
+        let options = StrokeOptions {
+            line_width: 20.,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Bevel,
+            miter_limit: 4.,
+        };
+        let tiles = build(draw, options, &[])
+            .build()
+            .unwrap()
+            .bin(3., EVERYWHERE);
+        for (x, y) in [(57.5, 47.5), (42.5, 52.5)] {
+            assert!(covers(&tiles, 30., point(x, y) * 3.), "{x}, {y}");
+        }
+    }
+
+    #[test]
     fn caps_follow_the_shortest_handles() {
         let at = |x: f32, y: f32| point(px(x), px(y));
         let options = StrokeOptions {
@@ -1896,7 +2021,17 @@ mod tests {
                 point(px(50.), px(120.)),
             );
         };
+        // Halfway, it goes back for much less than a thousandth of it.
+        let tiny_loop: Draw = |path| {
+            path.move_to(point(px(0.), px(0.)));
+            path.cubic_bezier_to(
+                point(px(10.), px(0.)),
+                point(px(10.00001), px(0.05)),
+                point(px(-0.00001), px(0.05)),
+            );
+        };
         for (name, draw, line_width, left, right) in [
+            ("tiny loop", tiny_loop, 40., -15., 25.),
             ("halfway", halfway, 40., 5.06, 44.94),
             ("near end", near_end, 200., 75.94, 2200.35),
             ("sudden", sudden, 200., 71.27, 1128.17),

@@ -40,8 +40,8 @@ impl CenterCurve {
     }
 
     /// If the curve is about straight, moves control points to the ends that they are very close to.
-    /// Only rounding could have put them elsewhere, and the curve would turn there within much less
-    /// than a pixel. tiny-skia draws such curves as lines, too.
+    /// Most likely, only rounding put them elsewhere, and then the direction of the caps would depend
+    /// on that. tiny-skia draws such curves as lines, too.
     fn settled(self) -> Self {
         const NEARLY_ZERO: f32 = 1. / 4096.;
         // Tiny curves can be scaled up, so this must be tiny compared to them as well.
@@ -174,23 +174,16 @@ impl CenterCurve {
                     ctrl2,
                     to,
                 };
-                // It can also stop somewhere, and then go on in the same direction.
-                let turns = |t: f64, along: fn(lyon_path::geom::Vector<f64>) -> f64| {
-                    let [before, after] = [t - 1e-3, t + 1e-3].map(|t| along(curve.derivative(t)));
-                    before * after < 0.
-                };
-                curve.for_each_local_x_extremum_t(&mut |t| {
-                    if turns(t, |speed| speed.x) {
+                let steps = [ctrl1 - from, ctrl2 - ctrl1, to - ctrl2];
+                for (speeds, is_horizontal) in [
+                    (steps.map(|step| step.x), true),
+                    (steps.map(|step| step.y), false),
+                ] {
+                    for t in sign_changes(speeds).into_iter().flatten() {
                         let p = curve.sample(t);
-                        f(point(p.x, p.y), true);
+                        f(point(p.x, p.y), is_horizontal);
                     }
-                });
-                curve.for_each_local_y_extremum_t(&mut |t| {
-                    if turns(t, |speed| speed.y) {
-                        let p = curve.sample(t);
-                        f(point(p.x, p.y), false);
-                    }
-                });
+                }
             }
         }
     }
@@ -208,6 +201,21 @@ impl CenterCurve {
             Self::Line { to, .. } | Self::Quadratic { to, .. } | Self::Cubic { to, .. } => to,
         }
     }
+}
+
+/// Where a quadratic Bézier function with these control values changes its sign between 0 and 1, even
+/// if that's only for a moment.
+fn sign_changes([start, middle, end]: [f64; 3]) -> [Option<f64>; 2] {
+    // It is `a * t² + 2 * b * t + start`.
+    let a = start - 2. * middle + end;
+    let b = middle - start;
+    let root = b * b - a * start;
+    // Otherwise, it stays on one side, or only touches zero.
+    if root <= 1e-12 * (b * b + (a * start).abs()) {
+        return [None; 2];
+    }
+    let sum = -(b + root.sqrt().copysign(b));
+    [sum / a, start / sum].map(|t| (t > 0. && t < 1.).then_some(t))
 }
 
 /// The line through the middle of a stroke of `path`, or nothing if it can't be stroked.
@@ -507,11 +515,8 @@ impl<'a, S: From<[Point<f64>; 2]>> Flattener<'a, S> {
         // Such strokes cover what a line across the curve sweeps over. The tighter the curve is, the
         // farther the ends of that line move, and with them what they are off by.
         let is_tight = |radius| corners::is_tighter_than(&curve, radius);
-        let flatness = if self.shaped_radius.is_some_and(is_tight) {
-            SHAPED_FLATNESS
-        } else {
-            FLATNESS
-        };
+        let is_tight = self.shaped_radius.is_some_and(is_tight);
+        let flatness = if is_tight { SHAPED_FLATNESS } else { FLATNESS };
         let count = (0.75 * bend / flatness).sqrt().ceil().max(1.);
         if count > MAX_EVEN_SEGMENTS as f64 && depth > 0 && self.remaining > 0 {
             let middle = |a: Point<f64>, b: Point<f64>| (a + b) * 0.5;
@@ -536,13 +541,24 @@ impl<'a, S: From<[Point<f64>; 2]>> Flattener<'a, S> {
         let squared = bends[0] * 3.;
         let linear = (ctrl1 - from) * 3.;
         let at = |t: f64| ((cubed * t + squared) * t + linear) * t + from;
+        let step = 1. / count as f64;
+        let turns = if is_tight {
+            corners::sudden_turns(&curve, step)
+        } else {
+            Vec::new()
+        };
+        let mut turns = turns.into_iter().peekable();
         let mut previous = from;
         let mut add = |t: f64| {
+            while let Some(turn) = turns.next_if(|&turn| turn < t) {
+                let next = at(turn);
+                self.add_segment(previous, next);
+                previous = next;
+            }
             let next = if t == 1. { to } else { at(t) };
             self.add_segment(previous, next);
             previous = next;
         };
-        let step = 1. / count as f64;
         let halvings = |radius: Option<f64>, end: Point<f64>, sign: f64, end_t: f64| {
             // The direction of the first segment is about halfway between that of the curve here and
             // at the other end of the segment, and halving it halves that.

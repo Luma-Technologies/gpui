@@ -207,12 +207,13 @@ pub(super) fn bin_stroke(
     scale: f32,
     visible: Bounds<ScaledPixels>,
 ) -> PathTiles {
-    if line.is_empty() {
+    let radius = options.line_width / 2. * scale;
+    // Shaders take strokes without a radius for filled shapes, and GPUs can round one this small to
+    // zero.
+    if line.is_empty() || radius < f32::MIN_POSITIVE {
         return PathTiles::default();
     }
-    let shape = Shape::Stroke {
-        radius: options.line_width / 2. * scale,
-    };
+    let shape = Shape::Stroke { radius };
     let [min, max] = bounds.map(|corner| corner * scale);
     let bounds = device_bounds(min, max);
     let edges = [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()];
