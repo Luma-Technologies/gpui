@@ -13,7 +13,7 @@
 
 use super::{
     CenterCurve, Contour, StrokeOptions,
-    stroke::{Flattener, NEARBY},
+    stroke::{Flattener, NEARBY, SHAPED_FLATNESS, sideways_bend},
     winding::DIAGONAL_MARGIN,
 };
 use crate::{Bounds, PathCurve, Point, point};
@@ -228,8 +228,16 @@ struct Chord {
     from: Point<f64>,
     to: Point<f64>,
     direction: Point<f64>,
-    /// Whether it continues a curve that the previous one is a part of.
+    /// Whether it continues the previous one without a corner, as within a curve.
     is_smooth: bool,
+}
+
+/// What is between two curves that a line consists of.
+#[derive(Clone, Copy)]
+enum Joint {
+    /// The line goes on in about the same direction, as within a curve.
+    Smooth,
+    Corner,
 }
 
 /// The edge of a flat end. Segments nearby don't cover anything beyond it.
@@ -280,6 +288,8 @@ pub(super) struct Shaper<'a> {
     chords: Vec<Chord>,
     drawn: Vec<Drawn>,
     pieces: &'a mut Vec<PathCurve>,
+    /// Kept apart, so that connected segments are next to each other.
+    quads: Vec<PathCurve>,
 }
 
 impl<'a> Shaper<'a> {
@@ -307,7 +317,12 @@ impl<'a> Shaper<'a> {
             chords: Vec::new(),
             drawn: Vec::new(),
             pieces,
+            quads: Vec::new(),
         }
+    }
+
+    pub(super) fn finish(self) {
+        self.pieces.extend(self.quads);
     }
 
     pub(super) fn add_contour(&mut self, line: &[CenterCurve], is_closed: bool) {
@@ -338,17 +353,35 @@ impl<'a> Shaper<'a> {
         let mut chords = std::mem::take(&mut self.chords);
         chords.clear();
         let mut segments: Vec<[Point<f64>; 2]> = Vec::new();
-        for curve in line {
+        let is_loop = is_closed && is_same(start, end);
+        let before_first = if is_loop { line.last() } else { None };
+        let mut joint = self.joint(before_first, line.first());
+        for (index, curve) in line.iter().enumerate() {
             segments.clear();
+            let next = match line.get(index + 1) {
+                None if is_loop => line.first(),
+                next => next,
+            };
+            let next_joint = self.joint(Some(curve), next);
+            let shows_direction = [joint, next_joint].map(|joint| match joint {
+                Joint::Smooth => false,
+                Joint::Corner => true,
+            });
             Flattener::for_shaping(
                 self.scale,
                 self.visible,
                 self.radius as f32,
                 self.options.reach(),
+                shows_direction,
                 &mut segments,
             )
             .add(curve);
-            let mut is_smooth = false;
+            self.fix_ends(curve, shows_direction, &mut segments);
+            let mut is_smooth = match joint {
+                Joint::Smooth => true,
+                Joint::Corner => false,
+            };
+            joint = next_joint;
             for &[from, to] in &segments {
                 // Its direction is known as long as its ends are different.
                 let Some(direction) = direction(to - from) else {
@@ -390,6 +423,79 @@ impl<'a> Shaper<'a> {
         self.chords = chords;
     }
 
+    /// What is between two curves, or at the end of one if there is no other.
+    fn joint(&self, before: Option<&CenterCurve>, after: Option<&CenterCurve>) -> Joint {
+        let (Some(before), Some(after)) = (before, after) else {
+            return Joint::Corner;
+        };
+        if let (CenterCurve::Line { .. }, CenterCurve::Line { .. }) = (before, after) {
+            return Joint::Corner;
+        }
+        let directions = [before, after].map(|curve| end_directions(&curve.as_cubic()));
+        let [Some([_, before]), Some([after, _])] = directions else {
+            return Joint::Corner;
+        };
+        // Whether it looks round, whatever the joins are.
+        let options = StrokeOptions {
+            line_join: LineJoin::Bevel,
+            ..*self.options
+        };
+        match Corner::new(&options, before, after)
+            .simplified(self.radius)
+            .between
+        {
+            Between::Arc => Joint::Smooth,
+            Between::Straight | Between::Point(_) | Between::Clipped(_) => Joint::Corner,
+        }
+    }
+
+    /// Makes sure that segments along a curve start and end in its direction, where it shows. If a control point is very
+    /// close to an end, the curve turns within much less than a segment, but caps and corners there
+    /// still depend on it.
+    fn fix_ends(
+        &self,
+        curve: &CenterCurve,
+        shows_direction: [bool; 2],
+        segments: &mut Vec<[Point<f64>; 2]>,
+    ) {
+        // So short that it doesn't matter where it is.
+        const LENGTH: f64 = 1. / 256.;
+        if matches!(curve, CenterCurve::Line { .. }) || shows_direction == [false; 2] {
+            return;
+        }
+        let cubic = curve.as_cubic();
+        let Some([first, last]) = end_directions(&cubic) else {
+            return;
+        };
+        let scale = f64::from(self.scale);
+        let turns = |[from, to]: [Point<f64>; 2], along: Point<f64>| {
+            direction(to - from).is_some_and(|direction| {
+                let turn = cross(direction, along).abs();
+                dot(direction, along) < 0. || turn * self.radius > 2. * SHAPED_FLATNESS
+            })
+        };
+        if shows_direction[0]
+            && let Some(segment) = segments.first_mut()
+            && is_same(segment[0], cubic[0] * scale)
+            && turns(*segment, first)
+        {
+            let [from, to] = *segment;
+            let turn = from + first * LENGTH.min(length(to - from) / 2.);
+            segment[0] = turn;
+            segments.insert(0, [from, turn]);
+        }
+        if shows_direction[1]
+            && let Some(segment) = segments.last_mut()
+            && is_same(segment[1], cubic[3] * scale)
+            && turns(*segment, last)
+        {
+            let [from, to] = *segment;
+            let turn = to - last * LENGTH.min(length(to - from) / 2.);
+            segment[1] = turn;
+            segments.push([turn, to]);
+        }
+    }
+
     /// Adds chords that each start where the previous one ends. `are_ends` is whether the line starts
     /// and ends there.
     fn add_run(&mut self, run: &[Chord], is_loop: bool, are_ends: [bool; 2]) {
@@ -405,7 +511,7 @@ impl<'a> Shaper<'a> {
                 let next = if next == count && is_loop { 0 } else { next };
                 let (before, after) = (run.get(index)?, run.get(next)?);
                 let corner = Corner::new(self.options, before.direction, after.direction);
-                Some(if after.is_smooth && next != 0 {
+                Some(if after.is_smooth {
                     corner.rounded()
                 } else {
                     corner.simplified(self.radius)
@@ -767,7 +873,7 @@ impl<'a> Shaper<'a> {
         }
         let nearby = self.visible_box.inflate(NEARBY, NEARBY);
         if nearby.contains_box(&corners_box) {
-            self.pieces.push(PathCurve::quad(corners));
+            self.quads.push(PathCurve::quad(corners));
             return;
         }
 
@@ -794,7 +900,7 @@ impl<'a> Shaper<'a> {
         }
         // These overlap, so that there is no gap between them.
         for index in 3..polygon.len() {
-            self.pieces.push(PathCurve::quad([
+            self.quads.push(PathCurve::quad([
                 polygon[0],
                 polygon[index - 2],
                 polygon[index - 1],
@@ -802,7 +908,7 @@ impl<'a> Shaper<'a> {
             ]));
         }
         if let &[a, b, c] = &polygon[..] {
-            self.pieces.push(PathCurve::quad([a, b, c, c]));
+            self.quads.push(PathCurve::quad([a, b, c, c]));
         }
     }
 
@@ -844,6 +950,7 @@ impl<'a> Shaper<'a> {
         if covers && cut.is_none() {
             self.is_covered = true;
             self.pieces.clear();
+            self.quads.clear();
         }
         let [from, to] = [from, to].map(|p| p.map(|length| length as f32));
         let segment = PathCurve::line(from, to);
@@ -870,18 +977,84 @@ fn cubic_speed([from, ctrl1, ctrl2, to]: &[Point<f64>; 4], t: f64) -> Point<f64>
     (*ctrl1 - *from) * (u * u) + (*ctrl2 - *ctrl1) * (2. * u * t) + (*to - *ctrl2) * (t * t)
 }
 
+/// The directions of a cubic curve at its ends, unless it's a point.
+fn end_directions([from, ctrl1, ctrl2, to]: &[Point<f64>; 4]) -> Option<[Point<f64>; 2]> {
+    let first = |lines: [Point<f64>; 3]| lines.into_iter().find_map(direction);
+    Some([
+        first([*ctrl1 - *from, *ctrl2 - *from, *to - *from])?,
+        first([*to - *ctrl2, *to - *ctrl1, *to - *from])?,
+    ])
+}
+
+/// Calls `f` with where the edges of a stroke along a curve could be farther out than they are nearby,
+/// because the curve turns within less than `radius`, and with its direction there.
+fn for_each_tight_turn(
+    curve: &[Point<f64>; 4],
+    radius: f64,
+    mut f: impl FnMut(Point<f64>, Point<f64>),
+) {
+    let [from, ctrl1, ctrl2, to] = *curve;
+    let bends = [ctrl1 - from, ctrl2 - ctrl1, to - ctrl2];
+    let bends = [bends[1] - bends[0], bends[2] - bends[1]];
+    // Whether it is that tight somewhere, and which way it turns there.
+    let tight_side = |t: f64| {
+        let speed = cubic_speed(curve, t);
+        let bend = (bends[0] * (1. - t) + bends[1] * t) * 2.;
+        let turn = cross(speed, bend) * radius;
+        (turn.abs() > 3. * length(speed).powi(3)).then_some(turn > 0.)
+    };
+    // Edges turn back where the curve starts and stops being tight. To find all of these places, it is
+    // split until it is about straight in between.
+    const STEPS: u32 = 16;
+    const MAX_DEPTH: u32 = 24;
+    let mut parts: Vec<_> = (0..STEPS)
+        .map(|step| [step, step + 1].map(|step| f64::from(step) / f64::from(STEPS)))
+        .map(|ends| (ends, 0))
+        .collect();
+    while let Some(([start, end], depth)) = parts.pop() {
+        let middle = (start + end) / 2.;
+        let directions = [start, middle, end].map(|t| direction(cubic_speed(curve, t)));
+        let is_straight = directions.windows(2).all(|pair| match pair {
+            [Some(before), Some(after)] => dot(*before, *after) > 0.999,
+            _ => true,
+        });
+        if !is_straight && depth < MAX_DEPTH {
+            parts.extend([[start, middle], [middle, end]].map(|ends| (ends, depth + 1)));
+            continue;
+        }
+        let side = tight_side(start);
+        if side == tight_side(end) {
+            continue;
+        }
+        let (mut before, mut after) = (start, end);
+        for _ in 0..40 {
+            let middle = (before + after) / 2.;
+            if tight_side(middle) == side {
+                before = middle;
+            } else {
+                after = middle;
+            }
+        }
+        if let Some(direction) = direction(cubic_speed(curve, before)) {
+            f(cubic_at(curve, before), direction);
+        }
+    }
+}
+
 /// Whether a curve could turn within less than `radius` somewhere. Is only wrong if it doesn't.
-fn is_tighter_than([from, ctrl1, ctrl2, to]: &[Point<f64>; 4], radius: f64) -> bool {
+pub(super) fn is_tighter_than(curve: &[Point<f64>; 4], radius: f64) -> bool {
+    let [from, ctrl1, ctrl2, to] = curve;
     let steps = [*ctrl1 - *from, *ctrl2 - *ctrl1, *to - *ctrl2];
     let bends = [steps[1] - steps[0], steps[2] - steps[1]];
-    let most_bend = length(bends[0]).max(length(bends[1]));
+    let most_bend = sideways_bend(curve, bends);
     if most_bend == 0. {
         return false;
     }
     let Some(along) = direction(*to - *from) else {
         return true;
     };
-    // The curvature is at most the second derivative divided by the square of the first.
+    // The curvature is at most the sideways part of the second derivative, divided by the square of
+    // the first.
     let slowest = steps.map(|step| dot(step, along));
     let slowest = slowest.into_iter().fold(f64::INFINITY, f64::min);
     slowest <= 0. || 6. * most_bend * radius >= 9. * slowest * slowest
@@ -901,6 +1074,7 @@ pub(super) fn covered_bounds(
         max = point(max.x.max(p.x), max.y.max(p.y));
     };
     let axes = [point(1., 0.), point(0., 1.), point(-1., 0.), point(0., -1.)];
+    let mut tight_curves: Vec<[Point<f64>; 4]> = Vec::new();
     let mut start = 0;
     for contour in contours {
         let curves = line.get(start..contour.end).unwrap_or_default();
@@ -908,13 +1082,8 @@ pub(super) fn covered_bounds(
         let mut ends: Vec<[Point<f64>; 2]> = Vec::with_capacity(curves.len());
         for curve in curves {
             let cubic = curve.as_cubic();
-            let [from, ctrl1, ctrl2, to] = cubic;
-            let first = [ctrl1, ctrl2, to].map(|p| direction(p - from));
-            let last = [ctrl2, ctrl1, from].map(|p| direction(to - p));
-            let (Some(first), Some(last)) = (
-                first.into_iter().flatten().next(),
-                last.into_iter().flatten().next(),
-            ) else {
+            let [from, _, _, to] = cubic;
+            let Some([first, last]) = end_directions(&cubic) else {
                 // A dot, which is at least as large as a round one if there is one.
                 if options.line_cap != LineCap::Butt {
                     for axis in axes {
@@ -941,18 +1110,7 @@ pub(super) fn covered_bounds(
             });
             let is_straight = matches!(curve, CenterCurve::Line { .. });
             if !is_straight && is_tighter_than(&cubic, radius) {
-                // The edge on the inside turns back wherever the curve is as tight as the stroke is
-                // wide, which can be farther out than its ends.
-                const STEPS: usize = 64;
-                for step in 1..STEPS {
-                    let t = step as f64 / STEPS as f64;
-                    let [position, speed] = [cubic_at(&cubic, t), cubic_speed(&cubic, t)];
-                    if let Some(direction) = direction(speed) {
-                        let across = point(-direction.y, direction.x) * radius;
-                        add(position + across);
-                        add(position - across);
-                    }
-                }
+                tight_curves.push(cubic);
             }
         }
 
@@ -1004,6 +1162,24 @@ pub(super) fn covered_bounds(
             }
         }
     }
+    for cubic in tight_curves {
+        // These take the longest, but most aren't near the edge of the box.
+        let reached = box_around(&cubic).inflate(radius, radius);
+        let is_inside = reached.min.x >= min.x
+            && reached.min.y >= min.y
+            && reached.max.x <= max.x
+            && reached.max.y <= max.y;
+        if is_inside {
+            continue;
+        }
+        for_each_tight_turn(&cubic, radius, |position, direction| {
+            let across = point(-direction.y, direction.x) * radius;
+            for p in [position + across, position - across] {
+                min = point(min.x.min(p.x), min.y.min(p.y));
+                max = point(max.x.max(p.x), max.y.max(p.y));
+            }
+        });
+    }
     if min.x > max.x {
         return Default::default();
     }
@@ -1022,7 +1198,41 @@ mod tests {
         px,
     };
 
-    const CORNERS: [(&str, Draw); 10] = [
+    /// Like a pen stroke, where each curve goes on in the direction of the previous one.
+    const WAVE: Draw = |path| {
+        let at = |step: f32| {
+            let y = 50. + 14. * (step * 0.9).sin();
+            // Points aren't evenly spaced.
+            point(px(12. + 5. * step + (step * 2.).cos()), px(y))
+        };
+        path.move_to(at(0.));
+        for step in 1..15 {
+            let (ctrl, next) = (at(step as f32), at(step as f32 + 1.));
+            path.curve_to((ctrl + next) * 0.5, ctrl);
+        }
+    };
+
+    const CORNERS: [(&str, Draw); 13] = [
+        ("smooth curves", WAVE),
+        // The third segment is near the start, so what is beyond that is left out of it, but not out of
+        // the fourth one.
+        ("around the start", |path| {
+            let at = |x: f32, y: f32| point(px(x), px(y));
+            path.move_to(at(50., 50.));
+            path.line_to(at(55., 50.));
+            path.line_to(at(50., 69.));
+            path.line_to(at(20., 69.));
+            path.line_to(at(20., 95.));
+            path.line_to(at(50., 95.));
+        }),
+        // So close that only rounding could have put them elsewhere.
+        ("negligible control points", |path| {
+            let at = |x: f32, y: f32| point(px(x), px(y));
+            path.move_to(at(30., 30.));
+            path.cubic_bezier_to(at(70., 30.), at(30., 30.00001), at(50., 30.));
+            path.move_to(at(30., 70.));
+            path.cubic_bezier_to(at(70., 70.), at(50., 70.), at(70., 70.00002));
+        }),
         ("curves back to their start", |path| {
             let at = |x: f32, y: f32| point(px(x), px(y));
             path.move_to(at(30., 30.));
@@ -1391,6 +1601,7 @@ mod tests {
                     shaper.add_contour(&line[start..contour.end], contour.closed);
                     start = contour.end;
                 }
+                shaper.finish();
                 let radius = width / 2.;
                 let area = |piece: &PathCurve| {
                     if piece.sign != 0. {
@@ -1409,6 +1620,40 @@ mod tests {
                     pieces.len(),
                 );
             }
+        }
+    }
+
+    /// Where one curve goes on like the previous one, there is no corner that needs precise directions.
+    /// And wide strokes list only the segments that are nearest to some pixel in a tile.
+    #[test]
+    fn pieces_of_smooth_curves_are_few() {
+        let count = |options: StrokeOptions, scale: f32| {
+            let path = build(WAVE, options, &[]).build().unwrap();
+            let crate::path::PathShape::Stroke { line, .. } = &path.shape else {
+                unreachable!()
+            };
+            let mut pieces = Vec::new();
+            let visible = EVERYWHERE.map(|length| length.0);
+            let mut shaper = Shaper::new(&options, scale, visible, &mut pieces);
+            shaper.add_contour(line, false);
+            shaper.finish();
+            (pieces.len(), path.bin(scale, EVERYWHERE).curves().len())
+        };
+        for (line_width, scale, most_pieces, most_listed) in [
+            (2., 0.5, 70, 90),
+            (2., 2., 120, 250),
+            (12., 0.5, 90, 180),
+            (12., 2., 160, 600),
+        ] {
+            let options = StrokeOptions {
+                line_width,
+                ..Default::default()
+            };
+            let (pieces, listed) = count(options, scale);
+            assert!(
+                pieces <= most_pieces && listed <= most_listed,
+                "{pieces} pieces, listed {listed} times, {line_width} wide at {scale}x"
+            );
         }
     }
 
@@ -1434,7 +1679,9 @@ mod tests {
             for origin in [point(0., 0.), point(line_width / -2., 0.)] {
                 let mut pieces = Vec::new();
                 let visible = Bounds::new(origin, crate::size(100., 100.));
-                Shaper::new(&options, 1., visible, &mut pieces).add_contour(line, false);
+                let mut shaper = Shaper::new(&options, 1., visible, &mut pieces);
+                shaper.add_contour(line, false);
+                shaper.finish();
                 assert!(
                     pieces.len() < 50,
                     "{} pieces, {line_width} wide, at {origin:?}",
@@ -1494,12 +1741,8 @@ mod tests {
 
     #[test]
     fn bounds_fit_around_tight_curves() {
-        let options = StrokeOptions {
-            line_width: 40.,
-            ..Default::default()
-        };
-        // Halfway, its cross section reaches farther than its ends do.
-        let curve: Draw = |path| {
+        let halfway: Draw = |path| {
+            // Halfway, its cross section reaches farther than its ends do.
             path.move_to(point(px(20.), px(20.)));
             path.cubic_bezier_to(
                 point(px(30.), px(30.)),
@@ -1507,15 +1750,81 @@ mod tests {
                 point(px(21.), px(30.)),
             );
         };
-        let path = build(curve, options, &[]).build().unwrap();
-        let bounds = path.bin(1., EVERYWHERE).bounds();
-        for (actual, expected) in [
-            (bounds.left(), 5.06),
-            (bounds.right(), 44.94),
-            (bounds.top(), 0.),
-            (bounds.bottom(), 50.),
+        let near_end: Draw = |path| {
+            path.move_to(point(px(100.), px(100.)));
+            path.cubic_bezier_to(
+                point(px(2100.381), px(603.01)),
+                point(px(2116.127), px(600.)),
+                point(px(2100.254), px(603.)),
+            );
+        };
+        // It turns within much less than a sixteenth of it.
+        let sudden: Draw = |path| {
+            path.move_to(point(px(100.), px(100.)));
+            path.cubic_bezier_to(
+                point(px(1099.95), px(399.99)),
+                point(px(1100.08), px(399.99)),
+                point(px(1099.88), px(399.99)),
+            );
+        };
+        // It stops halfway, but doesn't turn.
+        let pause: Draw = |path| {
+            path.move_to(point(px(50.), px(120.)));
+            path.cubic_bezier_to(
+                point(px(150.), px(120.)),
+                point(px(150.), px(120.)),
+                point(px(50.), px(120.)),
+            );
+        };
+        for (name, draw, line_width, left, right) in [
+            ("halfway", halfway, 40., 5.06, 44.94),
+            ("near end", near_end, 200., 75.94, 2200.35),
+            ("sudden", sudden, 200., 71.27, 1128.17),
+            ("pause", pause, 160., 50., 150.),
         ] {
-            assert!((actual.0 - expected).abs() < 0.1_f32, "{bounds:?}");
+            let options = StrokeOptions {
+                line_width,
+                ..Default::default()
+            };
+            let path = build(draw, options, &[]).build().unwrap();
+            let bounds = path.bin(1., EVERYWHERE).bounds();
+            for (actual, expected) in [(bounds.left().0, left), (bounds.right().0, right)] {
+                assert!((actual - expected).abs() < 0.1_f32, "{name}: {bounds:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ends_follow_control_points_that_are_very_close() {
+        let draw: Draw = |path| {
+            path.move_to(point(px(100.), px(100.)));
+            path.cubic_bezier_to(
+                point(px(200.), px(200.)),
+                point(px(100.001), px(100.)),
+                point(px(100.), px(200.)),
+            );
+        };
+        for scale in [0.5, 1., 7.] {
+            let options = |line_cap| StrokeOptions {
+                line_width: 80.,
+                line_cap,
+                ..Default::default()
+            };
+            let path = build(draw, options(LineCap::Square), &[]).build().unwrap();
+            let tiles = path.bin(scale, EVERYWHERE);
+            let covers = |x, y| covers(&tiles, 40. * scale, point(x, y) * scale);
+            for (x, y) in [(61., 61.), (65.5, 65.5), (61., 139.)] {
+                assert!(covers(x, y), "({x}, {y}), {scale}x");
+            }
+            for (x, y) in [(59., 61.), (59., 139.), (80., 59.)] {
+                assert!(!covers(x, y), "({x}, {y}), {scale}x");
+            }
+
+            let path = build(draw, options(LineCap::Butt), &[]).build().unwrap();
+            let tiles = path.bin(scale, EVERYWHERE);
+            let covers = |x, y| super::tests::covers(&tiles, 40. * scale, point(x, y) * scale);
+            assert!(covers(101., 62.), "{scale}x");
+            assert!(!covers(98., 62.), "{scale}x");
         }
     }
 }

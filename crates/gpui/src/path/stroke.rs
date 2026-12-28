@@ -19,7 +19,11 @@ use lyon_path::geom::{Box2D, CubicBezierSegment, QuadraticBezierSegment};
 
 /// How far a segment may be from the curve it replaces, in device pixels. Pixels at edges are off by up
 /// to this share.
-const FLATNESS: f64 = 0.02;
+const FLATNESS: f64 = 0.04;
+
+/// Like `FLATNESS`, but where the direction of a segment shows, as at ends and corners that aren't
+/// round. The farther from the segment, the more pixels are off.
+pub(super) const SHAPED_FLATNESS: f64 = 0.02;
 
 impl CenterCurve {
     pub(super) fn is_point(&self) -> bool {
@@ -32,6 +36,38 @@ impl CenterCurve {
                 ctrl2,
                 to,
             } => from == ctrl1 && from == ctrl2 && from == to,
+        }
+    }
+
+    /// Moves control points to the ends that they are very close to, like tiny-skia. Only rounding could
+    /// have put them elsewhere, and the curve would turn there within much less than a pixel.
+    fn settled(self) -> Self {
+        const NEARLY_ZERO: f32 = 1. / 4096.;
+        let settle = |ctrl: Point<f32>, ends: [Point<f32>; 2]| {
+            let is_near = |end: &Point<f32>| {
+                let offset = ctrl - *end;
+                offset.x.hypot(offset.y) <= NEARLY_ZERO
+            };
+            ends.into_iter().find(is_near).unwrap_or(ctrl)
+        };
+        match self {
+            Self::Line { .. } => self,
+            Self::Quadratic { from, ctrl, to } => Self::Quadratic {
+                from,
+                ctrl: settle(ctrl, [from, to]),
+                to,
+            },
+            Self::Cubic {
+                from,
+                ctrl1,
+                ctrl2,
+                to,
+            } => Self::Cubic {
+                from,
+                ctrl1: settle(ctrl1, [from, to]),
+                ctrl2: settle(ctrl2, [to, from]),
+                to,
+            },
         }
     }
 
@@ -109,13 +145,22 @@ impl CenterCurve {
                     ctrl2,
                     to,
                 };
+                // It can also stop somewhere, and then go on in the same direction.
+                let turns = |t: f64, along: fn(lyon_path::geom::Vector<f64>) -> f64| {
+                    let [before, after] = [t - 1e-3, t + 1e-3].map(|t| along(curve.derivative(t)));
+                    before * after < 0.
+                };
                 curve.for_each_local_x_extremum_t(&mut |t| {
-                    let p = curve.sample(t);
-                    f(point(p.x, p.y), true);
+                    if turns(t, |speed| speed.x) {
+                        let p = curve.sample(t);
+                        f(point(p.x, p.y), true);
+                    }
                 });
                 curve.for_each_local_y_extremum_t(&mut |t| {
-                    let p = curve.sample(t);
-                    f(point(p.x, p.y), false);
+                    if turns(t, |speed| speed.y) {
+                        let p = curve.sample(t);
+                        f(point(p.x, p.y), false);
+                    }
                 });
             }
         }
@@ -161,18 +206,22 @@ pub(super) fn center_line(
             tiny_skia_path::PathSegment::LineTo(to) => {
                 line.push(CenterCurve::Line { from, to: at(to) });
             }
-            tiny_skia_path::PathSegment::QuadTo(ctrl, to) => line.push(CenterCurve::Quadratic {
-                from,
-                ctrl: at(ctrl),
-                to: at(to),
-            }),
+            tiny_skia_path::PathSegment::QuadTo(ctrl, to) => {
+                let curve = CenterCurve::Quadratic {
+                    from,
+                    ctrl: at(ctrl),
+                    to: at(to),
+                };
+                line.push(curve.settled());
+            }
             tiny_skia_path::PathSegment::CubicTo(ctrl1, ctrl2, to) => {
-                line.push(CenterCurve::Cubic {
+                let curve = CenterCurve::Cubic {
                     from,
                     ctrl1: at(ctrl1),
                     ctrl2: at(ctrl2),
                     to: at(to),
-                })
+                };
+                line.push(curve.settled());
             }
             // Closing a contour without length draws a dot.
             tiny_skia_path::PathSegment::Close => {
@@ -257,6 +306,41 @@ fn line_bounds(line: &[CenterCurve]) -> [Point<f32>; 2] {
     [bounds.min, bounds.max].map(|corner| point(corner.x as f32, corner.y as f32))
 }
 
+/// How much a cubic curve bends at most, as a sixth of its second derivative, only counting what moves it sideways. Pieces of it can be
+/// longer where it only gets faster or slower. `bends` are how much it does at both ends.
+pub(super) fn sideways_bend(
+    [from, ctrl1, ctrl2, to]: &[Point<f64>; 4],
+    bends: [Point<f64>; 2],
+) -> f64 {
+    let length = |v: Point<f64>| (v.x * v.x + v.y * v.y).sqrt();
+    let bend = length(bends[0]).max(length(bends[1]));
+    let along = *to - *from;
+    let along_length = length(along);
+    if along_length == 0. {
+        return bend;
+    }
+    let along = along * (1. / along_length);
+    let parts = |v: Point<f64>| (v.x * along.x + v.y * along.y, v.x * along.y - v.y * along.x);
+    // The curve and all pieces of it go in directions between those of these three. So from any of
+    // them, what bends it along the way to its end is at most this much sideways, per length.
+    let mut steepest = 0_f64;
+    for leg in [*ctrl1 - *from, *ctrl2 - *ctrl1, *to - *ctrl2] {
+        let (forward, sideways) = parts(leg);
+        if forward < 0. || forward == 0. && sideways != 0. {
+            return bend;
+        }
+        if sideways != 0. {
+            steepest = steepest.max(sideways.abs() / forward);
+        }
+    }
+    let sine = steepest / (1. + steepest * steepest).sqrt();
+    let sideways = bends.map(|bend| {
+        let (forward, sideways) = parts(bend);
+        sideways.abs() + forward.abs() * sine
+    });
+    sideways[0].max(sideways[1]).min(bend)
+}
+
 /// Splits a line into the straight segments that it is drawn as, in device pixels.
 pub(super) struct Flattener<'a, S = PathCurve> {
     scale: f32,
@@ -271,8 +355,10 @@ pub(super) struct Flattener<'a, S = PathCurve> {
     nearby: Box2D<f64>,
     /// How much of the current curve can still be split.
     remaining: usize,
-    /// If ends aren't round, how wide they are. Their direction shows, then.
-    end_radius: Option<f64>,
+    /// How wide the stroke is at ends whose direction shows, because they aren't round.
+    end_radii: [Option<f64>; 2],
+    /// The radius of a stroke whose ends and corners aren't round.
+    shaped_radius: Option<f64>,
     segments: &'a mut Vec<S>,
 }
 
@@ -297,12 +383,14 @@ impl From<[Point<f64>; 2]> for PathCurve {
 
 impl<'a> Flattener<'a, [Point<f64>; 2]> {
     /// For a stroke whose ends and corners aren't round. It covers pixels up to `reach` times its
-    /// radius away.
+    /// radius away. `shows_direction` is whether it does where the curve starts
+    /// and ends.
     pub(super) fn for_shaping(
         scale: f32,
         visible: Bounds<f32>,
         radius: f32,
         reach: f64,
+        shows_direction: [bool; 2],
         segments: &'a mut Vec<[Point<f64>; 2]>,
     ) -> Self {
         let reach = f64::from(radius) * reach + f64::from(DIAGONAL_MARGIN);
@@ -311,7 +399,8 @@ impl<'a> Flattener<'a, [Point<f64>; 2]> {
             reach,
             covering_distance: None,
             nearby: flattener.visible.inflate(reach + NEARBY, reach + NEARBY),
-            end_radius: Some(f64::from(radius)),
+            end_radii: shows_direction.map(|shows| shows.then_some(f64::from(radius))),
+            shaped_radius: Some(f64::from(radius)),
             ..flattener
         }
     }
@@ -344,7 +433,8 @@ impl<'a, S: From<[Point<f64>; 2]>> Flattener<'a, S> {
             is_covered: false,
             nearby: visible.inflate(reach + NEARBY, reach + NEARBY),
             remaining: 0,
-            end_radius: None,
+            end_radii: [None; 2],
+            shaped_radius: None,
             segments,
         }
     }
@@ -380,12 +470,20 @@ impl<'a, S: From<[Point<f64>; 2]>> Flattener<'a, S> {
             return;
         }
         let [from, ctrl1, ctrl2, to] = curve;
-        let end_radius = self.end_radius;
+        let end_radii = self.end_radii;
         // Splitting a cubic curve evenly into `n` segments leaves them at most `3 bend / 4n²` away
         // (Wang's formula).
         let bends = [from - ctrl1 * 2. + ctrl2, ctrl1 - ctrl2 * 2. + to];
-        let [first, second] = bends.map(|bend| bend.x.hypot(bend.y));
-        let count = (0.75 * first.max(second) / FLATNESS).sqrt().ceil().max(1.);
+        let bend = sideways_bend(&curve, bends);
+        // Such strokes cover what a line across the curve sweeps over. The tighter the curve is, the
+        // farther the ends of that line move, and with them what they are off by.
+        let is_tight = |radius| corners::is_tighter_than(&curve, radius);
+        let flatness = if self.shaped_radius.is_some_and(is_tight) {
+            SHAPED_FLATNESS
+        } else {
+            FLATNESS
+        };
+        let count = (0.75 * bend / flatness).sqrt().ceil().max(1.);
         if count > MAX_EVEN_SEGMENTS as f64 && depth > 0 && self.remaining > 0 {
             let middle = |a: Point<f64>, b: Point<f64>| (a + b) * 0.5;
             let (start, center, end) =
@@ -399,7 +497,7 @@ impl<'a, S: From<[Point<f64>; 2]>> Flattener<'a, S> {
 
         // A single segment from a point to itself has no direction. On a curve that isn't a point, one of
         // the two points in between is always elsewhere.
-        let count = if end_radius.is_some() && is_same(from, to) {
+        let count = if self.shaped_radius.is_some() && is_same(from, to) {
             count.max(3.)
         } else {
             count
@@ -416,19 +514,24 @@ impl<'a, S: From<[Point<f64>; 2]>> Flattener<'a, S> {
             previous = next;
         };
         let step = 1. / count as f64;
-        let halvings = |end: Point<f64>, sign: f64, end_t: f64| {
+        let halvings = |radius: Option<f64>, end: Point<f64>, sign: f64, end_t: f64| {
             // The direction of the first segment is about halfway between that of the curve here and
             // at the other end of the segment, and halving it halves that.
-            let radius = end_radius?;
+            let radius = radius?;
             let near = at(end_t + sign * step * 1e-3) - end;
             let far = at(end_t + sign * step) - end;
             let turn = (near.x * far.y - near.y * far.x)
                 .abs()
                 .atan2(near.x * far.x + near.y * far.y);
-            Some((turn * radius / FLATNESS).log2().ceil().clamp(0., 12.) as i32)
+            Some(
+                (turn * radius / SHAPED_FLATNESS)
+                    .log2()
+                    .ceil()
+                    .clamp(0., 12.) as i32,
+            )
         };
-        let first = halvings(from, 1., 0.).unwrap_or(0);
-        let last = halvings(to, -1., 1.).unwrap_or(0);
+        let first = halvings(end_radii[0], from, 1., 0.).unwrap_or(0);
+        let last = halvings(end_radii[1], to, -1., 1.).unwrap_or(0);
         if count == 1 && (first > 0 || last > 0) {
             // Both ends are in the same one.
             (1..=first).rev().for_each(|n| add(0.5_f64.powi(n + 1)));
@@ -993,7 +1096,17 @@ pub(super) mod tests {
             ctrl: point(50., -20.),
             to: point(80., 80.),
         };
-        for curve in [cubic, quadratic] {
+        // Along these, more of the bend goes sideways than relative to the line between their ends.
+        let [skewed, hairpin] = [
+            (point(30., 60.), point(130., 50.)),
+            (point(80., 70.), point(60., 50.)),
+        ]
+        .map(|(ctrl, to)| CenterCurve::Quadratic {
+            from: point(20., 50.),
+            ctrl,
+            to,
+        });
+        for curve in [cubic, quadratic, skewed, hairpin] {
             for scale in [0.1, 1., 16., 128.] {
                 let segments = flatten(&curve, scale, EVERYWHERE.map(|length| length.0));
                 for step in 0..=999 {
@@ -1422,6 +1535,22 @@ pub(super) mod tests {
         let coverage = |y| coverages_within(&path, 1., point(960.5, y), WINDOW);
         assert_eq!(coverage(530.5).into_iter().sum::<f32>(), 0.);
         assert_eq!(coverage(550.5), [1.]);
+    }
+
+    /// Where a curve only gets faster or slower, it's still straight.
+    #[test]
+    fn straight_parts_of_curves_need_few_segments() {
+        let everywhere = EVERYWHERE.map(|length| length.0);
+        let ends = (point(10., 10.), point(110., 60.));
+        for (ctrl, most) in [(point(12., 11.), 1), (point(12., 11.1), 8)] {
+            let curve = CenterCurve::Quadratic {
+                from: ends.0,
+                ctrl,
+                to: ends.1,
+            };
+            let count = flatten(&curve, 2., everywhere).len();
+            assert!(count <= most, "{count} segments for {ctrl:?}");
+        }
     }
 
     /// One segment is enough if it covers all that is visible.

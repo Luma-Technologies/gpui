@@ -27,8 +27,9 @@
 //!
 //! Strokes that are drawn by their distance from a line (see [`stroke`](super::stroke)) are binned
 //! in the same way, but have no winding. A cell lists the segments that some pixel in it could be
-//! within the stroke's radius of, or none if the stroke fills it. Some strokes also have
-//! quadrilaterals, which are listed if they reach some pixel in the cell.
+//! within the stroke's radius of, or none if the stroke fills it. In wide strokes, it leaves out
+//! those that are never nearer than a neighbor. Some strokes also have quadrilaterals, which are
+//! listed if they reach some pixel in the cell.
 
 use super::{
     CenterCurve, Contour, StrokeOptions,
@@ -45,6 +46,10 @@ const MARGIN: f32 = 0.5 + 1.0 / 256.0;
 
 /// Like `MARGIN`, but in any direction: how far a pixel's corners are from its center.
 pub(super) const DIAGONAL_MARGIN: f32 = std::f32::consts::FRAC_1_SQRT_2 + 1.0 / 128.0;
+
+/// Strokes with a larger radius are wide, in device pixels. Only one of their edges can reach a pixel,
+/// next to the nearest point of a segment.
+const WIDE_RADIUS: f32 = 2.;
 
 /// `f32::min`, `max` and `clamp` without IEEE-compliant NaN handling, which costs a
 /// compare and blend per call on x86-64's baseline target.
@@ -227,6 +232,7 @@ pub(super) fn bin_stroke(
                     shaper.add_contour(curves, contour.closed);
                     start = contour.end;
                 }
+                shaper.finish();
                 return;
             }
             let mut flattener = Flattener::new(scale, visible, shape.radius(), input);
@@ -263,6 +269,7 @@ fn bin(
             log::warn!("path spanning {min:?} to {max:?} device pixels overflows; skipping");
             return PathTiles::default();
         };
+        binner.find_joints(shape);
         binner.find_spans(&grid, shape);
         binner.fill_cells();
         let (tiles, curves) = binner.merge_cells(&grid, shape);
@@ -365,6 +372,8 @@ struct Binner {
     /// The path's curves, scaled into device pixels.
     input: Vec<PathCurve>,
     spans: Vec<Span>,
+    /// Per segment of a wide stroke, how it's connected to the next one.
+    joints: Vec<Option<Joint>>,
     /// Per cell, where its list ends in `keys`. Reused while binning, as in a
     /// counting sort: `find_spans` stores each cell's count here, and
     /// `fill_cells` turns the counts into starts and advances them as it
@@ -383,6 +392,14 @@ struct Binner {
 
 thread_local! {
     static BINNER: RefCell<Binner> = Default::default();
+}
+
+/// Where two segments that follow each other are connected.
+#[derive(Clone, Copy)]
+struct Joint {
+    position: Point<f32>,
+    /// From the other end of each segment to the joint.
+    towards: [Point<f32>; 2],
 }
 
 /// A curve's run of consecutive cells within a row.
@@ -413,6 +430,35 @@ impl Binner {
             length += bottom_right.x - top_left.x + bottom_right.y - top_left.y;
         }
         (min, max, length)
+    }
+
+    fn find_joints(&mut self, shape: Shape) {
+        self.joints.clear();
+        match shape {
+            Shape::Stroke { radius } if radius > WIDE_RADIUS => {}
+            Shape::Stroke { .. } | Shape::Fill { .. } => return,
+        }
+        let joint = |pair: &[PathCurve]| {
+            let [segment, next] = pair else {
+                return None;
+            };
+            if segment.sign == 0. || next.sign == 0. {
+                return None;
+            }
+            let (position, towards) = if segment.p1 == next.p0 {
+                (segment.p1, [segment.b, next.b * -1.])
+            } else if segment.p0 == next.p1 {
+                (segment.p0, [segment.b * -1., next.b])
+            } else if segment.p1 == next.p1 {
+                (segment.p1, [segment.b, next.b])
+            } else if segment.p0 == next.p0 {
+                (segment.p0, [segment.b * -1., next.b * -1.])
+            } else {
+                return None;
+            };
+            Some(Joint { position, towards })
+        };
+        self.joints.extend(self.input.windows(2).map(joint));
     }
 
     fn find_spans(&mut self, grid: &Grid, shape: Shape) {
@@ -501,6 +547,7 @@ impl Binner {
     fn merge_cells(&mut self, grid: &Grid, shape: Shape) -> (Vec<PathTile>, Vec<PathCurve>) {
         let Binner {
             input,
+            joints,
             steps,
             cell_ends,
             keys,
@@ -537,6 +584,10 @@ impl Binner {
                         measure.quad(even_odd)
                     }
                     Shape::Stroke { radius } => {
+                        // This doesn't change whether one of them covers the cell by itself.
+                        if radius > WIDE_RADIUS {
+                            list.1 = cell.keep_nearest(input, joints, keys, list);
+                        }
                         if listed(keys, input, list).any(|segment| cell.is_within(radius, segment))
                         {
                             // Like the inside of a fill, which lists nothing either.
@@ -801,6 +852,58 @@ impl Cell {
             ]
             .into_iter()
             .all(|corner| segment.distance_squared(corner) <= radius * radius && !has_cut(corner))
+    }
+
+    /// Removes segments from the cell's list that don't matter, because one that they are connected to
+    /// is at least as near to every pixel. `joints` are those after each segment. Returns the new end
+    /// of the list.
+    fn keep_nearest(
+        self,
+        input: &[PathCurve],
+        joints: &[Option<Joint>],
+        keys: &mut [u64],
+        list: (usize, usize),
+    ) -> usize {
+        let half = point(self.right - self.left, self.bottom - self.top) * 0.5;
+        let center = self.top_left() + half;
+        // The rasterizer snaps edges of tiles to its subpixel grid.
+        let half = half + point(1. / 64., 1. / 64.);
+        // Whether the nearest point of a segment is the joint, for every pixel.
+        let is_beyond = |joint: &Joint, side: usize| {
+            let (offset, towards) = (center - joint.position, joint.towards[side]);
+            let reach = towards.x.abs() * half.x + towards.y.abs() * half.y;
+            offset.x * towards.x + offset.y * towards.y >= reach
+        };
+        // Whether a segment covers what another one with the same nearest point does. A cut leaves out
+        // some of it, unless they have the same one.
+        let covers_like = |segment: &PathCurve, other: &PathCurve| {
+            let Some(beyond) = segment.distance_beyond_cut(center) else {
+                return true;
+            };
+            let is_same = |other_beyond: f32| (other_beyond - beyond).abs() < 1e-3;
+            other.a == segment.a && other.distance_beyond_cut(center).is_some_and(is_same)
+        };
+        // Whether the segment before or after a joint doesn't matter because of the other one.
+        let is_hidden = |index: usize, side: usize| {
+            let Some(Some(joint)) = joints.get(index) else {
+                return false;
+            };
+            let pair = [&input[index], &input[index + 1]];
+            is_beyond(joint, side) && covers_like(pair[1 - side], pair[side])
+        };
+        let mut end = list.0;
+        for position in list.0..list.1 {
+            let key = keys[position];
+            let index = key as u32 as usize;
+            // If two only have their joint near the cell, the second one stays.
+            let is_hidden = is_hidden(index, 0)
+                || index > 0 && is_hidden(index - 1, 1) && !is_hidden(index - 1, 0);
+            if !is_hidden {
+                keys[end] = key;
+                end += 1;
+            }
+        }
+        end
     }
 
     /// The part of the cell that is near what the bounds of `segments` cover, if any.
