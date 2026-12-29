@@ -636,8 +636,13 @@ impl Scene {
         // The steps that the strokes since the last quad took.
         let mut steps_taken = 0_u32;
         // The draw order of the strokes that share the last of those steps, whether there is room
-        // below them for edges that fall off, and the bounds of all of them.
-        let mut span: Option<(DrawOrder, bool, Bounds<ScaledPixels>)> = None;
+        // below them for edges that fall off.
+        let mut span: Option<(DrawOrder, bool)> = None;
+        // Strokes within a layer can overlap even at the same draw order. Keep their
+        // bounds separate so a stroke in the gap between two others can share their
+        // depth. Bound the cost of searching a long run by combining only the tail.
+        const MAX_LAYER_BOUNDS: usize = 128;
+        let mut layer_bounds: Vec<Bounds<ScaledPixels>> = Vec::new();
         // The bounds of the strokes since the last quad whose depths weren't set back yet, and
         // those in `resets` that the next group has to set back.
         let mut drawn: Vec<Bounds<ScaledPixels>> = Vec::new();
@@ -682,15 +687,10 @@ impl Scene {
                 let bounds = bounds.intersect(&mask);
                 // Strokes with the same draw order share their depths, as they don't overlap:
                 // except for those of a layer, which may. One that does is above the others.
-                let (shares, overlaps) = match &mut span {
-                    Some((order, falls, covered)) if *order == stroke.order => {
-                        let overlaps = covered.intersects(&bounds)
-                            && self
-                                .layered_stroke_orders
-                                .binary_search(&stroke.order)
-                                .is_ok();
-                        *covered = covered.join(&bounds);
-                        (!overlaps && (is_opaque || *falls), overlaps)
+                let (shares, overlaps) = match span {
+                    Some((order, falls)) if order == stroke.order => {
+                        let overlaps = layer_bounds.iter().any(|prior| prior.intersects(&bounds));
+                        (!overlaps && (is_opaque || falls), overlaps)
                     }
                     Some(_) | None => (false, false),
                 };
@@ -699,7 +699,8 @@ impl Scene {
                     group_order = None;
                 }
                 if !shares {
-                    span = Some((stroke.order, !is_opaque, bounds));
+                    span = Some((stroke.order, !is_opaque));
+                    layer_bounds.clear();
                     let taken = if is_opaque {
                         STROKE_FLAT_DEPTH_SPAN
                     } else {
@@ -719,6 +720,17 @@ impl Scene {
                         // without, until a stroke that takes fewer starts over.
                         u32::MAX
                     };
+                }
+                if self
+                    .layered_stroke_orders
+                    .binary_search(&stroke.order)
+                    .is_ok()
+                {
+                    if let Some(tail) = layer_bounds.get_mut(MAX_LAYER_BOUNDS - 1) {
+                        *tail = tail.join(&bounds);
+                    } else {
+                        layer_bounds.push(bounds);
+                    }
                 }
                 let (kind, depth, edge_depth) = if steps_taken <= steps {
                     let depth = quad_cursor as f32 * depth_scale + steps_taken as f32 * step;
@@ -2056,6 +2068,40 @@ mod tests {
             thickness: ScaledPixels(1.),
             wavy: false.into(),
         }
+    }
+
+    #[test]
+    fn separated_translucent_strokes_in_a_layer_share_a_group() -> anyhow::Result<()> {
+        use crate::{PathBuilder, black, px};
+        let mut scene = Scene::default();
+        scene.push_layer();
+        // The third is inside the combined bounds but misses both earlier strokes.
+        // The fourth crosses the first, so it needs a fresh depth and group.
+        for x in [10., 90., 50., 10.] {
+            let mut path = PathBuilder::stroke(px(2.));
+            path.move_to(point(px(x), px(10.)));
+            path.line_to(point(px(x), px(40.)));
+            scene.insert_primitive(PaintedPath::with_stroke_segments(
+                path.build()?,
+                1.,
+                ContentMask {
+                    bounds: Bounds::new(Point::default(), size(px(100.), px(50.))),
+                },
+                black().opacity(0.5).into(),
+            ));
+        }
+        scene.pop_layer();
+        scene.finish();
+        let groups = scene.stroke_points(
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].strokes, 0..3);
+        assert_eq!(groups[1].strokes, 3..4);
+        Ok(())
     }
 
     #[test]
