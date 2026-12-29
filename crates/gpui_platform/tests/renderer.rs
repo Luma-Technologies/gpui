@@ -1114,6 +1114,60 @@ fn corners_before_short_flat_ends_cover_as_much_of_each_pixel_as_they_should() -
     })
 }
 
+/// A line that starts or ends with a segment that is much shorter than the stroke is wide, at a
+/// flat cap: on the inside of the turn, the end of the longer segment shows past the short one,
+/// which opaque strokes used to fill as if the short one went on.
+#[test]
+fn ends_of_segments_show_past_short_flat_ends() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        // The tiles of such a stroke are of triangles that cover a little more or less there.
+        let max_error = match STROKES.get() {
+            Strokes::Tiles => 0.5,
+            Strokes::Segments => 0.1,
+        };
+        for (length, degrees, width, is_last) in [
+            (0.1_f32, 70_f32, 12_f32, false),
+            (0.8, 70., 12., false),
+            (0.8, 70., 12., true),
+            (0.8, 110., 12., false),
+            (0.1, 110., 4., true),
+            (0.1, 45., 12., false),
+        ] {
+            let (sine, cosine) = degrees.to_radians().sin_cos();
+            let mut points = [
+                (20. - length, 20.),
+                (20., 20.),
+                (20. + 13. * cosine, 20. + 13. * sine),
+            ];
+            if is_last {
+                points.reverse();
+            }
+            let options = StrokeOptions {
+                line_width: width,
+                ..Default::default()
+            };
+            let parts = stroke_parts(&points, &options);
+            let path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 48., 48., gpui::white()));
+            scene.insert_primitive(stroke_through(path, &points, gpui::black())?);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(48, 48))?;
+            for (x, y) in (0..48 * 48).map(|index| (index % 48, index / 48)) {
+                let expected = parts_share(&parts, x, y);
+                let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
+                assert!(
+                    (actual - expected).abs() < max_error,
+                    "({x}, {y}) is {actual} covered instead of {expected}: {length} long, \
+                     turns by {degrees}, {width} wide, last: {is_last}"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Every fifth corner of these lines has its point between two pixels of a column, and is as
 /// steep to both sides. The centers of the pixels above it are then as near to both segments, and
 /// right where what is drawn for one of them ends and what is drawn for the other one starts.
