@@ -1532,13 +1532,38 @@ fn stroke_edge_color(edge: StrokeVertex, is_alone: bool, simple: bool) -> vec4f 
     return blend_color(color, share);
 }
 
-// Both edge passes use this same entry point, including the invariant position.
+// Both edge passes compute the same invariant position through stroke_vertex.
 // The first instance selects the array indexed by the high bits of the vertex.
 fn stroke_vertex(vertex: u32, instance: u32, middle: bool) -> StrokeVertex {
     if instance == 0u {
         return stroke_segment(vertex, middle);
     }
     return stroke_fan(vertex & 7u, joints[vertex >> 3u], middle);
+}
+
+// The first two instances paint interiors. Instances 2 and 3 draw edges:
+// the first pass records depth, the second colors the winning fragments.
+// The marker is above any point index (eight vertices per point, i32 base).
+const STROKE_MIDDLE: u32 = 0x80000000u;
+
+@vertex
+fn vs_stroke_mark(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> StrokeVertex {
+    let middle = instance < 2u;
+    var out = stroke_vertex(vertex, instance & 1u, middle);
+    if middle {
+        out.index |= STROKE_MIDDLE;
+    }
+    return out;
+}
+
+@fragment
+fn fs_stroke_mark(input: StrokeVertex) -> @location(0) vec4f {
+    if (input.index & STROKE_MIDDLE) == 0u {
+        // Transparent black preserves the destination under both straight
+        // and premultiplied source-over blending.
+        return vec4f(0.0);
+    }
+    return blend_color(stroke_color(input.index & ~STROKE_MIDDLE, input.position.xy), 1.0);
 }
 
 @vertex

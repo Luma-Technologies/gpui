@@ -2041,7 +2041,9 @@ fn dense_strokes_preserve_color_and_quad_order() -> Result<()> {
     if !renderer.draws_stroke_segments() {
         return Ok(());
     }
-    for overlay in [false, true] {
+    // The second stroke starts just beyond a full u16 index page on WGPU.
+    // Exercise the partial page both front to back and in paint order.
+    for (alpha, overlay) in [(0.5, false), (0.5, true), (1., false), (1., true)] {
         let mut scene = Scene::default();
         scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
         let mut path = round_stroke_path(10.);
@@ -2057,7 +2059,7 @@ fn dense_strokes_preserve_color_and_quad_order() -> Result<()> {
             path.build()?,
             1.,
             mask,
-            gpui::red().opacity(0.5).into(),
+            gpui::red().opacity(alpha).into(),
         ));
         let mut across = round_stroke_path(10.);
         across.move_to(point(px(32.), px(8.)));
@@ -2066,7 +2068,7 @@ fn dense_strokes_preserve_color_and_quad_order() -> Result<()> {
             across.build()?,
             1.,
             mask,
-            gpui::blue().opacity(0.5).into(),
+            gpui::blue().opacity(alpha).into(),
         ));
         if overlay {
             scene.insert_primitive(solid_quad(26., 26., 12., 12., gpui::black()));
@@ -2074,14 +2076,18 @@ fn dense_strokes_preserve_color_and_quad_order() -> Result<()> {
         scene.finish();
         let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
         assert_pixel(&image, 1, 1, WHITE);
-        assert_pixel(&image, 16, 32, [255, 128, 128, 255]);
-        assert_pixel(&image, 32, 16, [128, 128, 255, 255]);
-        assert_pixel(
-            &image,
-            32,
-            32,
-            if overlay { BLACK } else { [128, 64, 192, 255] },
-        );
+        let (red, blue, intersection) = if alpha == 1. {
+            ([255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 255, 255])
+        } else {
+            (
+                [255, 128, 128, 255],
+                [128, 128, 255, 255],
+                [128, 64, 192, 255],
+            )
+        };
+        assert_pixel(&image, 16, 32, red);
+        assert_pixel(&image, 32, 16, blue);
+        assert_pixel(&image, 32, 32, if overlay { BLACK } else { intersection });
     }
     Ok(())
 }

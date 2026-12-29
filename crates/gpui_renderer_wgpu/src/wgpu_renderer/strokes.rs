@@ -179,16 +179,17 @@ impl Step {
 
 pub(super) struct Pipelines {
     reset: wgpu::RenderPipeline,
-    middle: wgpu::RenderPipeline,
+    edge_depth: wgpu::RenderPipeline,
+    translucent_write: wgpu::RenderPipeline,
     blended_middle: wgpu::RenderPipeline,
     opaque_middle: wgpu::RenderPipeline,
     narrow_edge: wgpu::RenderPipeline,
     simple_alone: wgpu::RenderPipeline,
     narrow: Indices,
-    edge_depth: wgpu::RenderPipeline,
     edge: wgpu::RenderPipeline,
     alone: wgpu::RenderPipeline,
     middles: Indices,
+    front_to_back: Indices,
     sides: Indices,
     edges: Indices,
     fan_middles: Indices,
@@ -199,14 +200,29 @@ pub(super) struct Pipelines {
 // vertex that selects the first point or joint of this draw.
 const PIECES: usize = 8192;
 
+#[derive(Clone, Copy)]
+enum Order {
+    Paint,
+    FrontToBack,
+}
+
 struct Indices {
     buffer: wgpu::Buffer,
     per_piece: u32,
+    order: Order,
 }
 
 impl Indices {
     fn new(device: &wgpu::Device, pattern: &[u16]) -> Self {
+        Self::build(device, pattern, Order::Paint)
+    }
+
+    fn build(device: &wgpu::Device, pattern: &[u16], order: Order) -> Self {
         let indices: Vec<_> = (0..PIECES as u16)
+            .map(|i| match order {
+                Order::FrontToBack => PIECES as u16 - 1 - i,
+                Order::Paint => i,
+            })
             .flat_map(|piece| pattern.iter().map(move |corner| piece * 8 + corner))
             .collect();
         Self {
@@ -216,6 +232,7 @@ impl Indices {
                 usage: wgpu::BufferUsages::INDEX,
             }),
             per_piece: pattern.len() as u32,
+            order,
         }
     }
 
@@ -224,13 +241,24 @@ impl Indices {
             return;
         }
         pass.set_index_buffer(self.buffer.slice(..), wgpu::IndexFormat::Uint16);
-        for start in pieces.clone().step_by(PIECES) {
+        let starts = pieces.clone().step_by(PIECES);
+        let mut draw = |start: usize| {
             let count = (pieces.end - start).min(PIECES) as u32;
+            // The last partial page needs the low vertex indices. These are
+            // at the end of the index buffer in front-to-back order.
+            let first = match self.order {
+                Order::Paint => 0,
+                Order::FrontToBack => (PIECES as u32 - count) * self.per_piece,
+            };
             pass.draw_indexed(
-                0..count * self.per_piece,
+                first..first + count * self.per_piece,
                 (start * 8) as i32,
                 instance..instance + 1,
             );
+        };
+        match self.order {
+            Order::Paint => starts.for_each(&mut draw),
+            Order::FrontToBack => starts.rev().for_each(draw),
         }
     }
 }
@@ -295,7 +323,8 @@ impl Pipelines {
         };
         Self {
             reset: pipeline("vs_stroke_reset", "fs_stroke_depth", &depth, Step::Reset),
-            middle: pipeline("vs_stroke_middle", "fs_stroke_middle", color, Step::Write),
+            edge_depth: pipeline("vs_stroke_mark", "fs_stroke_depth", &depth, Step::Write),
+            translucent_write: pipeline("vs_stroke_mark", "fs_stroke_mark", color, Step::Write),
             blended_middle: pipeline("vs_stroke_middle", "fs_stroke_middle", color, Step::Test),
             opaque_middle: pipeline(
                 "vs_stroke_middle",
@@ -308,7 +337,7 @@ impl Pipelines {
             ),
             narrow_edge: pipeline("vs_stroke_edge", "fs_stroke_narrow", color, Step::Test),
             simple_alone: pipeline(
-                "vs_stroke_edge",
+                "vs_stroke_mark",
                 "fs_stroke_simple_alone",
                 color,
                 Step::Edge,
@@ -317,9 +346,9 @@ impl Pipelines {
                 device,
                 &[0, 1, 4, 4, 1, 5, 1, 3, 5, 5, 3, 7, 0, 3, 1, 4, 5, 7],
             ),
-            edge_depth: pipeline("vs_stroke_edge", "fs_stroke_depth", &depth, Step::Write),
             edge: pipeline("vs_stroke_edge", "fs_stroke_edge", color, Step::Test),
-            alone: pipeline("vs_stroke_edge", "fs_stroke_alone", color, Step::Edge),
+            alone: pipeline("vs_stroke_mark", "fs_stroke_alone", color, Step::Edge),
+            front_to_back: Indices::build(device, &[1, 2, 5, 5, 2, 6], Order::FrontToBack),
             middles: Indices::new(device, &[1, 2, 5, 5, 2, 6]),
             sides: Indices::new(device, &[0, 1, 4, 4, 1, 5, 2, 3, 6, 6, 3, 7]),
             edges: Indices::new(
@@ -339,6 +368,7 @@ impl Pipelines {
         bindings: &Bindings,
         group: &StrokeGroup,
         size: Size<DevicePixels>,
+        device_type: wgpu::DeviceType,
     ) {
         pass.set_stencil_reference(DEPTH_MARK);
         // Reset before clipping. The depths belong to earlier groups and their
@@ -354,13 +384,18 @@ impl Pipelines {
         };
         pass.set_scissor_rect(x, y, width, height);
         pass.set_bind_group(1, &bindings.data, &[]);
-        if !group.middles.is_empty() || !group.middle_joints.is_empty() {
-            pass.set_pipeline(match group.kind {
-                StrokeGroupKind::Opaque => &self.opaque_middle,
-                StrokeGroupKind::Translucent => &self.middle,
-                StrokeGroupKind::Blended => &self.blended_middle,
-            });
-            self.middles.draw(pass, &group.middles, 0);
+        let has_middle = !group.middles.is_empty() || !group.middle_joints.is_empty();
+        if has_middle {
+            let (pipeline, indices) = match group.kind {
+                // Every overlapping opaque stroke has a greater depth than the
+                // previous one. Reject hidden interiors early. The edges still
+                // blend in paint order against the resulting depth buffer.
+                StrokeGroupKind::Opaque => (&self.opaque_middle, &self.front_to_back),
+                StrokeGroupKind::Translucent => (&self.translucent_write, &self.middles),
+                StrokeGroupKind::Blended => (&self.blended_middle, &self.middles),
+            };
+            pass.set_pipeline(pipeline);
+            indices.draw(pass, &group.middles, 0);
             self.fan_middles.draw(pass, &group.middle_joints, 1);
         }
         match group.kind {
@@ -382,11 +417,19 @@ impl Pipelines {
                 } else {
                     &self.alone
                 };
-                for pipeline in [&self.edge_depth, color] {
-                    pass.set_pipeline(pipeline);
-                    self.sides.draw(pass, &group.points, 0);
-                    self.fan_edges.draw(pass, &group.joints, 1);
+                // On discrete Radeon hardware, keeping the interior pipeline
+                // bound saves a costly state change in every small group.
+                // Integrated Radeon favors disabling color writes instead.
+                if !has_middle || device_type != wgpu::DeviceType::DiscreteGpu {
+                    pass.set_pipeline(&self.edge_depth);
                 }
+                // Equality needs identical vertex positions and depths. Both
+                // passes use the same entry point, indices and instances.
+                self.sides.draw(pass, &group.points, 2);
+                self.fan_edges.draw(pass, &group.joints, 3);
+                pass.set_pipeline(color);
+                self.sides.draw(pass, &group.points, 2);
+                self.fan_edges.draw(pass, &group.joints, 3);
             }
         }
         pass.set_scissor_rect(0, 0, size.width.0 as u32, size.height.0 as u32);

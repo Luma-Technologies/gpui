@@ -1910,7 +1910,13 @@ impl WgpuRendererCore {
                         while let Some(group) =
                             stroke_groups.next_if(|group| group.strokes.start < range.end)
                         {
-                            strokes.draw(&mut pass, bindings, group, size);
+                            strokes.draw(
+                                &mut pass,
+                                bindings,
+                                group,
+                                size,
+                                self.adapter_info.device_type,
+                            );
                         }
                     }
                     PrimitiveBatch::Paths(range) => {
