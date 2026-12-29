@@ -500,12 +500,25 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
         before = after;
         length_before = length;
     }
-    // Where the line turns right back twice, and comes back past the first of the two turns.
+    // A reversal can expose a neighboring corner or be hidden by a later segment.
     for index in 1..points.len().saturating_sub(1) {
         let is_back = |point: &StrokePoint| {
             point.kind & (StrokePoint::REVERSED | StrokePoint::SKIPPED) == StrokePoint::REVERSED
         };
         let (way_back, pass) = (&points[index], &points[index + 1]);
+        if !is_back(way_back) {
+            continue;
+        }
+        // A bevel at a reversal cuts the stroke off flat. Where a tight turn
+        // reaches past that cut, only tiles account for both ends of the overlap.
+        if way_back.kind & StrokePoint::END_MASK == StrokePoint::END_JOIN_BEVEL {
+            let previous = &points[index - 1];
+            if (previous.kind & StrokePoint::TIGHT != 0 && previous.length < reach)
+                || (pass.kind & StrokePoint::TIGHT != 0 && way_back.length < reach)
+            {
+                return None;
+            }
+        }
         // How far the turn is from the line that the last of the three segments is on.
         let gap = way_back.length
             * (way_back.direction.x * pass.direction.y - way_back.direction.y * pass.direction.x);
@@ -515,10 +528,7 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
         } else {
             SHORTEST_PASS
         };
-        if is_back(way_back)
-            && is_back(pass)
-            && pass.length >= way_back.length + past
-            && gap.abs() <= WIDEST_COVERED_GAP
+        if is_back(pass) && pass.length >= way_back.length + past && gap.abs() <= WIDEST_COVERED_GAP
         {
             points[index].kind |= StrokePoint::COVERED;
         }

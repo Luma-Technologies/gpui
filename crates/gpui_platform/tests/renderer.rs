@@ -1142,6 +1142,32 @@ fn two_short_legs_cover_the_inside_of_the_turn() -> Result<()> {
 }
 
 #[test]
+fn a_flat_reversal_next_to_a_tight_turn_stops_at_the_turn() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        for alpha in [1., 0.75] {
+            let mut points = [(19., 22.), (20., 21.), (20., 20.), (20., 30.)];
+            for _ in 0..2 {
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 40., 40., gpui::white()));
+                scene.insert_primitive(stroke_through(
+                    PathBuilder::stroke(px(12.)),
+                    &points,
+                    gpui::black().opacity(alpha),
+                )?);
+                scene.finish();
+                let image = renderer.render_scene_to_image(&scene, device_size(40, 40))?;
+                // The diagonal ends on y = x + 1. This whole pixel is past
+                // that cut and above the flat end of the vertical segment.
+                assert!(rgba_pixel(&image, 19, 19)[0] >= 245);
+                points.reverse();
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn round_reversal_shows_past_a_nearby_butt_cap() -> Result<()> {
     for_each_stroke_route(|| {
         let mut renderer = headless_renderer()?;
