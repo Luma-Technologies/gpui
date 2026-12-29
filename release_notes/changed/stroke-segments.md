@@ -1,10 +1,7 @@
-gpui: On macOS and iOS, strokes are drawn by the GPU as segments of their center
-line instead of being binned into tiles of curves. Painting many strokes takes
-several times less CPU time than before, and less GPU time for every cap and
-join, however wide they are. On average, edges are antialiased about twice as
-precisely as the outlines of the last release were. The exception is where one
-stroke lies right beside or over itself, as in dense hatching drawn as a single
-line: the parts there are blended with each other instead of being added up in
-each pixel, which can show as a faint seam. A stroke with pointed corners whose
-line turns right back on itself is still drawn as tiles, and so are strokes on
-other platforms.
+gpui: On macOS and iOS, the GPU draws strokes as segments of their center
+line. This reduces CPU work when painting many strokes and improves
+antialiasing on average. Where a stroke doubles back or overlaps itself,
+its edges can still show a faint seam. Very short, flat ends next to a
+turn can also be slightly darker or lighter than expected. Strokes with
+pointed corners that turn directly back on themselves still use tiles,
+as do strokes on other platforms.

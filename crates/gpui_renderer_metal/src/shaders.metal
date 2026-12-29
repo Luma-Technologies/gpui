@@ -2013,8 +2013,10 @@ StrokeInput stroke_segment(uint vertex_id, constant StrokePoint *points,
             (far_cap == STROKE_CUT_BUTT || far_cap == STROKE_CUT_SQUARE) &&
             points[other_id].length + (far_cap == STROKE_CUT_SQUARE ? radius : 0.0) < across
       : stroke_exposed(is_tight_end, far_kind, points[other_id].length, radius);
+  // A slight bevel without a fan has no triangles across the end. Its inner
+  // vertices on the outside of the turn must meet on the same line as the outer ones.
   bool is_on_line = !is_tight_end ||
-                    (!is_inside && !is_capped && (is_outer || (!is_cut_join && !is_cut_short)));
+                    (!is_inside && !is_capped && (is_outer || (!is_cut_back && !is_cut_short)));
   if (is_fanned && (!is_shared_end || !is_inside)) {
     // The line across the segment at the point. Before a flat cap, it is where pixels are
     // covered entirely.

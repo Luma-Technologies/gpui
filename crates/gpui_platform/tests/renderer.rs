@@ -1283,6 +1283,32 @@ fn short_sides_of_a_sharp_corner_cover_no_more_than_they_reach() -> Result<()> {
     })
 }
 
+/// A short first segment makes the edges cross on the inside of the turn, but the turn
+/// is too slight for a separate fan. The two segments still have to meet on the outside.
+#[test]
+fn translucent_bevels_have_no_gaps_at_slight_turns() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut points = [(19., 20.), (20., 20.), (32., 17.)];
+        for _ in 0..2 {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 40., 40., gpui::white()));
+            let path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: 12.,
+                line_cap: LineCap::Square,
+                line_join: LineJoin::Bevel,
+                ..Default::default()
+            }));
+            scene.insert_primitive(stroke_through(path, &points, gpui::black().opacity(0.5))?);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(40, 40))?;
+            assert_pixel(&image, 20, 24, [128, 128, 128, 255]);
+            points.reverse();
+        }
+        Ok(())
+    })
+}
+
 /// Both directions have a negative component, so their dot product can be negative zero.
 #[test]
 fn translucent_round_joins_cover_the_outside_of_right_angles() -> Result<()> {
