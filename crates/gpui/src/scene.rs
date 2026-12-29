@@ -2289,6 +2289,38 @@ mod tests {
     }
 
     #[test]
+    fn gentle_miters_use_the_turn_bound_but_keep_the_tip() -> anyhow::Result<()> {
+        use crate::{LineJoin, PathBuilder, PathStyle, StrokeOptions, black, px};
+        let mut scene = Scene::default();
+        for y in [60., 124.] {
+            let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: 20.,
+                line_join: LineJoin::Miter,
+                miter_limit: 8.,
+                ..Default::default()
+            }));
+            path.move_to(point(px(10.), px(y + 28.)));
+            path.line_to(point(px(60.), px(y)));
+            path.line_to(point(px(110.), px(y + 28.)));
+            scene.insert_primitive(PaintedPath::with_stroke_segments(
+                path.build()?,
+                1.,
+                ContentMask {
+                    bounds: Bounds::new(Point::default(), size(px(128.), px(180.))),
+                },
+                black().opacity(0.5).into(),
+            ));
+        }
+        scene.finish();
+        assert_eq!(scene.strokes.len(), 2);
+        // The tip projects more than one radius from the center line.
+        let top = scene.strokes[0].bounds.origin.y.0;
+        assert!((47. ..48.55).contains(&top), "{top}");
+        assert_eq!(scene.strokes[0].order, scene.strokes[1].order);
+        Ok(())
+    }
+
+    #[test]
     fn stroke_groups_only_skip_corner_work_when_all_segments_allow_it() -> anyhow::Result<()> {
         use crate::{LineCap, LineJoin, PathBuilder, PathStyle, StrokeOptions, black, px};
         let group = |width, cap, join, vertices: &[(f32, f32)]| -> anyhow::Result<StrokeGroup> {

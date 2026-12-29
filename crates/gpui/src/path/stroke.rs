@@ -280,19 +280,18 @@ impl LineStep {
 /// and the box around their points can be measured.
 pub(super) struct Drawable {
     has_segment: bool,
-    min: f32,
-    max: f32,
-    /// Stays zero only if every coordinate is finite.
-    sum: f32,
+    min: Point<f32>,
+    max: Point<f32>,
+    finite: bool,
 }
 
 impl Default for Drawable {
     fn default() -> Self {
         Self {
             has_segment: false,
-            min: f32::INFINITY,
-            max: f32::NEG_INFINITY,
-            sum: 0.,
+            min: point(f32::INFINITY, f32::INFINITY),
+            max: point(f32::NEG_INFINITY, f32::NEG_INFINITY),
+            finite: true,
         }
     }
 }
@@ -300,9 +299,21 @@ impl Default for Drawable {
 impl Drawable {
     pub(super) fn add(&mut self, step: &LineStep) {
         let mut add = |point: Point<f32>| {
-            self.sum = self.sum * 0. + point.x * 0. + point.y * 0.;
-            self.min = self.min.min(point.x).min(point.y);
-            self.max = self.max.max(point.x).max(point.y);
+            // Both axes can be reduced together. Invalid inputs are rejected
+            // separately, so the comparisons need no special handling for NaN.
+            self.finite &= point.x.is_finite() & point.y.is_finite();
+            if point.x < self.min.x {
+                self.min.x = point.x;
+            }
+            if point.y < self.min.y {
+                self.min.y = point.y;
+            }
+            if point.x > self.max.x {
+                self.max.x = point.x;
+            }
+            if point.y > self.max.y {
+                self.max.y = point.y;
+            }
         };
         match *step {
             LineStep::MoveTo(to) => {
@@ -326,7 +337,9 @@ impl Drawable {
     }
 
     pub(super) fn is_drawable(&self) -> bool {
-        self.has_segment && self.sum == 0. && (self.max - self.min).is_finite()
+        self.has_segment
+            && self.finite
+            && (self.max.x.max(self.max.y) - self.min.x.min(self.min.y)).is_finite()
     }
 }
 

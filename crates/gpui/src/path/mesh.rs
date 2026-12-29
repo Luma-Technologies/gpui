@@ -267,7 +267,15 @@ pub(super) fn mesh_stroke(
     let painted_bounds = if points.is_empty() {
         Bounds::default()
     } else {
-        let reach = reach as f32;
+        // Simple edges have no square caps and every turn has cosine >= 0.5.
+        // Even at a miter the outer edge is at most 1/cos(30°) times the
+        // padded radius from the joint. Avoid using the full miter limit
+        // when scheduling these strokes against their neighbors.
+        let reach = if simple_edges {
+            (reach as f32).min(1.16 * (radius + 1.))
+        } else {
+            reach as f32
+        };
         Bounds::from_corners(
             corner(covered[0] - point(reach, reach)),
             corner(covered[1] + point(reach, reach)),
@@ -329,6 +337,14 @@ const WIDEST_COVERED_GAP: f32 = 1. / 64.;
 /// device pixels. Where two parts of a stroke overlap, the GPU is off by as much in telling which
 /// of them covers more of a pixel.
 const FAN_FLATNESS: f32 = 0.1;
+
+/// What a pointed tip covers beyond a round turn, from the tangent of half
+/// the angle. Use the same rounding test for the fast and general paths.
+fn needs_round_tip(sine: f32, cosine: f32, radius: f32) -> bool {
+    let tangent = sine.abs() / (1. + cosine).max(1e-6);
+    let tip = radius * radius * tangent * tangent * tangent / (3. + 1.8 * tangent * tangent);
+    tip > LARGEST_POINTED_TIP
+}
 
 /// Tells the GPU where the segment from each point goes and what is at the point, so that it
 /// doesn't have to work that out for every vertex. Up to here, `kind` is one of [`CAP`],
@@ -404,6 +420,39 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
         // Otherwise, they go on to the point on the inside of the turn, and overlap there.
         let is_far_around = cosine < widest_unfanned;
         let is_reversed = cosine <= WIDEST_SHARED_TURN;
+        // The interior of a gently bending curve has no caps, clipping
+        // planes or reversals to check.
+        if (kind == SMOOTH || (kind == JOIN && options.line_join == LineJoin::Round))
+            && cosine >= 0.5
+            && !narrow
+            && (fits
+                || (index > 0
+                    && points[index - 1].kind & StrokePoint::END_MASK
+                        >= StrokePoint::END_JOIN_ROUND
+                    && index + 1 < points.len()
+                    && points[index + 1].kind & KIND_MASK >= JOIN))
+        {
+            points[index].kind = StrokePoint::END_JOIN_ROUND
+                | StrokePoint::SHARED
+                | if is_far_around && index < 1 << StrokePoint::FAN_PART_SHIFT {
+                    StrokePoint::FANNED
+                } else {
+                    0
+                }
+                | if fits {
+                    StrokePoint::SMOOTH
+                } else {
+                    StrokePoint::TIGHT
+                }
+                | if needs_round_tip(sine, cosine, radius) {
+                    StrokePoint::ROUNDED
+                } else {
+                    0
+                };
+            before = after;
+            length_before = length;
+            continue;
+        }
         // The points that only tell where a closed line goes on repeat others, and the first and
         // the last of them have nothing before or after them.
         let is_too_wide = is_reversed && !is_skipped;
@@ -447,11 +496,8 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
                 ),
             },
         };
-        // The tangent of half of the turn, and what a pointed tip covers beyond a round one.
-        let tangent = sine.abs() / (1. + cosine).max(1e-6);
-        let tip = radius * radius * tangent * tangent * tangent / (3. + 1.8 * tangent * tangent);
         let is_round_join = end == StrokePoint::END_JOIN_ROUND;
-        let is_rounded = is_shared && is_round_join && tip > LARGEST_POINTED_TIP;
+        let is_rounded = is_shared && is_round_join && needs_round_tip(sine, cosine, radius);
         let has_tip = matches!(
             end,
             StrokePoint::END_JOIN_MITER | StrokePoint::END_JOIN_MITER_CLIP
@@ -756,11 +802,19 @@ impl Mesher<'_> {
         let (Some(before), Some(after)) = (before, after) else {
             return JOIN;
         };
-        let lengths = (dot(before, before) * dot(after, after)).sqrt();
+
         let (sine, cosine) = (cross(before, after), dot(before, after));
         if cosine <= 0. {
             return JOIN;
         }
+        // For a small turn, |sin| / cos bounds tan(angle / 2) from
+        // above. The area is then at most (2/3) * 0.2³,
+        // less than NEGLIGIBLE_AREA, without normalizing both tangents.
+        const _: () = assert!(2. * 0.2 * 0.2 * 0.2 / 3. < NEGLIGIBLE_AREA);
+        if sine.abs() * self.radius.max(1.) <= cosine * 0.2 {
+            return SMOOTH;
+        }
+        let lengths = (dot(before, before) * dot(after, after)).sqrt();
         // Both a pointed and a flat corner differ from a round one by about this much, for a
         // radius of one.
         let half_tangent = sine.abs() / (lengths + cosine);
@@ -970,7 +1024,12 @@ impl Mesher<'_> {
                 sideways_squared = turn * turn / slowest_squared;
             }
         }
-        let count = (sideways_squared.sqrt() / (4. * FLATNESS)).sqrt().ceil();
+        // The common unsplit case needs neither square root.
+        if sideways_squared < (4. * FLATNESS).powi(2) {
+            self.push(to, kind, is_end, true);
+            return;
+        }
+        let count = (sideways_squared.sqrt() / (4. * FLATNESS)).sqrt();
         if count.is_nan() || count > MAX_EVEN_SEGMENTS as f64 {
             let two_thirds = |p: Point<f64>| p + (ctrl - p) * (2. / 3.);
             self.remaining = MAX_SEGMENTS;
@@ -982,18 +1041,33 @@ impl Mesher<'_> {
             );
             return;
         }
-        let count = (count as usize).max(1);
+        if count <= 1. {
+            self.push(to, kind, is_end, true);
+            return;
+        }
+        // A split quadratic cannot merge any of its vertices. Flush the
+        // pending endpoint once and append the whole run of fixed points.
+        if let Some(pending) = self.pending.take() {
+            self.keep(pending);
+        }
+        // Round a positive, bounded count up without a libm call.
+        let whole = count as usize;
+        let count = whole + usize::from(count > whole as f64);
         let step = 1. / count as f64;
         for index in 1..count {
             let t = index as f64 * step;
             let position = (bend * t + first * 2.) * t + from;
-            self.push(position, SMOOTH, false, false);
+            self.keep(Vertex {
+                position,
+                kind: SMOOTH,
+            });
         }
-        // Only what is too short to split may be a part of a longer segment.
-        self.push(to, kind, is_end, count == 1);
+        self.keep(Vertex { position: to, kind });
+        self.keeps_next = kind == JOIN && self.shows_joins && !is_end;
     }
 
     /// Adds a point to the contour for good.
+    #[inline]
     fn keep(&mut self, vertex: Vertex) {
         self.cone = None;
         self.farthest = 0.;
@@ -1058,11 +1132,22 @@ impl Mesher<'_> {
         })
     }
 
+    #[inline]
     fn add_point(&mut self, position: Point<f64>, kind: u32) {
         let position = rounded(position);
         let [min, max] = &mut self.covered;
-        *min = point(min.x.min(position.x), min.y.min(position.y));
-        *max = point(max.x.max(position.x), max.y.max(position.y));
+        if position.x < min.x {
+            min.x = position.x;
+        }
+        if position.y < min.y {
+            min.y = position.y;
+        }
+        if position.x > max.x {
+            max.x = position.x;
+        }
+        if position.y > max.y {
+            max.y = position.y;
+        }
         self.points.push(StrokePoint {
             position,
             direction: point(1., 0.),
@@ -1301,7 +1386,7 @@ impl Mesher<'_> {
             p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y
         };
         let count = line.len();
-        self.points.reserve(count + 5);
+        self.points.reserve(count + if closed { 5 } else { 0 });
         let segment_count = if closed { count } else { count - 1 };
         let piece = |mesher: &Self, index: usize| {
             mesher.piece(line[index].position, line[(index + 1) % count].position)
