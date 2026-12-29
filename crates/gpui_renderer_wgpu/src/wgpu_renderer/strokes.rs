@@ -1,8 +1,10 @@
 //! Indexed triangles generated from the scene's center lines. See gpui::StrokeGroupKind
 //! for the depth and stencil protocol shared with Metal.
 
-use super::{InstanceBinding, WgpuBindGroupLayouts, WgpuRendererCore, instance_range};
-use anyhow::Result;
+use super::{
+    InstanceBinding, InstanceData, WgpuBindGroupLayouts, WgpuRendererCore, instance_range,
+};
+use anyhow::{Context as _, Result};
 use gpui::{DevicePixels, Scene, Size, StrokeGroup, StrokeGroupKind, StrokePaint, StrokePoint};
 use std::ops::Range;
 use wgpu::util::DeviceExt as _;
@@ -34,18 +36,65 @@ impl WgpuRendererCore {
             self.resources.pipelines.strokes.is_some(),
             "stroke segments require a capable renderer"
         );
-        let mut points = Vec::new();
+        // Write the largest array straight into staging memory. Keep its buffer
+        // alive even if the later allocations grow the instance buffer.
+        let count = scene.stroke_point_count();
+        let bytes = wgpu::BufferSize::new((count * size_of::<StrokePoint>()) as u64)
+            .context("empty stroke point array")?;
+        let alignment = self.instance_data_alignment;
+        self.reserve_instance_data(offset, bytes.get() + alignment)?;
+        let start = offset.next_multiple_of(alignment);
+        *offset = start + bytes.get();
+        let InstanceData::Storage(buffer) = &self.resources.instance_data else {
+            anyhow::bail!("stroke segments require storage buffers");
+        };
+        let buffer = buffer.clone();
         let mut paints = Vec::with_capacity(scene.strokes.len());
         let mut joints = Vec::new();
         let mut resets = Vec::new();
-        let groups = scene.stroke_points(&mut paints, &mut points, &mut joints, &mut resets);
-        // Reserve all arrays bound together before writing the first. An allocation
-        // that grows the buffer would otherwise invalidate the earlier offsets.
-        let reserved = self.instance_allocation_bound(&points)
-            + self.instance_allocation_bound(&paints)
-            + self.instance_allocation_bound(&joints);
+        let groups = {
+            let mut staging = self
+                .resources
+                .queue
+                .write_buffer_with(&buffer, start, bytes)
+                .context("allocating stroke point upload")?;
+            let (mut slots, _) = staging
+                .slice(..)
+                .into_chunks::<{ size_of::<StrokePoint>() }>();
+            let groups = scene.write_stroke_points(
+                &mut paints,
+                0,
+                |point| {
+                    let StrokePoint {
+                        position,
+                        direction,
+                        length,
+                        kind,
+                        stroke,
+                    } = point;
+                    let bytes = bytemuck::cast([
+                        position.x.to_bits(),
+                        position.y.to_bits(),
+                        direction.x.to_bits(),
+                        direction.y.to_bits(),
+                        length.to_bits(),
+                        kind,
+                        stroke,
+                    ]);
+                    slots
+                        .split_off_first()
+                        .expect("stroke point count")
+                        .write(bytes);
+                },
+                &mut joints,
+                &mut resets,
+            );
+            anyhow::ensure!(slots.is_empty(), "stroke point count mismatch");
+            groups
+        };
+        let reserved =
+            self.instance_allocation_bound(&paints) + self.instance_allocation_bound(&joints);
         self.reserve_instance_data(offset, reserved)?;
-        let points = self.write_instance_data(offset, &points)?;
         let paints = self.write_instance_data(offset, &paints)?;
         let joints = self.write_instance_data(offset, &joints)?;
         let data = self
@@ -58,7 +107,11 @@ impl WgpuRendererCore {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: self.instance_binding_resource(&points),
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &buffer,
+                            offset: start,
+                            size: Some(bytes),
+                        }),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -129,6 +182,10 @@ pub(super) struct Pipelines {
     reset: wgpu::RenderPipeline,
     middle: wgpu::RenderPipeline,
     blended_middle: wgpu::RenderPipeline,
+    opaque_middle: wgpu::RenderPipeline,
+    narrow_edge: wgpu::RenderPipeline,
+    simple_alone: wgpu::RenderPipeline,
+    narrow: Indices,
     edge_depth: wgpu::RenderPipeline,
     edge: wgpu::RenderPipeline,
     alone: wgpu::RenderPipeline,
@@ -236,6 +293,26 @@ impl Pipelines {
             reset: pipeline("vs_stroke_reset", "fs_stroke_depth", &depth, Step::Reset),
             middle: pipeline("vs_stroke_middle", "fs_stroke_middle", color, Step::Write),
             blended_middle: pipeline("vs_stroke_middle", "fs_stroke_middle", color, Step::Test),
+            opaque_middle: pipeline(
+                "vs_stroke_middle",
+                "fs_stroke_middle",
+                &wgpu::ColorTargetState {
+                    blend: None,
+                    ..color.clone()
+                },
+                Step::Write,
+            ),
+            narrow_edge: pipeline("vs_stroke_edge", "fs_stroke_narrow", color, Step::Test),
+            simple_alone: pipeline(
+                "vs_stroke_edge",
+                "fs_stroke_simple_alone",
+                color,
+                Step::Edge,
+            ),
+            narrow: Indices::new(
+                device,
+                &[0, 1, 4, 4, 1, 5, 1, 3, 5, 5, 3, 7, 0, 3, 1, 4, 5, 7],
+            ),
             edge_depth: pipeline("vs_stroke_edge", "fs_stroke_depth", &depth, Step::Write),
             edge: pipeline("vs_stroke_edge", "fs_stroke_edge", color, Step::Test),
             alone: pipeline("vs_stroke_edge", "fs_stroke_alone", color, Step::Edge),
@@ -275,7 +352,8 @@ impl Pipelines {
         pass.set_bind_group(1, &bindings.data, &[]);
         if !group.middles.is_empty() || !group.middle_joints.is_empty() {
             pass.set_pipeline(match group.kind {
-                StrokeGroupKind::Opaque | StrokeGroupKind::Translucent => &self.middle,
+                StrokeGroupKind::Opaque => &self.opaque_middle,
+                StrokeGroupKind::Translucent => &self.middle,
                 StrokeGroupKind::Blended => &self.blended_middle,
             });
             self.middles.draw(pass, &group.middles, 0);
@@ -283,11 +361,24 @@ impl Pipelines {
         }
         match group.kind {
             StrokeGroupKind::Opaque | StrokeGroupKind::Blended => {
-                pass.set_pipeline(&self.edge);
-                self.edges.draw(pass, &group.points, 0);
+                debug_assert!(group.joints.is_empty());
+                if group.simple_edges {
+                    // Both inner vertices coincide at each end of a simple
+                    // hairline. Drop the two degenerate triangles.
+                    pass.set_pipeline(&self.narrow_edge);
+                    self.narrow.draw(pass, &group.points, 0);
+                } else {
+                    pass.set_pipeline(&self.edge);
+                    self.edges.draw(pass, &group.points, 0);
+                }
             }
             StrokeGroupKind::Translucent => {
-                for pipeline in [&self.edge_depth, &self.alone] {
+                let color = if group.simple_edges {
+                    &self.simple_alone
+                } else {
+                    &self.alone
+                };
+                for pipeline in [&self.edge_depth, color] {
                     pass.set_pipeline(pipeline);
                     self.sides.draw(pass, &group.points, 0);
                     self.fan_edges.draw(pass, &group.joints, 1);

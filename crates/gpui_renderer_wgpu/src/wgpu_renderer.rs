@@ -1318,7 +1318,8 @@ impl WgpuRenderer {
             .is_some_and(|core| core.resources.pipelines.strokes.is_some())
     }
 
-    /// Returns `None` once GPU resources have been released.
+    /// Returns `None` once GPU resources have been released by `destroy` or a pending
+    /// device recovery.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         let adapter_info = &self.core()?.adapter_info;
         Some(GpuSpecs {
@@ -1736,8 +1737,9 @@ impl WgpuRendererCore {
             .write_instances(scene, &mut frame.instance_offset)
             .with_context(|| {
                 format!(
-                    "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites, {} composites",
+                    "scene too large: {} paths, {} strokes, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites, {} composites",
                     scene.paths.len(),
+                    scene.strokes.len(),
                     scene.shadows.len(),
                     scene.quads.len(),
                     scene.underlines.len(),
