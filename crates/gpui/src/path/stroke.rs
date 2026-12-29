@@ -46,6 +46,24 @@ impl CenterCurve {
         const NEARLY_ZERO: f32 = 1. / 4096.;
         // Tiny curves can be scaled up, so this must be tiny compared to them as well.
         const RELATIVELY_ZERO: f32 = 1. / 65536.;
+        // Most curves aren't nearly straight, which this tells without a square root.
+        {
+            let ends = self.end().map(f64::from) - self.start().map(f64::from);
+            let is_curved = |ctrl: Point<f32>| {
+                let offset = ctrl.map(f64::from) - self.start().map(f64::from);
+                let sideways = ends.x * offset.y - ends.y * offset.x;
+                let limit = f64::from(NEARLY_ZERO);
+                sideways * sideways > limit * limit * (ends.x * ends.x + ends.y * ends.y)
+            };
+            let is_curved = match self {
+                Self::Line { .. } => true,
+                Self::Quadratic { ctrl, .. } => is_curved(ctrl),
+                Self::Cubic { ctrl1, ctrl2, .. } => is_curved(ctrl1) || is_curved(ctrl2),
+            };
+            if is_curved {
+                return self;
+            }
+        }
         let distance = |a: Point<f32>, b: Point<f32>| (a - b).x.hypot((a - b).y);
         let size = match self {
             Self::Line { from, to } => distance(from, to),
@@ -218,50 +236,142 @@ fn sign_changes([start, middle, end]: [f64; 3]) -> [Option<f64>; 2] {
     [sum / a, start / sum].map(|t| (t > 0. && t < 1.).then_some(t))
 }
 
-/// The line through the middle of a stroke of `path`, or nothing if it can't be stroked.
+/// A step along the line of a stroke.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum LineStep {
+    MoveTo(Point<f32>),
+    LineTo(Point<f32>),
+    QuadTo(Point<f32>, Point<f32>),
+    CubicTo(Point<f32>, Point<f32>, Point<f32>),
+    Close,
+}
+
+impl From<tiny_skia_path::PathSegment> for LineStep {
+    fn from(segment: tiny_skia_path::PathSegment) -> Self {
+        let at = |p: tiny_skia_path::Point| point(p.x, p.y);
+        match segment {
+            tiny_skia_path::PathSegment::MoveTo(to) => Self::MoveTo(at(to)),
+            tiny_skia_path::PathSegment::LineTo(to) => Self::LineTo(at(to)),
+            tiny_skia_path::PathSegment::QuadTo(ctrl, to) => Self::QuadTo(at(ctrl), at(to)),
+            tiny_skia_path::PathSegment::CubicTo(ctrl1, ctrl2, to) => {
+                Self::CubicTo(at(ctrl1), at(ctrl2), at(to))
+            }
+            tiny_skia_path::PathSegment::Close => Self::Close,
+        }
+    }
+}
+
+impl LineStep {
+    pub(super) fn from_event(event: lyon_path::PathEvent) -> Option<Self> {
+        let at = |p: lyon_path::math::Point| point(p.x, p.y);
+        match event {
+            lyon_path::Event::Begin { at: start } => Some(Self::MoveTo(at(start))),
+            lyon_path::Event::Line { to, .. } => Some(Self::LineTo(at(to))),
+            lyon_path::Event::Quadratic { ctrl, to, .. } => Some(Self::QuadTo(at(ctrl), at(to))),
+            lyon_path::Event::Cubic {
+                ctrl1, ctrl2, to, ..
+            } => Some(Self::CubicTo(at(ctrl1), at(ctrl2), at(to))),
+            lyon_path::Event::End { close, .. } => close.then_some(Self::Close),
+        }
+    }
+}
+
+/// Whether tiny-skia would make a path of the steps that were added: they are more than a point,
+/// and the box around their points can be measured.
+pub(super) struct Drawable {
+    has_segment: bool,
+    min: f32,
+    max: f32,
+    /// Stays zero only if every coordinate is finite.
+    sum: f32,
+}
+
+impl Default for Drawable {
+    fn default() -> Self {
+        Self {
+            has_segment: false,
+            min: f32::INFINITY,
+            max: f32::NEG_INFINITY,
+            sum: 0.,
+        }
+    }
+}
+
+impl Drawable {
+    pub(super) fn add(&mut self, step: &LineStep) {
+        let mut add = |point: Point<f32>| {
+            self.sum = self.sum * 0. + point.x * 0. + point.y * 0.;
+            self.min = self.min.min(point.x).min(point.y);
+            self.max = self.max.max(point.x).max(point.y);
+        };
+        match *step {
+            LineStep::MoveTo(to) => {
+                add(to);
+                return;
+            }
+            LineStep::LineTo(to) => add(to),
+            LineStep::QuadTo(ctrl, to) => {
+                add(ctrl);
+                add(to);
+            }
+            LineStep::CubicTo(ctrl1, ctrl2, to) => {
+                add(ctrl1);
+                add(ctrl2);
+                add(to);
+            }
+            // Closing a point draws a dot.
+            LineStep::Close => {}
+        }
+        self.has_segment = true;
+    }
+
+    pub(super) fn is_drawable(&self) -> bool {
+        self.has_segment && self.sum == 0. && (self.max - self.min).is_finite()
+    }
+}
+
+/// Collects the line through the middle of a stroke along `steps` and its contours. They stay
+/// empty if it can't be stroked.
 pub(super) fn center_line(
-    path: Option<&tiny_skia_path::Path>,
+    steps: impl Iterator<Item = LineStep>,
     width: f32,
-) -> (Vec<CenterCurve>, Vec<Contour>) {
-    let Some(path) = path.filter(|_| width > 0. && width.is_finite()) else {
-        return Default::default();
-    };
-    let at = |p: tiny_skia_path::Point| point(p.x, p.y);
-    let mut line = Vec::with_capacity(path.len());
-    let mut contours: Vec<Contour> = Vec::new();
+    line: &mut Vec<CenterCurve>,
+    contours: &mut Vec<Contour>,
+) {
+    line.clear();
+    contours.clear();
+    if !(width > 0. && width.is_finite()) {
+        return;
+    }
     let mut start = Point::default();
     let mut from = start;
     let mut is_empty = true;
-    for segment in path.segments() {
-        match segment {
-            tiny_skia_path::PathSegment::MoveTo(to) => {
-                start = at(to);
+    for step in steps {
+        match step {
+            LineStep::MoveTo(to) => {
+                start = to;
                 from = start;
                 is_empty = true;
                 continue;
             }
-            tiny_skia_path::PathSegment::LineTo(to) => {
-                line.push(CenterCurve::Line { from, to: at(to) });
+            LineStep::LineTo(to) => {
+                line.push(CenterCurve::Line { from, to });
             }
-            tiny_skia_path::PathSegment::QuadTo(ctrl, to) => {
-                let curve = CenterCurve::Quadratic {
-                    from,
-                    ctrl: at(ctrl),
-                    to: at(to),
-                };
+            LineStep::QuadTo(ctrl, to) => {
+                let curve = CenterCurve::Quadratic { from, ctrl, to };
                 line.push(curve.settled());
             }
-            tiny_skia_path::PathSegment::CubicTo(ctrl1, ctrl2, to) => {
+            LineStep::CubicTo(ctrl1, ctrl2, to) => {
                 let curve = CenterCurve::Cubic {
                     from,
-                    ctrl1: at(ctrl1),
-                    ctrl2: at(ctrl2),
-                    to: at(to),
+                    ctrl1,
+                    ctrl2,
+                    to,
                 };
                 line.push(curve.settled());
             }
             // Closing a contour without length draws a dot.
-            tiny_skia_path::PathSegment::Close => {
+            LineStep::Close => {
                 if !is_empty && let Some(contour) = contours.last_mut() {
                     contour.closed = true;
                     if from == start {
@@ -291,7 +401,6 @@ pub(super) fn center_line(
         is_empty = false;
         from = line.last().map_or(start, CenterCurve::end);
     }
-    (line, contours)
 }
 
 /// The corners of the box around what a stroke covers, or zero if there is no line.
@@ -832,7 +941,7 @@ pub(super) mod tests {
         // Larger outlines are more precise.
         const SCALE: f32 = 16.;
         let path = build(draw, *options, dashes).raw.build();
-        let line = PathBuilder::dashed_line(&path, (!dashes.is_empty()).then_some(dashes));
+        let line = PathBuilder::dashed_line(&path, dashes);
         let line = line
             .and_then(|line| line.transform(tiny_skia_path::Transform::from_scale(SCALE, SCALE)));
         let options = StrokeOptions {
@@ -1924,7 +2033,7 @@ pub(super) mod tests {
             path.line_to(at(80., 50.));
         };
         let mask = Bounds::new(at(0., 0.), size(px(200.), px(200.)));
-        let path = PaintedPath::new(
+        let path = PaintedPath::with_stroke_segments(
             build(draw, round(20.), &[]).build().unwrap(),
             2.,
             ContentMask { bounds: mask },
@@ -1933,7 +2042,7 @@ pub(super) mod tests {
         let mut scene = Scene::default();
         scene.insert_primitive(path);
         scene.finish();
-        let bounds = scene.paths[0].bounds;
+        let bounds = scene.strokes[0].bounds;
         assert!(bounds.origin.x.0 <= 80. && bounds.origin.y.0 <= 80.);
         assert!(bounds.right().0 >= 180. && bounds.bottom().0 >= 120.);
     }
@@ -1945,11 +2054,12 @@ pub(super) mod tests {
             path.move_to(from);
             path.line_to(to);
             let mask = ContentMask { bounds: mask };
-            let path = PaintedPath::new(path.build().unwrap(), 1., mask, black().into());
+            let path =
+                PaintedPath::with_stroke_segments(path.build().unwrap(), 1., mask, black().into());
             let mut scene = Scene::default();
             scene.insert_primitive(path);
             scene.finish();
-            scene.paths.first().map(|path| path.bounds)
+            scene.strokes.first().map(|path| path.bounds)
         };
 
         // So long that its bounds can't tell where it ends.

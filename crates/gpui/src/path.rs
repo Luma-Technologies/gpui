@@ -1,7 +1,9 @@
 mod corners;
+mod mesh;
 mod stroke;
 mod winding;
 
+pub(crate) use mesh::StrokeMesh;
 pub(crate) use winding::PathTiles;
 
 use anyhow::{Error, bail};
@@ -12,7 +14,8 @@ use lyon_path::traits::SvgPathBuilder;
 use lyon_path::{ArcFlags, Event, FillRule, LineCap, LineJoin, Polygon};
 
 use crate::{Bounds, Pixels, Point, ScaledPixels, point, px};
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(test)]
 const EVERYWHERE: Bounds<ScaledPixels> = Bounds {
@@ -131,12 +134,21 @@ impl From<Point<Pixels>> for Point2D<f32, Pixels> {
 impl Default for PathBuilder {
     fn default() -> Self {
         Self {
-            raw: lyon_path::Path::builder().with_svg(),
+            // Most paths have a few dozen points. Growing to that step by step takes longer than
+            // adding them.
+            raw: lyon_path::BuilderImpl::with_capacity(64, 32).with_svg(),
             style: PathStyle::Fill(FillOptions::default()),
             transform: None,
             dash_array: None,
         }
     }
+}
+
+thread_local! {
+    /// The line and the contours of the stroke that is being built. Reusing them saves growing new
+    /// ones for every stroke.
+    static LINE_SCRATCH: RefCell<(Vec<CenterCurve>, Vec<Contour>)> =
+        const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
 impl PathBuilder {
@@ -307,16 +319,44 @@ impl PathBuilder {
         };
 
         let shape = match self.style {
-            PathStyle::Stroke(options) => {
-                let line = Self::dashed_line(&path, self.dash_array.as_deref());
-                let (line, contours) = stroke::center_line(line.as_ref(), options.line_width);
+            PathStyle::Stroke(options) => LINE_SCRATCH.with_borrow_mut(|(line, contours)| {
+                match self.dash_array.as_deref() {
+                    Some(dash_array) => {
+                        let dashed = Self::dashed_line(&path, dash_array);
+                        stroke::center_line(
+                            dashed
+                                .iter()
+                                .flat_map(|dashed| dashed.segments())
+                                .map(Into::into),
+                            options.line_width,
+                            line,
+                            contours,
+                        )
+                    }
+                    // What tiny-skia would make of the path, without building one.
+                    None => {
+                        let mut drawable = stroke::Drawable::default();
+                        stroke::center_line(
+                            path.iter()
+                                .filter_map(stroke::LineStep::from_event)
+                                .inspect(|step| drawable.add(step)),
+                            options.line_width,
+                            line,
+                            contours,
+                        );
+                        if !drawable.is_drawable() {
+                            line.clear();
+                            contours.clear();
+                        }
+                    }
+                }
                 PathShape::Stroke {
-                    bounds: stroke::covered_bounds(&line, &contours, &options),
-                    line: line.into(),
-                    contours: contours.into(),
+                    line: line.as_slice().into(),
+                    contours: contours.as_slice().into(),
+                    bounds: OnceLock::new(),
                     options,
                 }
-            }
+            }),
             PathStyle::Fill(options) => PathShape::Fill {
                 curves: Self::fill_outline(&path)?.into(),
                 even_odd: matches!(options.fill_rule, FillRule::EvenOdd),
@@ -326,14 +366,8 @@ impl PathBuilder {
     }
 
     /// The line to stroke, cut into dashes. Returns [`None`] for empty geometry.
-    fn dashed_line(
-        path: &lyon_path::Path,
-        dash_array: Option<&[Pixels]>,
-    ) -> Option<tiny_skia_path::Path> {
+    fn dashed_line(path: &lyon_path::Path, dash_array: &[Pixels]) -> Option<tiny_skia_path::Path> {
         let line = skia_path(path)?;
-        let Some(dash_array) = dash_array else {
-            return Some(line);
-        };
         let array = dash_array.iter().map(|length| length.0).collect();
         Some(match tiny_skia_path::StrokeDash::new(array, 0.0) {
             Some(dash) => line.dash(&dash, STROKE_RESOLUTION_SCALE).unwrap_or(line),
@@ -391,6 +425,136 @@ pub struct PathTile {
     pub curves_bottom_right: Point<f32>,
 }
 
+/// A point on the line through the middle of a stroke, in device pixels. The GPU draws the segment
+/// from each point to the next one by itself, and what is around the point where two of them meet.
+/// See [`mesh`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct StrokePoint {
+    pub position: Point<f32>,
+    /// Where the next point is from here, as a direction with a length of one, and how far away.
+    /// Without a way to it, the direction is that of the first axis.
+    pub direction: Point<f32>,
+    pub length: f32,
+    /// What is at the point, as one of the `END` constants, with [`StrokePoint::SKIPPED`],
+    /// [`StrokePoint::SHARED`] and [`StrokePoint::TIGHT`].
+    pub kind: u32,
+    /// The index of the stroke's [`StrokePaint`].
+    pub stroke: u32,
+}
+
+impl Default for StrokePoint {
+    fn default() -> Self {
+        Self {
+            position: Point::default(),
+            direction: point(1., 0.),
+            length: 0.,
+            kind: Self::END_BUTT | Self::SKIPPED,
+            stroke: 0,
+        }
+    }
+}
+
+#[expect(missing_docs)]
+impl StrokePoint {
+    /// The line starts or ends here and is cut off straight, or it goes on out of sight.
+    pub const END_BUTT: u32 = 0;
+    /// It starts or ends here and goes on straight for half of its width.
+    pub const END_SQUARE: u32 = 1;
+    /// It starts or ends here with a half circle.
+    pub const END_ROUND: u32 = 2;
+    /// It turns here, and the outside of the turn is round.
+    pub const END_JOIN_ROUND: u32 = 3;
+    /// The outside of the turn is cut off straight.
+    pub const END_JOIN_BEVEL: u32 = 4;
+    /// The edges go on until they meet.
+    pub const END_JOIN_MITER: u32 = 5;
+    /// They go on until the miter limit.
+    pub const END_JOIN_MITER_CLIP: u32 = 6;
+    pub const END_MASK: u32 = 7;
+    /// No segment starts here. The next point belongs to another line, or only tells where a
+    /// closed one goes on.
+    pub const SKIPPED: u32 = 1 << 3;
+    /// At a turn: the segments before and after it both end at the line through the middle of the
+    /// turn, so nothing else has to be drawn for the join.
+    pub const SHARED: u32 = 1 << 4;
+    /// At a [`StrokePoint::SHARED`] turn: on the inside of it, the edges of the two segments cross
+    /// each other past the middle of one of them. So they can't end where their edges meet
+    /// there, and overlap instead.
+    pub const TIGHT: u32 = 1 << 5;
+    /// At a [`StrokePoint::SHARED`] turn: it is slight, and both segments are longer than a pixel
+    /// is wide. Each pixel there is drawn for the segment that its center is in, which takes into
+    /// account how the other one goes on. At any other point, the segments are cut off, and
+    /// both are drawn for the pixels around it.
+    pub const SMOOTH: u32 = 1 << 6;
+    /// At a [`StrokePoint::SHARED`] turn: the stroke goes around the point on the outside of it,
+    /// and that is far enough from where the edges of the two segments would meet to show.
+    pub const ROUNDED: u32 = 1 << 7;
+    /// A cap, or a turn whose outside is far from where the edges of the two segments would
+    /// meet: [`StrokeMesh::fans`](crate::path::mesh::StrokeMesh) has a fan of triangles for
+    /// it. Only strokes that show what is below them are drawn with it, which are the ones
+    /// without [`StrokePaint::FLAT`]: their segments end at the lines across them there. Where
+    /// parts of such a stroke overlap, the depths of their edges tell which covers more of a
+    /// pixel, and those of a segment's own triangles can't fall off as a stroke does around a
+    /// point or towards a line across it.
+    pub const FANNED: u32 = 1 << 8;
+    /// The parts of the fan of triangles for a cap or a join are listed as the index of the
+    /// point, the index of the part shifted by this, and one less than how many parts the fan has
+    /// shifted by [`StrokePoint::FAN_COUNT_SHIFT`].
+    pub const FAN_PART_SHIFT: u32 = 24;
+    pub const FAN_COUNT_SHIFT: u32 = 28;
+    pub const MAX_FAN_PARTS: u32 = 16;
+    /// How many bits [`StrokePoint::stroke`] can take. The shaders pass more along with it in
+    /// the bits above.
+    pub const STROKE_BITS: u32 = 24;
+}
+
+/// How the segments of a stroke are drawn.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct StrokePaint {
+    /// The stroke's bounds, in device pixels. Gradients span them.
+    pub bounds: Bounds<ScaledPixels>,
+    pub color: crate::Background,
+    /// Half of the stroke's width, in device pixels.
+    pub radius: f32,
+    /// The depth of what the stroke covers entirely. Later strokes have greater ones.
+    pub depth: f32,
+    /// The greatest depth of its edges, which is below `depth`. Unless they are
+    /// [`StrokePaint::FLAT`], they fall off from there towards the outside of the stroke, by two
+    /// depth steps for each of [`StrokePaint::LEVELS`], and end a sixteenth of that farther down.
+    pub edge_depth: f32,
+    pub miter_limit: f32,
+    /// The cap, shifted by [`StrokePaint::CAP_SHIFT`], the join, shifted by
+    /// [`StrokePaint::JOIN_SHIFT`], and [`StrokePaint::FLAT`].
+    pub shape: u32,
+}
+
+#[expect(missing_docs)]
+impl StrokePaint {
+    pub const CAP_SHIFT: u32 = 0;
+    pub const CAP_BUTT: u32 = 0;
+    pub const CAP_SQUARE: u32 = 1;
+    pub const CAP_ROUND: u32 = 2;
+    pub const JOIN_SHIFT: u32 = 2;
+    pub const JOIN_ROUND: u32 = 0;
+    pub const JOIN_BEVEL: u32 = 1;
+    pub const JOIN_MITER: u32 = 2;
+    pub const JOIN_MITER_CLIP: u32 = 3;
+    /// The edges are at `edge_depth` everywhere: nothing shows through the stroke, or the depths
+    /// ran out. See [`StrokeGroupKind::Opaque`](crate::StrokeGroupKind::Opaque) and
+    /// [`StrokeGroupKind::Blended`](crate::StrokeGroupKind::Blended).
+    pub const FLAT: u32 = 1 << 4;
+    /// How many levels the depths of the edges of a stroke have room for, between where it
+    /// covers a pixel entirely and where it ends.
+    pub const LEVELS: u32 = 129;
+    /// Strokes with a smaller radius, in device pixels, cover no pixel entirely whichever way
+    /// they go, so they are edges only.
+    pub const NARROW: f32 = 0.75;
+}
+
 /// A filled or stroked path, ready to paint. Build one with [`PathBuilder`].
 #[derive(Clone, Debug)]
 pub struct Path {
@@ -409,8 +573,9 @@ enum PathShape {
     Stroke {
         line: Arc<[CenterCurve]>,
         contours: Arc<[Contour]>,
-        /// The corners of the box around what the stroke covers.
-        bounds: [Point<f32>; 2],
+        /// The corners of the box around what the stroke covers, once something asked for them.
+        /// Finding them takes longer than building the rest.
+        bounds: OnceLock<[Point<f32>; 2]>,
         options: StrokeOptions,
     },
 }
@@ -473,7 +638,10 @@ impl Path {
                 PathShape::Stroke {
                     line: line.iter().map(|curve| curve.map(transform)).collect(),
                     contours: contours.clone(),
-                    bounds: bounds.map(transform),
+                    bounds: bounds
+                        .get()
+                        .map(|bounds| OnceLock::from(bounds.map(transform)))
+                        .unwrap_or_default(),
                     options: StrokeOptions {
                         line_width: options.line_width * scale,
                         ..*options
@@ -499,6 +667,39 @@ impl Path {
         }
     }
 
+    /// The points of a stroke in device pixels, for painting at the given display scale, or
+    /// nothing for a fill. Parts outside of `visible` are left out.
+    pub(crate) fn mesh(&self, scale: f32, visible: Bounds<ScaledPixels>) -> Option<StrokeMesh> {
+        match &self.shape {
+            PathShape::Fill { .. } => None,
+            PathShape::Stroke {
+                line,
+                contours,
+                bounds: _,
+                options,
+            } => Some(mesh::mesh_stroke(line, contours, options, scale, visible)),
+        }
+    }
+
+    /// The box around what a stroke covers at the given display scale, including what is out of
+    /// sight, or nothing for a fill.
+    pub(crate) fn stroke_bounds(&self, scale: f32) -> Option<Bounds<ScaledPixels>> {
+        match &self.shape {
+            PathShape::Fill { .. } => None,
+            PathShape::Stroke {
+                line,
+                contours,
+                bounds,
+                options,
+            } => {
+                let bounds = bounds.get_or_init(|| stroke::covered_bounds(line, contours, options));
+                let [min, max] =
+                    bounds.map(|corner| point(ScaledPixels(corner.x), ScaledPixels(corner.y)));
+                Some(Bounds::from_corners(min * scale, max * scale))
+            }
+        }
+    }
+
     /// Bin the path into tiles in device pixels, for painting at the given
     /// display scale. Parts of strokes outside of `visible` are left out.
     pub(crate) fn bin(&self, scale: f32, visible: Bounds<ScaledPixels>) -> PathTiles {
@@ -509,7 +710,10 @@ impl Path {
                 contours,
                 bounds,
                 options,
-            } => winding::bin_stroke(line, contours, *bounds, options, scale, visible),
+            } => {
+                let bounds = bounds.get_or_init(|| stroke::covered_bounds(line, contours, options));
+                winding::bin_stroke(line, contours, *bounds, options, scale, visible)
+            }
         }
     }
 }

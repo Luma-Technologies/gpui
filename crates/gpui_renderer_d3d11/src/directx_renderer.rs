@@ -627,6 +627,9 @@ impl D3D11Renderer {
                     quad_cursor += range.len() as u32;
                     self.draw_quads(range.start, range.len())
                 }
+                // Only for renderers whose windows say that they draw them: see
+                // `PlatformWindow::draws_stroke_segments`.
+                PrimitiveBatch::Strokes(_) => Ok(()),
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
                     let paths = &scene.paths[range];

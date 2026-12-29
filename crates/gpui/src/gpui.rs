@@ -229,7 +229,10 @@ pub use keymap::{
     BindingIndex, ContextEntry, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex,
     KeyContext, Keymap, KeymapVersion,
 };
-pub use path::{FillOptions, Path, PathBuilder, PathCurve, PathStyle, PathTile, StrokeOptions};
+pub use path::{
+    FillOptions, Path, PathBuilder, PathCurve, PathStyle, PathTile, StrokeOptions, StrokePaint,
+    StrokePoint,
+};
 #[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 pub use platform::ActivationPolicy;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
@@ -297,7 +300,8 @@ pub use scene::{
     BlendMode, BorderStyle, CompositePrimitive, CompositeTargets, ContentMask, DrawOrder, HitboxId,
     MonochromeSprite, NativeViewId, PaddedBool32, PaintComposite, PaintNativeView, PaintSurface,
     PaintedPath, PathPaint, PolychromeSprite, Primitive, PrimitiveBatch, Quad, Scene, Shadow,
-    SpriteAnimationId, SubpixelSprite, Underline, quad_depth, quad_depth_scale,
+    SpriteAnimationId, StrokeGroup, StrokeGroupKind, SubpixelSprite, Underline, quad_depth,
+    quad_depth_scale,
 };
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use seeds::calculate_seeds;

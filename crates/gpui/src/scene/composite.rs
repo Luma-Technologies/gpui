@@ -264,6 +264,7 @@ impl Scene {
             shadows,
             quads,
             paths,
+            strokes,
             underlines,
             monochrome_sprites,
             subpixel_sprites,
@@ -289,7 +290,7 @@ impl Scene {
         for quad in quads {
             add(quad.bounds, &quad.content_mask);
         }
-        for path in paths {
+        for path in paths.iter().chain(strokes) {
             add(path.bounds, &path.paint.content_mask);
         }
         for underline in underlines {
@@ -338,6 +339,7 @@ impl Scene {
             shadows,
             quads,
             paths,
+            strokes,
             underlines,
             monochrome_sprites,
             subpixel_sprites,
@@ -390,7 +392,7 @@ impl Scene {
             bounds.origin += offset;
             move_mask(content_mask);
         }
-        for path in paths {
+        for path in paths.iter_mut().chain(strokes) {
             path.move_by(offset);
             move_mask(&mut path.paint.content_mask);
         }

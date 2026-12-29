@@ -29,6 +29,47 @@ fn headless_renderer() -> Result<Box<dyn PlatformHeadlessRenderer>> {
     gpui_platform::current_headless_renderer()?.context("this platform has no headless renderer")
 }
 
+/// How the strokes of a path are painted: binned into tiles, which every renderer draws, or as
+/// segments, which a window paints where its renderer draws those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Strokes {
+    Tiles,
+    Segments,
+}
+
+thread_local! {
+    static STROKES: std::cell::Cell<Strokes> = const { std::cell::Cell::new(Strokes::Tiles) };
+}
+
+/// Runs a test with strokes painted in each way that this platform's renderer draws.
+fn for_each_stroke_route(test: impl Fn() -> Result<()>) -> Result<()> {
+    test().context("with strokes in tiles")?;
+    if headless_renderer()?.draws_stroke_segments() {
+        // Shown if the test fails.
+        eprintln!("with strokes as segments");
+        STROKES.set(Strokes::Segments);
+        let result = test();
+        STROKES.set(Strokes::Tiles);
+        result.context("with strokes as segments")?;
+    }
+    Ok(())
+}
+
+/// A path with its strokes painted in the way that the test is run for.
+fn painted(
+    path: gpui::Path,
+    scale_factor: f32,
+    content_mask: ContentMask<gpui::Pixels>,
+    color: Background,
+) -> PaintedPath {
+    match STROKES.get() {
+        Strokes::Tiles => PaintedPath::new(path, scale_factor, content_mask, color),
+        Strokes::Segments => {
+            PaintedPath::with_stroke_segments(path, scale_factor, content_mask, color)
+        }
+    }
+}
+
 fn render_gradient(
     renderer: &mut dyn PlatformHeadlessRenderer,
     width: i32,
@@ -183,7 +224,7 @@ fn painted_path(path: PathBuilder, color: Hsla) -> Result<PaintedPath> {
             device_size(256, 256).map(|size| px(size.0 as f32)),
         ),
     };
-    Ok(PaintedPath::new(path.build()?, 1., mask, color.into()))
+    Ok(painted(path.build()?, 1., mask, color.into()))
 }
 
 /// A stroke of these points with round caps and joins.
@@ -209,75 +250,84 @@ fn stroke_through(
 
 #[test]
 fn round_strokes_are_even() -> Result<()> {
-    let mut renderer = headless_renderer()?;
-    let mut scene = Scene::default();
-    scene.insert_primitive(solid_quad(0., 0., 128., 128., gpui::white()));
-    // Crosses itself at (40, 40), and is wide enough for tiles that it fills.
-    let points = [
-        (20., 40.),
-        (100., 40.),
-        (100., 100.),
-        (40., 100.),
-        (40., 10.),
-    ];
-    scene.insert_primitive(round_stroke(36., &points, gpui::black().opacity(0.5))?);
-    scene.finish();
-    let image = renderer.render_scene_to_image(&scene, device_size(128, 128))?;
-    let gray = [128, 128, 128, 255];
-    for (x, y) in [
-        (20, 40),
-        (40, 40),
-        (70, 40),
-        (100, 70),
-        (40, 70),
-        (50, 50),
-        (112, 32),
-    ] {
-        assert_pixel(&image, x, y, gray);
-    }
-    // The ends are round, and so are the corners.
-    for (x, y) in [(70, 70), (4, 24), (4, 56), (116, 116), (125, 40)] {
-        assert_pixel(&image, x, y, WHITE);
-    }
-    Ok(())
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 128., 128., gpui::white()));
+        // Crosses itself at (40, 40), and is wide enough for tiles that it fills.
+        let points = [
+            (20., 40.),
+            (100., 40.),
+            (100., 100.),
+            (40., 100.),
+            (40., 10.),
+        ];
+        scene.insert_primitive(round_stroke(36., &points, gpui::black().opacity(0.5))?);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(128, 128))?;
+        let gray = [128, 128, 128, 255];
+        for (x, y) in [
+            (20, 40),
+            (40, 40),
+            (70, 40),
+            (100, 70),
+            (40, 70),
+            (50, 50),
+            (112, 32),
+        ] {
+            assert_pixel(&image, x, y, gray);
+        }
+        // The ends are round, and so are the corners.
+        for (x, y) in [(70, 70), (4, 24), (4, 56), (116, 116), (125, 40)] {
+            assert_pixel(&image, x, y, WHITE);
+        }
+        Ok(())
+    })
 }
 
 #[test]
 fn round_strokes_fade_at_their_edges() -> Result<()> {
-    let mut renderer = headless_renderer()?;
-    let mut scene = Scene::default();
-    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
-    // Covers rows 9 and 10 and half of rows 8 and 11.
-    scene.insert_primitive(round_stroke(3., &[(8., 10.), (56., 10.)], gpui::black())?);
-    // Covers a quarter of row 30.
-    scene.insert_primitive(round_stroke(
-        0.25,
-        &[(8., 30.5), (56., 30.5)],
-        gpui::black(),
-    )?);
-    // Has no length, so it's only a dot.
-    scene.insert_primitive(round_stroke(10., &[(32., 48.), (32., 48.)], gpui::black())?);
-    scene.finish();
-    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-    for (y, level) in [
-        (7, 255),
-        (8, 128),
-        (9, 0),
-        (10, 0),
-        (11, 128),
-        (12, 255),
-        (30, 191),
-    ] {
-        assert_pixel(&image, 32, y, [level, level, level, 255]);
-    }
-    assert_pixel(&image, 32, 48, BLACK);
-    assert_pixel(&image, 28, 48, BLACK);
-    assert_pixel(&image, 27, 43, WHITE);
-    assert_pixel(&image, 26, 48, WHITE);
-    Ok(())
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+        // Covers rows 9 and 10 and half of rows 8 and 11.
+        scene.insert_primitive(round_stroke(3., &[(8., 10.), (56., 10.)], gpui::black())?);
+        // Covers a quarter of row 30.
+        scene.insert_primitive(round_stroke(
+            0.25,
+            &[(8., 30.5), (56., 30.5)],
+            gpui::black(),
+        )?);
+        // Has no length, so it's only a dot.
+        scene.insert_primitive(round_stroke(10., &[(32., 48.), (32., 48.)], gpui::black())?);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        for (y, level) in [
+            (7, 255),
+            (8, 128),
+            (9, 0),
+            (10, 0),
+            (11, 128),
+            (12, 255),
+            (30, 191),
+        ] {
+            assert_pixel(&image, 32, y, [level, level, level, 255]);
+        }
+        assert_pixel(&image, 32, 48, BLACK);
+        assert_pixel(&image, 28, 48, BLACK);
+        assert_pixel(&image, 27, 43, WHITE);
+        assert_pixel(&image, 26, 48, WHITE);
+        Ok(())
+    })
 }
 
 /// As when shading is zoomed out to see everything around it.
+///
+/// In tiles only. As segments, parts of a stroke that aren't next to each other each cover their
+/// share of what the others left of a pixel, as if they were spread evenly over it. Parts that
+/// lie over each other then cover more than they do, and each one that covers less than the
+/// target can tell adds nothing.
 #[test]
 fn many_parts_of_a_round_stroke_share_a_pixel() -> Result<()> {
     let mut renderer = headless_renderer()?;
@@ -316,67 +366,76 @@ fn many_parts_of_a_round_stroke_share_a_pixel() -> Result<()> {
 /// As in a dashed line. If its ends covered whole pixels, they would look like dots.
 #[test]
 fn thin_round_strokes_end_within_pixels() -> Result<()> {
-    let mut renderer = headless_renderer()?;
-    let mut scene = Scene::default();
-    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
-    // The second one goes on after a corner.
-    for points in [
-        &[(8., 20.5), (20.25, 20.5)][..],
-        &[(8., 40.5), (20.5, 40.5), (20.5, 50.)],
-        &[(40.5, 20.5), (40.5, 20.5)],
-    ] {
-        scene.insert_primitive(round_stroke(0.5, points, gpui::black())?);
-    }
-    scene.finish();
-    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-    for (x, y, level) in [
-        (19, 20, 128),
-        (20, 20, 198),
-        (21, 20, 255),
-        (19, 40, 128),
-        (20, 40, 128),
-        (20, 41, 128),
-        (40, 20, 205),
-        (41, 20, 255),
-    ] {
-        assert_pixel(&image, x, y, [level, level, level, 255]);
-    }
-    Ok(())
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+        // The second one goes on after a corner.
+        for points in [
+            &[(8., 20.5), (20.25, 20.5)][..],
+            &[(8., 40.5), (20.5, 40.5), (20.5, 50.)],
+            &[(40.5, 20.5), (40.5, 20.5)],
+        ] {
+            scene.insert_primitive(round_stroke(0.5, points, gpui::black())?);
+        }
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        for (x, y, level) in [
+            (19, 20, 128),
+            (20, 20, 198),
+            (21, 20, 255),
+            (19, 40, 128),
+            (20, 40, 128),
+            (20, 41, 128),
+            (40, 20, 205),
+            (41, 20, 255),
+        ] {
+            assert_pixel(&image, x, y, [level, level, level, 255]);
+        }
+        Ok(())
+    })
 }
 
 /// Where a line crosses itself, both parts cover a share of the pixels.
 #[test]
 fn crossings_of_a_round_stroke_are_filled() -> Result<()> {
-    let mut renderer = headless_renderer()?;
-    let mut scene = Scene::default();
-    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
-    for (width, center) in [(0.5, 16.5), (1., 48.)] {
-        let points = [
-            (center - 12., center),
-            (center + 12., center),
-            (center + 12., center + 12.),
-            (center, center + 12.),
-            (center, center - 12.),
-        ];
-        scene.insert_primitive(round_stroke(width, &points, gpui::black())?);
-    }
-    scene.finish();
-    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-    for (x, y, level) in [
-        (12, 16, 128),
-        (16, 12, 128),
-        (16, 16, 64),
-        (44, 48, 128),
-        (47, 47, 64),
-        (48, 47, 64),
-        (47, 48, 64),
-        (48, 48, 64),
-    ] {
-        assert_pixel(&image, x, y, [level, level, level, 255]);
-    }
-    Ok(())
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+        for (width, center) in [(0.5, 16.5), (1., 48.)] {
+            let points = [
+                (center - 12., center),
+                (center + 12., center),
+                (center + 12., center + 12.),
+                (center, center + 12.),
+                (center, center - 12.),
+            ];
+            scene.insert_primitive(round_stroke(width, &points, gpui::black())?);
+        }
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        for (x, y, level) in [
+            (12, 16, 128),
+            (16, 12, 128),
+            (16, 16, 64),
+            (44, 48, 128),
+            (47, 47, 64),
+            (48, 47, 64),
+            (47, 48, 64),
+            (48, 48, 64),
+        ] {
+            assert_pixel(&image, x, y, [level, level, level, 255]);
+        }
+        Ok(())
+    })
 }
 
+/// Thin lines that end at another one, or go back over themselves, cover as much of each pixel
+/// there as one of them does.
+///
+/// In tiles only. As segments, parts of a stroke that aren't next to each other each cover their
+/// share of what the others left of a pixel, which is off where they lie over each other.
 #[test]
 fn thin_round_strokes_meet_evenly() -> Result<()> {
     let mut renderer = headless_renderer()?;
@@ -410,6 +469,9 @@ fn thin_round_strokes_meet_evenly() -> Result<()> {
 }
 
 /// Both parts of the line cover a bit of the row of pixels between them.
+///
+/// In tiles only. As segments, each part covers its share of what the other one left of those
+/// pixels, which is less than both together where they meet, so a faint seam shows.
 #[test]
 fn parallel_parts_of_a_round_stroke_have_no_seam() -> Result<()> {
     let mut renderer = headless_renderer()?;
@@ -457,29 +519,31 @@ fn parallel_parts_of_a_round_stroke_have_no_seam() -> Result<()> {
 /// Between the pixels, thin diagonal lines used to be half as dark as on them.
 #[test]
 fn thin_round_strokes_are_as_dark_wherever_they_are() -> Result<()> {
-    let mut renderer = headless_renderer()?;
-    for (slope, width, expected) in [(1., 0.25, 90.), (1., 1., 361.), (0.5, 0.5, 143.)] {
-        for offset in [0., 0.25, 0.5, 0.75] {
-            let mut scene = Scene::default();
-            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
-            let line = [(2., 10. + offset), (62., 10. + offset + 60. * slope)];
-            scene.insert_primitive(round_stroke(width, &line, gpui::black())?);
-            scene.finish();
-            let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-            for x in [20, 21, 35] {
-                // How dark the pixels of this column are together, which is the length of the line
-                // within it times its width.
-                let dark: f32 = (0..64)
-                    .map(|y| 255. - f32::from(rgba_pixel(&image, x, y)[0]))
-                    .sum();
-                assert!(
-                    (dark - expected).abs() < 6.,
-                    "column {x} is {dark} dark instead of {expected}: {width} wide, at {offset}"
-                );
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        for (slope, width, expected) in [(1., 0.25, 90.), (1., 1., 361.), (0.5, 0.5, 143.)] {
+            for offset in [0., 0.25, 0.5, 0.75] {
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+                let line = [(2., 10. + offset), (62., 10. + offset + 60. * slope)];
+                scene.insert_primitive(round_stroke(width, &line, gpui::black())?);
+                scene.finish();
+                let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+                for x in [20, 21, 35] {
+                    // How dark the pixels of this column are together, which is the length of the line
+                    // within it times its width.
+                    let dark: f32 = (0..64)
+                        .map(|y| 255. - f32::from(rgba_pixel(&image, x, y)[0]))
+                        .sum();
+                    assert!(
+                        (dark - expected).abs() < 6.,
+                        "column {x} is {dark} dark instead of {expected}: {width} wide, at {offset}"
+                    );
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 type Segment = [(f32, f32); 2];
@@ -518,88 +582,118 @@ fn stroke_share(segments: &[Segment], radius: f32, x: usize, y: usize) -> f32 {
     covered as f32 / (STEPS * STEPS) as f32
 }
 
+/// How much the parts of a line that are not next to each other share pixels.
+#[derive(Clone, Copy)]
+enum Overlap {
+    None,
+    Some,
+    Dense,
+}
+
+/// How far off a pixel may be, and the pixels at edges on average, for a stroke that is painted in
+/// the way that the test is run for.
+///
+/// Tiles tell what a stroke covers of each pixel. As segments, the parts of a stroke that are not
+/// next to each other are drawn one over the other, and each covers its share of what the others
+/// left of a pixel. That is only right where their edges cross. Curves are split into fewer
+/// segments, too.
+fn coverage_bounds(overlap: Overlap) -> (f32, f32) {
+    match (STROKES.get(), overlap) {
+        (Strokes::Tiles, _) => (0.06, 0.012),
+        (Strokes::Segments, Overlap::None) => (0.08, 0.025),
+        (Strokes::Segments, Overlap::Some) => (0.3, 0.03),
+        (Strokes::Segments, Overlap::Dense) => (0.55, 0.12),
+    }
+}
+
 /// Where parts of a line cross, turn or lie side by side, and along curves, pixels used to be up to
 /// 40% too dark or light.
 #[test]
 fn round_strokes_cover_as_much_of_each_pixel_as_they_should() -> Result<()> {
-    const SIZE: usize = 64;
-    let loops = |turns: f32, height: f32| -> Vec<(f32, f32)> {
-        (0..300)
+    for_each_stroke_route(|| {
+        const SIZE: usize = 64;
+        let loops = |turns: f32, height: f32| -> Vec<(f32, f32)> {
+            (0..300)
+                .map(|step| {
+                    let t = step as f32 / 300.;
+                    let angle = t * turns * std::f32::consts::TAU;
+                    (
+                        8. + 48. * t + 5. * angle.sin(),
+                        32. + height * angle.cos() * (1. + t) + 3. * (7. * t).sin(),
+                    )
+                })
+                .collect()
+        };
+        let zigzag = (0..30)
+            .map(|step| (5. + 1.8 * step as f32, 30. + (step % 2) as f32 * 9.7))
+            .collect();
+        let star = (0..12)
             .map(|step| {
-                let t = step as f32 / 300.;
-                let angle = t * turns * std::f32::consts::TAU;
-                (
-                    8. + 48. * t + 5. * angle.sin(),
-                    32. + height * angle.cos() * (1. + t) + 3. * (7. * t).sin(),
-                )
+                let angle = step as f32 * 2.6;
+                (32. + 24. * angle.cos(), 32. + 24. * angle.sin())
             })
-            .collect()
-    };
-    let zigzag = (0..30)
-        .map(|step| (5. + 1.8 * step as f32, 30. + (step % 2) as f32 * 9.7))
-        .collect();
-    let star = (0..12)
-        .map(|step| {
-            let angle = step as f32 * 2.6;
-            (32. + 24. * angle.cos(), 32. + 24. * angle.sin())
-        })
-        .collect();
-    let curve = [(6.3, 30.), (28., 9.), (36., 56.), (58., 27.7)];
-    let along_curve = (0..=400)
-        .map(|step| {
-            let t = step as f32 / 400.;
-            let share = |a: f32, b: f32, c: f32, d: f32| {
-                let u = 1. - t;
-                u * u * u * a + 3. * u * t * (u * b + t * c) + t * t * t * d
-            };
-            let [a, b, c, d] = curve;
-            (share(a.0, b.0, c.0, d.0), share(a.1, b.1, c.1, d.1))
-        })
-        .collect();
-    let lines: [(&str, Vec<(f32, f32)>); 5] = [
-        ("loops", loops(9., 9.)),
-        ("tiny loops", loops(24., 2.)),
-        ("zigzag", zigzag),
-        ("star", star),
-        ("curve", along_curve),
-    ];
+            .collect();
+        let curve = [(6.3, 30.), (28., 9.), (36., 56.), (58., 27.7)];
+        let along_curve = (0..=400)
+            .map(|step| {
+                let t = step as f32 / 400.;
+                let share = |a: f32, b: f32, c: f32, d: f32| {
+                    let u = 1. - t;
+                    u * u * u * a + 3. * u * t * (u * b + t * c) + t * t * t * d
+                };
+                let [a, b, c, d] = curve;
+                (share(a.0, b.0, c.0, d.0), share(a.1, b.1, c.1, d.1))
+            })
+            .collect();
+        let lines: [(&str, Vec<(f32, f32)>, Overlap); 5] = [
+            ("loops", loops(9., 9.), Overlap::Some),
+            ("tiny loops", loops(24., 2.), Overlap::Dense),
+            ("zigzag", zigzag, Overlap::Dense),
+            ("star", star, Overlap::Dense),
+            ("curve", along_curve, Overlap::None),
+        ];
 
-    let mut renderer = headless_renderer()?;
-    for (name, points) in &lines {
-        let segments = segments_through(points);
-        for width in [0.25, 0.5, 1., 1.5, 2.5, 3.9, 4.1, 7., 12.] {
-            let mut scene = Scene::default();
-            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
-            scene.insert_primitive(if *name == "curve" {
-                let [from, ctrl1, ctrl2, to] = curve.map(|(x, y)| point(px(x), px(y)));
-                let mut path = round_stroke_path(width);
-                path.move_to(from);
-                path.cubic_bezier_to(to, ctrl1, ctrl2);
-                painted_path(path, gpui::black())?
-            } else {
-                round_stroke(width, points, gpui::black())?
-            });
-            scene.finish();
-            let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-            let (mut sum, mut edges) = (0., 0);
-            for (x, y) in (0..SIZE * SIZE).map(|index| (index % SIZE, index / SIZE)) {
-                let expected = stroke_share(&segments, width / 2., x, y);
-                let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
-                let error = (actual - expected).abs();
-                assert!(
-                    error < 0.06,
-                    "({x}, {y}) of the {name} is {actual} covered instead of {expected}, {width} wide"
-                );
-                if expected > 0. && expected < 1. {
-                    sum += error;
-                    edges += 1;
+        let mut renderer = headless_renderer()?;
+        for (name, points, overlap) in &lines {
+            let (max_error, max_mean) = coverage_bounds(*overlap);
+            let segments = segments_through(points);
+            for width in [0.25, 0.5, 1., 1.5, 2.5, 3.9, 4.1, 7., 12.] {
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+                scene.insert_primitive(if *name == "curve" {
+                    let [from, ctrl1, ctrl2, to] = curve.map(|(x, y)| point(px(x), px(y)));
+                    let mut path = round_stroke_path(width);
+                    path.move_to(from);
+                    path.cubic_bezier_to(to, ctrl1, ctrl2);
+                    painted_path(path, gpui::black())?
+                } else {
+                    round_stroke(width, points, gpui::black())?
+                });
+                scene.finish();
+                let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+                let (mut sum, mut edges) = (0., 0);
+                for (x, y) in (0..SIZE * SIZE).map(|index| (index % SIZE, index / SIZE)) {
+                    let expected = stroke_share(&segments, width / 2., x, y);
+                    let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
+                    let error = (actual - expected).abs();
+                    assert!(
+                        error < max_error,
+                        "({x}, {y}) of the {name} is {actual} covered instead of {expected}, {width} wide"
+                    );
+                    if expected > 0. && expected < 1. {
+                        sum += error;
+                        edges += 1;
+                    }
                 }
+                let mean = sum / edges as f32;
+                assert!(
+                    mean < max_mean,
+                    "{name}: {mean} off on average, {width} wide"
+                );
             }
-            let mean = sum / edges as f32;
-            assert!(mean < 0.012, "{name}: {mean} off on average, {width} wide");
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// The convex parts that a stroke without round ends and corners consists of: what is beside each
@@ -705,177 +799,305 @@ fn parts_share(parts: &[Vec<(f32, f32)>], x: usize, y: usize) -> f32 {
 /// They are drawn like round strokes, except near ends and corners.
 #[test]
 fn flat_ends_and_sharp_corners_cover_as_much_of_each_pixel_as_they_should() -> Result<()> {
-    const SIZE: usize = 64;
-    // The points are so close to each other that many are near both ends.
-    let wave = |points: usize| -> Vec<(f32, f32)> {
-        (0..points)
+    for_each_stroke_route(|| {
+        const SIZE: usize = 64;
+        // The points are so close to each other that many are near both ends.
+        let wave = |points: usize| -> Vec<(f32, f32)> {
+            (0..points)
+                .map(|step| {
+                    let t = step as f32 / (points - 1) as f32;
+                    (14.3 + 35. * t, 32. + 11. * (t * 9.).sin())
+                })
+                .collect()
+        };
+        let star = (0..9)
             .map(|step| {
-                let t = step as f32 / (points - 1) as f32;
-                (14.3 + 35. * t, 32. + 11. * (t * 9.).sin())
+                let angle = step as f32 * 2.3;
+                (32. + 16. * angle.cos(), 32. + 16. * angle.sin())
             })
-            .collect()
-    };
-    let star = (0..9)
-        .map(|step| {
-            let angle = step as f32 * 2.3;
-            (32. + 16. * angle.cos(), 32. + 16. * angle.sin())
-        })
-        .collect();
-    let lines: [(&str, Vec<(f32, f32)>); 5] = [
-        ("line", vec![(12.3, 40.1), (50.6, 23.4)]),
-        ("corner", vec![(16.2, 45.7), (30.4, 18.9), (47.3, 43.2)]),
-        ("sparse wave", wave(12)),
-        ("dense wave", wave(60)),
-        ("star", star),
-    ];
-    let styles = [
-        (LineCap::Butt, LineJoin::Miter),
-        (LineCap::Butt, LineJoin::Bevel),
-        (LineCap::Square, LineJoin::Miter),
-        (LineCap::Square, LineJoin::Bevel),
-    ];
+            .collect();
+        let lines: [(&str, Vec<(f32, f32)>, Overlap); 5] = [
+            ("line", vec![(12.3, 40.1), (50.6, 23.4)], Overlap::None),
+            (
+                "corner",
+                vec![(16.2, 45.7), (30.4, 18.9), (47.3, 43.2)],
+                Overlap::None,
+            ),
+            ("sparse wave", wave(12), Overlap::Some),
+            ("dense wave", wave(60), Overlap::Some),
+            ("star", star, Overlap::Dense),
+        ];
+        let styles = [
+            (LineCap::Butt, LineJoin::Miter),
+            (LineCap::Butt, LineJoin::Bevel),
+            (LineCap::Square, LineJoin::Miter),
+            (LineCap::Square, LineJoin::Bevel),
+        ];
 
-    let mut renderer = headless_renderer()?;
-    for ((name, points), (line_cap, line_join)) in lines
-        .iter()
-        .flat_map(|line| styles.map(|style| (line, style)))
-    {
-        for width in [0.25, 0.5, 1.5, 3.9, 4.1, 12.] {
+        let mut renderer = headless_renderer()?;
+        for ((name, points, overlap), (line_cap, line_join)) in lines
+            .iter()
+            .flat_map(|line| styles.map(|style| (line, style)))
+        {
+            let (max_error, max_mean) = coverage_bounds(*overlap);
+            for width in [0.25, 0.5, 1.5, 3.9, 4.1, 12.] {
+                let options = StrokeOptions {
+                    line_width: width,
+                    line_cap,
+                    line_join,
+                    ..Default::default()
+                };
+                let parts = stroke_parts(points, &options);
+                let path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+                scene.insert_primitive(stroke_through(path, points, gpui::black())?);
+                scene.finish();
+                let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+                let (mut sum, mut edges) = (0., 0);
+                for (x, y) in (0..SIZE * SIZE).map(|index| (index % SIZE, index / SIZE)) {
+                    let expected = parts_share(&parts, x, y);
+                    let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
+                    let error = (actual - expected).abs();
+                    assert!(
+                        error < max_error,
+                        "({x}, {y}) of the {name} is {actual} covered instead of {expected}, {options:?}"
+                    );
+                    if expected > 0. && expected < 1. {
+                        sum += error;
+                        edges += 1;
+                    }
+                }
+                let mean = sum / edges as f32;
+                assert!(
+                    mean < max_mean,
+                    "{name}: {mean} off on average, {options:?}"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Every fifth corner of these lines has its point between two pixels of a column, and is as
+/// steep to both sides. The centers of the pixels above it are then as near to both segments, and
+/// right where what is drawn for one of them ends and what is drawn for the other one starts.
+#[test]
+fn pixels_between_the_sides_of_a_corner_are_filled() -> Result<()> {
+    for_each_stroke_route(|| {
+        let max_error = match STROKES.get() {
+            Strokes::Tiles => 0.06,
+            Strokes::Segments => 0.15,
+        };
+        let zigzag = |height: f32| -> Vec<(f32, f32)> {
+            (0..40)
+                .map(|step| (6. + 3.7 * step as f32, 6.5 + (step % 2) as f32 * height))
+                .collect()
+        };
+        let mut renderer = headless_renderer()?;
+        for (width, is_round, height, opacity) in [
+            (2., true, 8., 1.),
+            (3., true, 8., 1.),
+            (1., false, 16., 0.5),
+            (2., false, 16., 0.5),
+        ] {
+            let points = zigzag(height);
             let options = StrokeOptions {
                 line_width: width,
-                line_cap,
-                line_join,
                 ..Default::default()
             };
-            let parts = stroke_parts(points, &options);
+            let path = if is_round {
+                round_stroke_path(width)
+            } else {
+                PathBuilder::default().with_style(PathStyle::Stroke(options))
+            };
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 160., 32., gpui::white()));
+            let color = gpui::black().opacity(opacity);
+            scene.insert_primitive(stroke_through(path, &points, color)?);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(160, 32))?;
+            let segments = segments_through(&points);
+            let parts = stroke_parts(&points, &options);
+            for (x, y) in (0..160 * 32).map(|index| (index % 160, index / 160)) {
+                let expected = if is_round {
+                    stroke_share(&segments, width / 2., x, y)
+                } else {
+                    parts_share(&parts, x, y)
+                };
+                let actual = (1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.) / opacity;
+                assert!(
+                    (actual - expected).abs() < max_error,
+                    "({x}, {y}) is {actual} covered instead of {expected}: {width} wide, \
+                     round: {is_round}"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Where a stroke turns back at a sharp corner, its two sides overlap, and each is drawn with
+/// what the other one covers beside it. A side that ends soon after the corner covers nothing
+/// past its end: neither one with a flat end, nor a short one before the next corner.
+#[test]
+fn short_sides_of_a_sharp_corner_cover_no_more_than_they_reach() -> Result<()> {
+    for_each_stroke_route(|| {
+        let max_error = match STROKES.get() {
+            Strokes::Tiles => 0.06,
+            Strokes::Segments => 0.15,
+        };
+        let mut renderer = headless_renderer()?;
+        let cases: [(f32, &[(f32, f32)]); 2] = [
+            // The tip of the corner at the bottom is long, and the side that goes up from it is
+            // beside where the last one has already ended.
+            (12., &[(15.2, 24.), (18.9, 36.), (22.6, 24.), (26.3, 36.)]),
+            // The side in the middle is a small part of a pixel long.
+            (
+                1.,
+                &[
+                    (6.21595, 6.52342),
+                    (6.28468, 6.29579),
+                    (6.23911, 6.2585),
+                    (6.09575, 6.40263),
+                ],
+            ),
+        ];
+        for (width, points) in cases {
+            let options = StrokeOptions {
+                line_width: width,
+                ..Default::default()
+            };
             let path = PathBuilder::default().with_style(PathStyle::Stroke(options));
             let mut scene = Scene::default();
-            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
-            scene.insert_primitive(stroke_through(path, points, gpui::black())?);
+            scene.insert_primitive(solid_quad(0., 0., 48., 64., gpui::white()));
+            scene.insert_primitive(stroke_through(path, points, gpui::black().opacity(0.5))?);
             scene.finish();
-            let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-            let (mut sum, mut edges) = (0., 0);
-            for (x, y) in (0..SIZE * SIZE).map(|index| (index % SIZE, index / SIZE)) {
+            let image = renderer.render_scene_to_image(&scene, device_size(48, 64))?;
+            let parts = stroke_parts(points, &options);
+            for (x, y) in (0..48 * 64).map(|index| (index % 48, index / 48)) {
                 let expected = parts_share(&parts, x, y);
-                let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
-                let error = (actual - expected).abs();
+                let actual = (1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.) / 0.5;
                 assert!(
-                    error < 0.06,
-                    "({x}, {y}) of the {name} is {actual} covered instead of {expected}, {options:?}"
+                    (actual - expected).abs() < max_error,
+                    "({x}, {y}) is {actual} covered instead of {expected}: {width} wide"
                 );
-                if expected > 0. && expected < 1. {
-                    sum += error;
-                    edges += 1;
-                }
             }
-            let mean = sum / edges as f32;
-            assert!(mean < 0.012, "{name}: {mean} off on average, {options:?}");
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Its pieces overlap, which must not show.
 #[test]
 fn translucent_strokes_with_corners_are_even() -> Result<()> {
-    let mut renderer = headless_renderer()?;
-    for (line_cap, line_join) in [
-        (LineCap::Butt, LineJoin::Miter),
-        (LineCap::Square, LineJoin::Bevel),
-        (LineCap::Butt, LineJoin::Round),
-    ] {
-        let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(0., 0., 128., 128., gpui::white()));
-        let path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
-            line_width: 24.,
-            line_cap,
-            line_join,
-            ..Default::default()
-        }));
-        // Crosses itself at (40, 40).
-        let points = [
-            (20., 40.),
-            (100., 40.),
-            (100., 100.),
-            (40., 100.),
-            (40., 16.),
-        ];
-        let color = gpui::black().opacity(0.5);
-        scene.insert_primitive(stroke_through(path, &points, color)?);
-        scene.finish();
-        let image = renderer.render_scene_to_image(&scene, device_size(128, 128))?;
-        let is_square = line_cap == LineCap::Square;
-        let is_mitered = line_join == LineJoin::Miter;
-        for (x, y, is_covered) in [
-            (21, 29, true),
-            (21, 50, true),
-            (18, 40, is_square),
-            (9, 29, is_square),
-            (6, 40, false),
-            (29, 17, true),
-            (50, 13, is_square),
-            (40, 2, false),
-            (40, 40, true),
-            (48, 48, true),
-            (70, 50, true),
-            (100, 70, true),
-            (110, 29, is_mitered),
-            (110, 110, is_mitered),
-            (29, 110, is_mitered),
-            (113, 40, false),
-            (70, 70, false),
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        for (line_cap, line_join) in [
+            (LineCap::Butt, LineJoin::Miter),
+            (LineCap::Square, LineJoin::Bevel),
+            (LineCap::Butt, LineJoin::Round),
         ] {
-            let level = if is_covered { 128 } else { 255 };
-            assert_pixel(&image, x, y, [level, level, level, 255]);
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 128., 128., gpui::white()));
+            let path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: 24.,
+                line_cap,
+                line_join,
+                ..Default::default()
+            }));
+            // Crosses itself at (40, 40).
+            let points = [
+                (20., 40.),
+                (100., 40.),
+                (100., 100.),
+                (40., 100.),
+                (40., 16.),
+            ];
+            let color = gpui::black().opacity(0.5);
+            scene.insert_primitive(stroke_through(path, &points, color)?);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(128, 128))?;
+            let is_square = line_cap == LineCap::Square;
+            let is_mitered = line_join == LineJoin::Miter;
+            for (x, y, is_covered) in [
+                (21, 29, true),
+                (21, 50, true),
+                (18, 40, is_square),
+                (9, 29, is_square),
+                (6, 40, false),
+                (29, 17, true),
+                (50, 13, is_square),
+                (40, 2, false),
+                (40, 40, true),
+                (48, 48, true),
+                (70, 50, true),
+                (100, 70, true),
+                (110, 29, is_mitered),
+                (110, 110, is_mitered),
+                (29, 110, is_mitered),
+                (113, 40, false),
+                (70, 70, false),
+            ] {
+                let level = if is_covered { 128 } else { 255 };
+                assert_pixel(&image, x, y, [level, level, level, 255]);
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Paths next to each other are drawn together, with a different shader if a stroke needs that.
 #[test]
 fn strokes_with_corners_do_not_change_other_paths() -> Result<()> {
-    let mut renderer = headless_renderer()?;
-    let mut images = Vec::new();
-    for has_corners in [false, true] {
-        let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
-        let mut fill = PathBuilder::fill();
-        fill.move_to(point(px(4.3), px(6.1)));
-        fill.curve_to(point(px(28.4), px(26.6)), point(px(30.2), px(3.5)));
-        fill.close();
-        scene.insert_primitive(painted_path(fill, gpui::red())?);
-        for (width, y) in [(0.3, 8.), (1.2, 16.), (6., 26.)] {
-            let points = [(34., y), (45., y + 3.7), (58., y + 1.1)];
-            scene.insert_primitive(round_stroke(width, &points, gpui::blue())?);
-        }
-        // Where edges cross, most depends on how precisely each pixel is divided.
-        for index in 0..5 {
-            let mut cross = round_stroke_path(6.);
-            let (x, y) = (5.485 + 12.37 * index as f32, 34.435 + 0.21 * index as f32);
-            for [from, to] in [[(x, y - 5.), (x, y + 5.)], [(x - 5., y), (x + 5., y)]] {
-                cross.move_to(point(px(from.0), px(from.1)));
-                cross.line_to(point(px(to.0), px(to.1)));
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut images = Vec::new();
+        for has_corners in [false, true] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+            let mut fill = PathBuilder::fill();
+            fill.move_to(point(px(4.3), px(6.1)));
+            fill.curve_to(point(px(28.4), px(26.6)), point(px(30.2), px(3.5)));
+            fill.close();
+            scene.insert_primitive(painted_path(fill, gpui::red())?);
+            for (width, y) in [(0.3, 8.), (1.2, 16.), (6., 26.)] {
+                let points = [(34., y), (45., y + 3.7), (58., y + 1.1)];
+                scene.insert_primitive(round_stroke(width, &points, gpui::blue())?);
             }
-            scene.insert_primitive(painted_path(cross, gpui::blue())?);
+            // Where edges cross, most depends on how precisely each pixel is divided.
+            for index in 0..5 {
+                let mut cross = round_stroke_path(6.);
+                let (x, y) = (5.485 + 12.37 * index as f32, 34.435 + 0.21 * index as f32);
+                for [from, to] in [[(x, y - 5.), (x, y + 5.)], [(x - 5., y), (x + 5., y)]] {
+                    cross.move_to(point(px(from.0), px(from.1)));
+                    cross.line_to(point(px(to.0), px(to.1)));
+                }
+                scene.insert_primitive(painted_path(cross, gpui::blue())?);
+            }
+            if has_corners {
+                let points = [(6., 50.), (30., 58.), (58., 50.)];
+                let path = PathBuilder::stroke(px(5.));
+                scene.insert_primitive(stroke_through(path, &points, gpui::black())?);
+            }
+            scene.finish();
+            images.push(renderer.render_scene_to_image(&scene, device_size(64, 64))?);
         }
-        if has_corners {
-            let points = [(6., 50.), (30., 58.), (58., 50.)];
-            let path = PathBuilder::stroke(px(5.));
-            scene.insert_primitive(stroke_through(path, &points, gpui::black())?);
+        for (x, y) in (0..64 * 44).map(|index| (index % 64, index / 64)) {
+            let [alone, together] = [0, 1].map(|index| rgba_pixel(&images[index], x, y));
+            assert_eq!(alone, together, "({x}, {y})");
         }
-        scene.finish();
-        images.push(renderer.render_scene_to_image(&scene, device_size(64, 64))?);
-    }
-    for (x, y) in (0..64 * 44).map(|index| (index % 64, index / 64)) {
-        let [alone, together] = [0, 1].map(|index| rgba_pixel(&images[index], x, y));
-        assert_eq!(alone, together, "({x}, {y})");
-    }
-    assert_pixel(&images[1], 30, 57, BLACK);
-    assert_pixel(&images[0], 30, 57, WHITE);
-    Ok(())
+        assert_pixel(&images[1], 30, 57, BLACK);
+        assert_pixel(&images[0], 30, 57, WHITE);
+        Ok(())
+    })
 }
 
+/// A dot that covers next to nothing of a pixel leaves it as it was, and dashes that each cover a
+/// hundredth of one add up to what they cover of it together.
+///
+/// In tiles only: as segments, each one covers less of a pixel than the target can tell, and
+/// they aren't added up before they are drawn.
 #[test]
 fn strokes_much_smaller_than_a_pixel_are_faint() -> Result<()> {
     let mut renderer = headless_renderer()?;
@@ -905,155 +1127,158 @@ fn strokes_much_smaller_than_a_pixel_are_faint() -> Result<()> {
 
 #[test]
 fn long_tips_of_hairlines_get_thinner() -> Result<()> {
-    let mut renderer = headless_renderer()?;
-    for (line_width, is_curve) in [(0.28, false), (0.28, true), (0.14, false), (0.14, true)] {
-        let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
-            line_width,
-            miter_limit: 64.,
-            ..Default::default()
-        }));
-        path.move_to(point(px(10.), px(20.1)));
-        let tip = point(px(30.), px(20.5));
-        if is_curve {
-            path.curve_to(tip, point(px(20.), px(20.3)));
-        } else {
-            path.line_to(tip);
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        for (line_width, is_curve) in [(0.28, false), (0.28, true), (0.14, false), (0.14, true)] {
+            let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                line_width,
+                miter_limit: 64.,
+                ..Default::default()
+            }));
+            path.move_to(point(px(10.), px(20.1)));
+            let tip = point(px(30.), px(20.5));
+            if is_curve {
+                path.curve_to(tip, point(px(20.), px(20.3)));
+            } else {
+                path.line_to(tip);
+            }
+            path.line_to(point(px(10.), px(20.9)));
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+            scene.insert_primitive(painted_path(path, gpui::black())?);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+            // It starts as high as the line is wide, and ends after 7 pixels if that is 0.28.
+            let end = 30. + line_width * 25.;
+            for x in 30..40 {
+                let expected = ((end - (x as f32 + 0.5)) / 25.).max(0.);
+                let actual = 1. - f32::from(rgba_pixel(&image, x, 20)[0]) / 255.;
+                assert!(
+                    (actual - expected).abs() < 0.03,
+                    "{x}: {actual} instead of {expected}, {line_width} wide, curve: {is_curve}"
+                );
+            }
         }
-        path.line_to(point(px(10.), px(20.9)));
-        let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
-        scene.insert_primitive(painted_path(path, gpui::black())?);
-        scene.finish();
-        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-        // It starts as high as the line is wide, and ends after 7 pixels if that is 0.28.
-        let end = 30. + line_width * 25.;
-        for x in 30..40 {
-            let expected = ((end - (x as f32 + 0.5)) / 25.).max(0.);
-            let actual = 1. - f32::from(rgba_pixel(&image, x, 20)[0]) / 255.;
-            assert!(
-                (actual - expected).abs() < 0.03,
-                "{x}: {actual} instead of {expected}, {line_width} wide, curve: {is_curve}"
-            );
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// The long line is near enough to the end of the short one to be cut off there. Tiles still have to
 /// list it wherever its edge is. The other lines only make tiles smaller.
 #[test]
 fn long_lines_before_a_flat_end_have_no_gaps() -> Result<()> {
-    let mut renderer = headless_renderer()?;
-    let mut path = PathBuilder::stroke(px(4.));
-    let line = [(-1., 0.), (39., 0.), (2039., 34.8), (2039., 37.8)];
-    path.move_to(point(px(line[0].0), px(line[0].1)));
-    for (x, y) in &line[1..] {
-        path.line_to(point(px(*x), px(*y)));
-    }
-    for index in 0..60 {
-        let x = 33. * index as f32;
-        path.move_to(point(px(x), px(210.)));
-        path.line_to(point(px(x + 1.), px(211.)));
-    }
-    let mut scene = Scene::default();
-    scene.insert_primitive(solid_quad(0., 0., 2048., 256., gpui::white()));
-    let path = path.build()?;
-    let mask = ContentMask {
-        bounds: Bounds {
-            origin: Default::default(),
-            size: Size {
-                width: px(2048.),
-                height: px(256.),
-            },
-        },
-    };
-    scene.insert_primitive(PaintedPath::new(path, 1., mask, gpui::black().into()));
-    scene.finish();
-    let image = renderer.render_scene_to_image(&scene, device_size(2048, 256))?;
-    let slope = 34.8 / 2000.;
-    let half_height = 2. * f32::hypot(1., slope);
-    for x in 60..2030 {
-        let middle = (x as f32 + 0.5 - 39.) * slope;
-        let (top, bottom) = (middle - half_height, middle + half_height);
-        for y in 0..48 {
-            let expected = (bottom.min(y as f32 + 1.) - top.max(y as f32)).clamp(0., 1.);
-            let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
-            assert!(
-                (actual - expected).abs() < 0.05,
-                "({x}, {y}): {actual} instead of {expected}"
-            );
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut path = PathBuilder::stroke(px(4.));
+        let line = [(-1., 0.), (39., 0.), (2039., 34.8), (2039., 37.8)];
+        path.move_to(point(px(line[0].0), px(line[0].1)));
+        for (x, y) in &line[1..] {
+            path.line_to(point(px(*x), px(*y)));
         }
-    }
-    Ok(())
+        for index in 0..60 {
+            let x = 33. * index as f32;
+            path.move_to(point(px(x), px(210.)));
+            path.line_to(point(px(x + 1.), px(211.)));
+        }
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 2048., 256., gpui::white()));
+        let path = path.build()?;
+        let mask = ContentMask {
+            bounds: Bounds {
+                origin: Default::default(),
+                size: Size {
+                    width: px(2048.),
+                    height: px(256.),
+                },
+            },
+        };
+        scene.insert_primitive(painted(path, 1., mask, gpui::black().into()));
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(2048, 256))?;
+        let slope = 34.8 / 2000.;
+        let half_height = 2. * f32::hypot(1., slope);
+        for x in 60..2030 {
+            let middle = (x as f32 + 0.5 - 39.) * slope;
+            let (top, bottom) = (middle - half_height, middle + half_height);
+            for y in 0..48 {
+                let expected = (bottom.min(y as f32 + 1.) - top.max(y as f32)).clamp(0., 1.);
+                let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
+                assert!(
+                    (actual - expected).abs() < 0.05,
+                    "({x}, {y}): {actual} instead of {expected}"
+                );
+            }
+        }
+        Ok(())
+    })
 }
 
 /// The line is between the rows that the GPU divides pixels into where they are drawn with a short
 /// piece, too.
 #[test]
 fn short_pieces_do_not_hide_hairlines() -> Result<()> {
-    let mut renderer = headless_renderer()?;
-    let mut render = |line_cap: LineCap, has_pieces: bool| -> Result<_> {
-        let options = StrokeOptions {
-            line_width: 0.1,
-            line_cap,
-            ..Default::default()
-        };
-        let mut path = PathBuilder::default().with_style(PathStyle::Stroke(options));
-        path.move_to(point(px(8.5), px(17.625)));
-        path.line_to(point(px(48.5), px(22.625)));
-        if has_pieces {
-            for x in 9..48 {
-                let (x, y) = (x as f32 + 0.5, 17.5 + (x as f32 - 8.) / 8.);
-                // Square caps add half of the width to both sides.
-                let half = if line_cap == LineCap::Square {
-                    0.
-                } else {
-                    0.035
-                };
-                path.move_to(point(px(x - half), px(y)));
-                path.line_to(point(px(x + half), px(y)));
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut render = |line_cap: LineCap, has_pieces: bool| -> Result<_> {
+            let options = StrokeOptions {
+                line_width: 0.1,
+                line_cap,
+                ..Default::default()
+            };
+            let mut path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+            path.move_to(point(px(8.5), px(17.625)));
+            path.line_to(point(px(48.5), px(22.625)));
+            if has_pieces {
+                for x in 9..48 {
+                    let (x, y) = (x as f32 + 0.5, 17.5 + (x as f32 - 8.) / 8.);
+                    // Square caps add half of the width to both sides.
+                    let half = if line_cap == LineCap::Square {
+                        0.
+                    } else {
+                        0.035
+                    };
+                    path.move_to(point(px(x - half), px(y)));
+                    path.line_to(point(px(x + half), px(y)));
+                }
             }
-        }
-        let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
-        let mask = ContentMask {
-            bounds: Bounds {
-                origin: Default::default(),
-                size: Size {
-                    width: px(64.),
-                    height: px(64.),
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+            let mask = ContentMask {
+                bounds: Bounds {
+                    origin: Default::default(),
+                    size: Size {
+                        width: px(64.),
+                        height: px(64.),
+                    },
                 },
-            },
+            };
+            scene.insert_primitive(painted(path.build()?, 1., mask, gpui::black().into()));
+            scene.finish();
+            renderer.render_scene_to_image(&scene, device_size(64, 64))
         };
-        scene.insert_primitive(PaintedPath::new(
-            path.build()?,
-            1.,
-            mask,
-            gpui::black().into(),
-        ));
-        scene.finish();
-        renderer.render_scene_to_image(&scene, device_size(64, 64))
-    };
-    for line_cap in [LineCap::Butt, LineCap::Square] {
-        let (line, with_pieces) = (render(line_cap, false)?, render(line_cap, true)?);
-        for y in 0..64 {
-            for x in 0..64 {
-                let [line, with_pieces] = [&line, &with_pieces]
-                    .map(|image| 1. - f32::from(rgba_pixel(image, x, y)[0]) / 255.);
-                // The pieces cover about a hundredth of a pixel each.
-                assert!(
-                    with_pieces > line - 0.01 && with_pieces < line + 0.03,
-                    "({x}, {y}), {line_cap:?}: {with_pieces} instead of {line}"
-                );
+        for line_cap in [LineCap::Butt, LineCap::Square] {
+            let (line, with_pieces) = (render(line_cap, false)?, render(line_cap, true)?);
+            for y in 0..64 {
+                for x in 0..64 {
+                    let [line, with_pieces] = [&line, &with_pieces]
+                        .map(|image| 1. - f32::from(rgba_pixel(image, x, y)[0]) / 255.);
+                    // The pieces cover about a hundredth of a pixel each.
+                    assert!(
+                        with_pieces > line - 0.01 && with_pieces < line + 0.03,
+                        "({x}, {y}), {line_cap:?}: {with_pieces} instead of {line}"
+                    );
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// The slope and the spacing of these hairlines are the same as those of the rows that the GPU
 /// divides pixels into, so all of them can be between rows, or all on one. The line across them is
 /// what makes it use rows in that direction.
+///
+/// In tiles only: as segments, strokes aren't added up in rows.
 #[test]
 fn hatching_with_hairlines_is_even() -> Result<()> {
     let mut renderer = headless_renderer()?;
@@ -1121,6 +1346,9 @@ fn cross_hatching(families: [(f32, f32); 2], scale: f32) -> Vec<Segment> {
 
 /// Two families of hairlines across each other, which can cover a pixel completely, about half of it,
 /// or nearly none of it twice.
+///
+/// In tiles only. As segments, lines that cross in a pixel each cover their share of what the
+/// other one left of it, which is a little off where they are that thin.
 #[test]
 fn cross_hatching_with_hairlines_is_even() -> Result<()> {
     let mut renderer = headless_renderer()?;
@@ -1163,85 +1391,91 @@ fn cross_hatching_with_hairlines_is_even() -> Result<()> {
 /// The GPU measures lines of different widths in different ways, which mustn't show while zooming.
 #[test]
 fn hatching_does_not_change_abruptly_while_zooming() -> Result<()> {
-    let mut renderer = headless_renderer()?;
-    for (width, families) in [
-        (0.2, [(-8.887, 0.25), (0.1125, 0.5)]),
-        (0.5, [(-8.887, 0.75), (0.1125, 1.25)]),
-        (4., [(-8.887, 9.), (0.1125, 7.)]),
-    ] {
-        let mut draw = |scale: f32| -> Result<_> {
-            let mut path = round_stroke_path(width * scale);
-            for [from, to] in cross_hatching(families, scale) {
-                path.move_to(point(px(from.0), px(from.1)));
-                path.line_to(point(px(to.0), px(to.1)));
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        for (width, families) in [
+            (0.2, [(-8.887, 0.25), (0.1125, 0.5)]),
+            (0.5, [(-8.887, 0.75), (0.1125, 1.25)]),
+            (4., [(-8.887, 9.), (0.1125, 7.)]),
+        ] {
+            let mut draw = |scale: f32| -> Result<_> {
+                let mut path = round_stroke_path(width * scale);
+                for [from, to] in cross_hatching(families, scale) {
+                    path.move_to(point(px(from.0), px(from.1)));
+                    path.line_to(point(px(to.0), px(to.1)));
+                }
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+                scene.insert_primitive(painted_path(path, gpui::black())?);
+                scene.finish();
+                renderer.render_scene_to_image(&scene, device_size(64, 64))
+            };
+            let (before, after) = (draw(0.99999)?, draw(1.00001)?);
+            for (x, y) in (26..40).flat_map(|y| (26..40).map(move |x| (x, y))) {
+                let [before, after] = [&before, &after].map(|image| rgba_pixel(image, x, y)[0]);
+                assert!(
+                    before.abs_diff(after) < 15,
+                    "({x}, {y}) goes from {before} to {after} where lines are {width} wide"
+                );
             }
-            let mut scene = Scene::default();
-            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
-            scene.insert_primitive(painted_path(path, gpui::black())?);
-            scene.finish();
-            renderer.render_scene_to_image(&scene, device_size(64, 64))
-        };
-        let (before, after) = (draw(0.99999)?, draw(1.00001)?);
-        for (x, y) in (26..40).flat_map(|y| (26..40).map(move |x| (x, y))) {
-            let [before, after] = [&before, &after].map(|image| rgba_pixel(image, x, y)[0]);
-            assert!(
-                before.abs_diff(after) < 15,
-                "({x}, {y}) goes from {before} to {after} where lines are {width} wide"
-            );
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// The nearest edge decides in which direction the GPU divides a pixel into rows. The other one is
 /// about parallel to them here, which is where they are the least precise.
 #[test]
 fn round_strokes_are_precise_beside_other_parts() -> Result<()> {
-    let mut renderer = headless_renderer()?;
-    let mut scene = Scene::default();
-    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
-    let mut path = round_stroke_path(4.125);
-    let at = |x: f32, y: f32| point(px(32.5 + x), px(32.5 + y));
-    path.move_to(at(0.017, -20.));
-    path.line_to(at(5.017, 20.));
-    path.move_to(at(-0.744, 2.281));
-    path.line_to(at(-0.744, 2.281));
-    scene.insert_primitive(painted_path(path, gpui::black())?);
-    scene.finish();
-    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-    // They cover 19.2% of it.
-    assert_pixel(&image, 32, 32, [206, 206, 206, 255]);
-    Ok(())
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+        let mut path = round_stroke_path(4.125);
+        let at = |x: f32, y: f32| point(px(32.5 + x), px(32.5 + y));
+        path.move_to(at(0.017, -20.));
+        path.line_to(at(5.017, 20.));
+        path.move_to(at(-0.744, 2.281));
+        path.line_to(at(-0.744, 2.281));
+        scene.insert_primitive(painted_path(path, gpui::black())?);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        // They cover 19.2% of it.
+        assert_pixel(&image, 32, 32, [206, 206, 206, 255]);
+        Ok(())
+    })
 }
 
 /// The GPU can't tell pixels apart in relation to where these end.
 #[test]
 fn endless_round_strokes_have_edges() -> Result<()> {
-    let mut renderer = headless_renderer()?;
-    let mut scene = Scene::default();
-    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
-    let far = 2_f32.powi(28);
-    scene.insert_primitive(round_stroke(
-        4.,
-        &[(-far, -far), (far, far)],
-        gpui::black(),
-    )?);
-    // So wide that it almost reaches the window.
-    scene.insert_primitive(round_stroke(
-        4e10,
-        &[(-4e10, 0.), (0., 4e10)],
-        gpui::black(),
-    )?);
-    scene.finish();
-    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-    for position in [1, 20, 40, 60] {
-        assert_pixel(&image, position, position, BLACK);
-        assert_pixel(&image, position + 1, position, BLACK);
-    }
-    for (x, y) in [(24, 20), (20, 24), (50, 60), (60, 50), (1, 60), (60, 1)] {
-        assert_pixel(&image, x, y, WHITE);
-    }
-    Ok(())
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+        let far = 2_f32.powi(28);
+        scene.insert_primitive(round_stroke(
+            4.,
+            &[(-far, -far), (far, far)],
+            gpui::black(),
+        )?);
+        // So wide that it almost reaches the window.
+        scene.insert_primitive(round_stroke(
+            4e10,
+            &[(-4e10, 0.), (0., 4e10)],
+            gpui::black(),
+        )?);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        for position in [1, 20, 40, 60] {
+            assert_pixel(&image, position, position, BLACK);
+            assert_pixel(&image, position + 1, position, BLACK);
+        }
+        for (x, y) in [(24, 20), (20, 24), (50, 60), (60, 50), (1, 60), (60, 1)] {
+            assert_pixel(&image, x, y, WHITE);
+        }
+        Ok(())
+    })
 }
 
 /// Overlapping primitives of every kind, away from the origin.
@@ -1298,7 +1532,7 @@ fn insert_every_primitive(scene: &mut Scene, atlas: &dyn PlatformAtlas) -> Resul
         path.line_to(point(px(x), px(if step % 2 == 0 { 91.3 } else { 72.6 })));
     }
     path.close();
-    scene.insert_primitive(PaintedPath::new(
+    scene.insert_primitive(painted(
         path.build()?,
         1.,
         mask,
@@ -1466,7 +1700,7 @@ fn huge_fills_are_drawn_up_to_their_edges() -> Result<()> {
             .map(|(x, y)| point(px(x), px(y))),
             true,
         );
-        let path = PaintedPath::new(path.build()?, 1., mask, gpui::red().into());
+        let path = painted(path.build()?, 1., mask, gpui::red().into());
         let mut scene = Scene::default();
         scene.insert_primitive(solid_quad(0., 0., 256., 64., gpui::white()));
         if is_composited {
@@ -1528,12 +1762,7 @@ fn composites_keep_huge_content_masks() -> Result<()> {
     scene.insert_primitive(solid_quad(0., 0., 256., 64., gpui::white()));
     scene.push_composite(1., BlendMode::Normal);
     for path in [fill, stroke] {
-        scene.insert_primitive(PaintedPath::new(
-            path.build()?,
-            1.,
-            mask,
-            gpui::red().into(),
-        ));
+        scene.insert_primitive(painted(path.build()?, 1., mask, gpui::red().into()));
     }
     scene.insert_primitive(quad);
     scene.pop_composite();

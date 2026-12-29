@@ -5654,12 +5654,12 @@ impl Window {
                 self.element_to_window(Point::default()),
             )
         };
-        self.rendered_frame.insert_primitive(PaintedPath::new(
-            path,
-            scale_factor,
-            content_mask,
-            color,
-        ));
+        let painted = if self.platform_window.draws_stroke_segments() {
+            PaintedPath::with_stroke_segments(path, scale_factor, content_mask, color)
+        } else {
+            PaintedPath::new(path, scale_factor, content_mask, color)
+        };
+        self.rendered_frame.insert_primitive(painted);
     }
 
     /// Paint an underline into the scene for the next frame at the current z-index.

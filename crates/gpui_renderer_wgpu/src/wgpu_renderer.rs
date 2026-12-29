@@ -1822,6 +1822,9 @@ impl WgpuRendererCore {
                         instance_range(range),
                         &mut pass,
                     ),
+                    // Only for renderers whose windows say that they draw them: see
+                    // `PlatformWindow::draws_stroke_segments`.
+                    PrimitiveBatch::Strokes(_) => {}
                     PrimitiveBatch::Paths(range) => {
                         let tiles_start = path_tile_cursor;
                         let paths = &scene.paths[range];

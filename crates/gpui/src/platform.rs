@@ -1465,6 +1465,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
+
+    /// Whether the window's renderer draws the strokes of
+    /// [`PaintedPath::with_stroke_segments`](crate::PaintedPath::with_stroke_segments).
+    fn draws_stroke_segments(&self) -> bool {
+        false
+    }
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
     fn show_window_menu(&self, _position: Point<Pixels>) {}
@@ -1719,6 +1725,12 @@ pub trait PlatformHeadlessRenderer {
 
     /// Returns the sprite atlas used by this renderer.
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
+
+    /// Whether this renderer draws the strokes of
+    /// [`PaintedPath::with_stroke_segments`](crate::PaintedPath::with_stroke_segments).
+    fn draws_stroke_segments(&self) -> bool {
+        false
+    }
 
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]

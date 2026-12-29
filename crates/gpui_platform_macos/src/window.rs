@@ -2108,6 +2108,10 @@ impl PlatformWindow for MacWindow {
         false
     }
 
+    fn draws_stroke_segments(&self) -> bool {
+        true
+    }
+
     fn set_edited(&mut self, edited: bool) {
         unsafe {
             let window = self.0.lock().native_window;

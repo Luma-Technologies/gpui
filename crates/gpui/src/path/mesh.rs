@@ -1,0 +1,1017 @@
+//! Strokes as lines of points that the GPU draws by itself.
+//!
+//! The line through the middle of a stroke is split into straight segments. The GPU draws each of
+//! them as a few triangles: a strip along its middle, which the stroke covers entirely, and one
+//! along each edge, where pixels are covered in part. Where two segments meet, they either both
+//! end at the line through the middle of the turn ([`StrokePoint::SHARED`]), or a fan of triangles
+//! fills the gap between them on the outside of the turn. The ends of a line get such a fan for
+//! their cap. [`StrokeMesh::fans`] lists the points with a fan.
+//!
+//! A pixel shader only runs along the edges, and all it needs comes with the triangle: how far
+//! the pixel is from the segment, and from the lines that cut it off at a flat end or a corner.
+//!
+//! Parts of a stroke overlap on the inside of tight turns and where it crosses itself. The depth
+//! buffer keeps them from blending with each other where that would show. The middle strips are
+//! at one depth and are drawn first, so no edge is drawn over them. For a stroke that nothing
+//! shows through, that is all: where two of its edges share a pixel, each covers its part of it.
+//! A translucent stroke would be darker there, so its edges fall off below the middles towards
+//! the outside, and are drawn twice: once for their depths only, which leaves the one that is
+//! deepest inside of the stroke in each pixel, and then for their colors where the depth is
+//! exactly theirs. See [`StrokeGroupKind`](crate::StrokeGroupKind).
+//!
+//! So unlike for tiles of curves (see [`winding`](super::winding)), neither the CPU nor the GPU
+//! has more to do for wider strokes, apart from filling them.
+//!
+//! What that gives up: no pixel adds up what a stroke covers of it. A segment tells what it and
+//! the segments next to it cover of a pixel together. Parts of a stroke that aren't next to each
+//! other know nothing of each other, so where two of them have an edge in the same pixel, each
+//! covers its share of what the other one left, as if both were spread evenly over the pixel
+//! (or, in a stroke that shows what is below it, only the one that is deepest inside is drawn).
+//! That is a little off where a stroke lies right beside or over itself, as in dense hatching
+//! with one line, and a part that covers less of a pixel than the target can tell adds nothing
+//! there. The tiles are exact for those.
+
+use super::{CenterCurve, Contour, StrokeOptions, stroke::sideways_bend};
+use crate::{Bounds, Point, ScaledPixels, StrokePaint, StrokePoint, point};
+use lyon_path::{LineCap, LineJoin};
+use std::cell::RefCell;
+
+/// A stroke's points for one display scale.
+#[derive(Debug, Default)]
+#[cfg_attr(test, derive(PartialEq))]
+pub(crate) struct StrokeMesh {
+    /// The box around what its segments cover.
+    painted_bounds: Bounds<ScaledPixels>,
+    points: Vec<StrokePoint>,
+    radius: f32,
+    miter_limit: f32,
+    /// The cap and the join, as in [`StrokePaint::shape`].
+    shape: u32,
+}
+
+impl StrokeMesh {
+    pub(crate) fn painted_bounds(&self) -> Bounds<ScaledPixels> {
+        self.painted_bounds
+    }
+
+    /// The points, without the index of their stroke.
+    pub(crate) fn points(&self) -> &[StrokePoint] {
+        &self.points
+    }
+
+    pub(crate) fn radius(&self) -> f32 {
+        self.radius
+    }
+
+    pub(crate) fn miter_limit(&self) -> f32 {
+        self.miter_limit
+    }
+
+    pub(crate) fn shape(&self) -> u32 {
+        self.shape
+    }
+
+    /// Adds the parts of the fans for the caps and joins at [`StrokePoint::FANNED`] points to
+    /// `fans`, in order: the index of the point after `first`, the index of the part shifted by
+    /// [`StrokePoint::FAN_PART_SHIFT`], and one less than how many parts the fan has shifted by
+    /// [`StrokePoint::FAN_COUNT_SHIFT`]. Only strokes that show what is below them are drawn
+    /// with them, so they aren't kept.
+    pub(crate) fn fans(&self, first: u32, fans: &mut Vec<u32>) {
+        let widest_part = widest_fan_part(self.radius);
+        let mut before = point(1., 0.);
+        for (index, point) in self.points.iter().enumerate() {
+            let after = point.direction;
+            if point.kind & StrokePoint::FANNED != 0 {
+                // Round ones have as many parts as it takes for their straight sides to be near
+                // the circle. The others have three: flat caps side by side, and corners that
+                // are cut off one beside each segment and one along the cut.
+                let parts = match point.kind & StrokePoint::END_MASK {
+                    StrokePoint::END_ROUND => (std::f32::consts::PI / widest_part).ceil(),
+                    StrokePoint::END_JOIN_ROUND => {
+                        let sine = before.x * after.y - before.y * after.x;
+                        let cosine = before.x * after.x + before.y * after.y;
+                        (sine.abs().atan2(cosine) / widest_part).ceil()
+                    }
+                    _ => 3.,
+                };
+                let parts = (parts as u32).clamp(1, StrokePoint::MAX_FAN_PARTS);
+                fans.extend((0..parts).map(|part| {
+                    (first + index as u32)
+                        | part << StrokePoint::FAN_PART_SHIFT
+                        | (parts - 1) << StrokePoint::FAN_COUNT_SHIFT
+                }));
+            }
+            before = after;
+        }
+    }
+}
+
+/// How far the triangles of a stroke with the given radius reach from its line, in device
+/// pixels: past its edge by what a pixel reaches from its center, and a little more.
+fn stroke_reach(radius: f32) -> f32 {
+    radius + 0.7072 + 1. / 16.
+}
+
+/// How far around a part of a round fan can go for its sides to be within [`FAN_FLATNESS`] of
+/// the circle.
+fn widest_fan_part(radius: f32) -> f32 {
+    2. * (1. - FAN_FLATNESS / stroke_reach(radius)).max(0.).acos()
+}
+
+/// How far a segment may be from the curve it replaces, in device pixels. Pixels at edges are off
+/// by up to this share.
+const FLATNESS: f64 = 0.08;
+
+/// How far a point may be from a segment that replaces the ones it was between, in device pixels.
+/// Lines that are zoomed out have many more points than pixels.
+const MERGE_DISTANCE: f64 = 0.04;
+
+/// A corner that covers less than this many pixels more or less than a round one is drawn as one.
+const NEGLIGIBLE_AREA: f64 = 0.01;
+
+/// How many segments a curve is split into evenly, and at most.
+const MAX_EVEN_SEGMENTS: usize = 1024;
+const MAX_SEGMENTS: usize = 32 * MAX_EVEN_SEGMENTS;
+
+/// How many times a curve can be halved. Each time, the halves need half as many segments, until
+/// rounding prevents that.
+const MAX_DEPTH: u32 = 64;
+
+/// How far outside of the visible area segments can end. With ends that are much farther away, the
+/// GPU could not tell neighboring pixels apart, because it calculates in `f32`.
+const NEARBY: f64 = 4096.;
+
+/// How far from the origin strokes can be, in device pixels. See `winding::MAX_STROKE_EXTENT`.
+const MAX_STROKE_EXTENT: f32 = (1_u64 << 40) as f32;
+
+// What is at a point of a line, until `finish` tells the GPU more.
+/// The line starts or ends here, with the cap of the stroke.
+const CAP: u32 = 0;
+/// The line goes on from here, but that part is out of sight.
+const HIDDEN: u32 = 1;
+/// A corner, with the join of the stroke.
+const JOIN: u32 = 2;
+/// The line turns here as a curve does, so the outside is round.
+const SMOOTH: u32 = 3;
+const KIND_MASK: u32 = 3;
+/// No segment starts here.
+const SKIPPED: u32 = 4;
+/// The cap here is round, whatever that of the stroke is.
+const ROUND: u32 = 8;
+
+thread_local! {
+    /// The contour that is being split. Reusing it saves growing a new one for every stroke.
+    static CONTOUR_SCRATCH: RefCell<Vec<Vertex>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Splits the visible part of a stroke along `line`, in logical pixels, into segments.
+pub(super) fn mesh_stroke(
+    line: &[CenterCurve],
+    contours: &[Contour],
+    options: &StrokeOptions,
+    scale: f32,
+    visible: Bounds<ScaledPixels>,
+) -> StrokeMesh {
+    let radius = options.line_width / 2. * scale;
+    if line.is_empty() || radius < f32::MIN_POSITIVE {
+        return StrokeMesh::default();
+    }
+    // Everything a segment draws is within this distance of it.
+    let reach = f64::from(radius) * options.reach() + 1.;
+    let visible = visible.map(|length| f64::from(length.0));
+    let shown = [
+        point(visible.origin.x - reach, visible.origin.y - reach),
+        point(
+            visible.origin.x + visible.size.width + reach,
+            visible.origin.y + visible.size.height + reach,
+        ),
+    ];
+    let mut points = Vec::new();
+    let mut mesher = Mesher {
+        scale: f64::from(scale),
+        radius: f64::from(radius),
+        cap: options.line_cap,
+        shows_caps: options.line_cap != LineCap::Round,
+        shows_joins: options.line_join != LineJoin::Round,
+        shown,
+        nearby: [
+            shown[0] - point(NEARBY, NEARBY),
+            shown[1] + point(NEARBY, NEARBY),
+        ],
+        max_extent: f64::from(MAX_STROKE_EXTENT) - reach,
+        is_too_large: false,
+        remaining: 0,
+        line: CONTOUR_SCRATCH.take(),
+        pending: None,
+        cone: None,
+        farthest: 0.,
+        keeps_next: false,
+        covered: [
+            point(f32::INFINITY, f32::INFINITY),
+            point(f32::NEG_INFINITY, f32::NEG_INFINITY),
+        ],
+        points: &mut points,
+    };
+    let mut start = 0;
+    for contour in contours {
+        let curves = line.get(start..contour.end).unwrap_or_default();
+        mesher.add_contour(curves, contour.closed);
+        start = contour.end;
+    }
+    let covered = mesher.covered;
+    let is_too_large = mesher.is_too_large;
+    CONTOUR_SCRATCH.set(std::mem::take(&mut mesher.line));
+    if is_too_large {
+        log::warn!(
+            "stroke reaches farther than {MAX_STROKE_EXTENT} device pixels from the origin; skipping"
+        );
+        return StrokeMesh::default();
+    }
+
+    finish(&mut points, options, radius);
+
+    let corner = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
+    let painted_bounds = if points.is_empty() {
+        Bounds::default()
+    } else {
+        let reach = reach as f32;
+        Bounds::from_corners(
+            corner(covered[0] - point(reach, reach)),
+            corner(covered[1] + point(reach, reach)),
+        )
+    };
+    let cap = match options.line_cap {
+        LineCap::Butt => StrokePaint::CAP_BUTT,
+        LineCap::Square => StrokePaint::CAP_SQUARE,
+        LineCap::Round => StrokePaint::CAP_ROUND,
+    };
+    let join = match options.line_join {
+        LineJoin::Round => StrokePaint::JOIN_ROUND,
+        LineJoin::Bevel => StrokePaint::JOIN_BEVEL,
+        LineJoin::Miter => StrokePaint::JOIN_MITER,
+        LineJoin::MiterClip => StrokePaint::JOIN_MITER_CLIP,
+    };
+    StrokeMesh {
+        painted_bounds,
+        points,
+        radius,
+        miter_limit: options.miter_limit,
+        shape: cap << StrokePaint::CAP_SHIFT | join << StrokePaint::JOIN_SHIFT,
+    }
+}
+
+/// The cosine of the widest round turn that is [`StrokePoint::SHARED`]. The line through the
+/// middle of a turn is the farther from the point on its outside the wider the turn is, and the
+/// segments are drawn as far as there.
+const WIDEST_ROUND_SHARED_TURN: f32 = -0.98;
+
+/// The cosine of the widest round turn whose segments end at the line through the middle of it.
+const WIDEST_ROUND_SMOOTH_TURN: f32 = -0.5;
+
+/// How much of a pixel the tip of a pointed turn may cover beyond a round one for the GPU to
+/// draw the round one as pointed.
+const LARGEST_POINTED_TIP: f32 = 0.02;
+
+/// How long each side of a segment is at least between two [`StrokePoint::SMOOTH`] turns, in
+/// device pixels. A pixel there is drawn for one segment, which takes into account how the
+/// stroke turns at its ends, but not at the points after those.
+const SHORTEST_SMOOTH_SIDE: f32 = 0.25;
+
+/// How far the straight sides of the fans for round caps and joins may be from the circle, in
+/// device pixels. Where two parts of a stroke overlap, the GPU is off by as much in telling which
+/// of them covers more of a pixel.
+const FAN_FLATNESS: f32 = 0.1;
+
+/// Tells the GPU where the segment from each point goes and what is at the point, so that it
+/// doesn't have to work that out for every vertex. Up to here, `kind` is one of [`CAP`],
+/// [`HIDDEN`], [`JOIN`] and [`SMOOTH`], with [`SKIPPED`] and [`ROUND`].
+fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) {
+    // Four at a time, which the compiler turns into as many instructions as for one.
+    const LANES: usize = 4;
+    let mut start = 0;
+    while start + 1 < points.len() {
+        let count = (points.len() - 1 - start).min(LANES);
+        let mut offsets = [[1_f32; LANES]; 2];
+        for lane in 0..count {
+            let offset = points[start + lane + 1].position - points[start + lane].position;
+            offsets[0][lane] = offset.x;
+            offsets[1][lane] = offset.y;
+        }
+        let mut lengths = [0_f32; LANES];
+        let mut scales = [0_f32; LANES];
+        for lane in 0..LANES {
+            let [x, y] = [offsets[0][lane], offsets[1][lane]];
+            lengths[lane] = (x * x + y * y).sqrt();
+            scales[lane] = 1. / lengths[lane];
+        }
+        for lane in 0..count {
+            if lengths[lane] > 0. {
+                let first = &mut points[start + lane];
+                first.direction = point(
+                    offsets[0][lane] * scales[lane],
+                    offsets[1][lane] * scales[lane],
+                );
+                first.length = lengths[lane];
+            }
+        }
+        start += count;
+    }
+
+    let cap = match options.line_cap {
+        LineCap::Butt => StrokePoint::END_BUTT,
+        LineCap::Square => StrokePoint::END_SQUARE,
+        LineCap::Round => StrokePoint::END_ROUND,
+    };
+    let limit = options.miter_limit;
+    let reach = stroke_reach(radius);
+    // On the outside of a turn, the edges of the two segments meet farther from the point than
+    // the stroke goes around it, by the cosine of half of the turn. Where that is far enough to
+    // tell, a stroke that shows what is below it gets a fan there: this is the cosine of the
+    // widest turn without one.
+    let nearest_fanned = (1. - FAN_FLATNESS / reach).max(0.);
+    let widest_unfanned = 2. * nearest_fanned * nearest_fanned - 1.;
+    let mut before = point(1., 0.);
+    let mut length_before = 0_f32;
+    for index in 0..points.len() {
+        let StrokePoint {
+            position: _,
+            direction: after,
+            length,
+            kind,
+            stroke: _,
+        } = points[index];
+        let is_skipped = kind & SKIPPED != 0;
+        let (sine, cosine) = (
+            before.x * after.y - before.y * after.x,
+            before.x * after.x + before.y * after.y,
+        );
+        // Whether the segments before and after the point can both end at the line through the
+        // middle of the turn: their edges on the inside of the turn don't cross before the
+        // middle of either.
+        let shortest = length_before.min(length);
+        let fits = reach * sine.abs() <= 0.5 * (shortest - SHORTEST_SMOOTH_SIDE) * (1. + cosine);
+        // Otherwise, they go on to the point on the inside of the turn, and overlap there.
+        let is_far_around = cosine < widest_unfanned;
+        let (end, is_shared, has_fan) = match kind & KIND_MASK {
+            HIDDEN => (StrokePoint::END_BUTT, false, false),
+            CAP if kind & ROUND != 0 => (StrokePoint::END_ROUND, false, true),
+            CAP => (cap, false, true),
+            // Along a curve, segments are too short for another join to show.
+            SMOOTH | JOIN if kind & KIND_MASK == SMOOTH || options.line_join == LineJoin::Round => {
+                (
+                    StrokePoint::END_JOIN_ROUND,
+                    cosine >= WIDEST_ROUND_SHARED_TURN,
+                    is_far_around,
+                )
+            }
+            _ => match options.line_join {
+                // The tip is the radius divided by the cosine of half of the turn away.
+                LineJoin::Miter | LineJoin::MiterClip
+                    if limit > 1. && (1. + cosine) * limit * limit >= 2. && cosine > -1. + 1e-6 =>
+                {
+                    (StrokePoint::END_JOIN_MITER, true, false)
+                }
+                LineJoin::MiterClip if cosine < 1. - 1e-6 => (
+                    StrokePoint::END_JOIN_MITER_CLIP,
+                    cosine >= WIDEST_ROUND_SHARED_TURN,
+                    is_far_around,
+                ),
+                LineJoin::Round | LineJoin::Bevel | LineJoin::Miter | LineJoin::MiterClip => (
+                    StrokePoint::END_JOIN_BEVEL,
+                    cosine >= WIDEST_ROUND_SHARED_TURN,
+                    is_far_around,
+                ),
+            },
+        };
+        // The tangent of half of the turn, and what a pointed tip covers beyond a round one.
+        let tangent = sine.abs() / (1. + cosine).max(1e-6);
+        let tip = radius * radius * tangent * tangent * tangent / (3. + 1.8 * tangent * tangent);
+        let is_round_join = end == StrokePoint::END_JOIN_ROUND;
+        let is_rounded = is_shared && is_round_join && tip > LARGEST_POINTED_TIP;
+        let has_tip = matches!(
+            end,
+            StrokePoint::END_JOIN_MITER | StrokePoint::END_JOIN_MITER_CLIP
+        );
+        let fits = fits && (has_tip || cosine >= WIDEST_ROUND_SMOOTH_TURN);
+        let is_smooth = is_shared && fits;
+        // A cap is at a point where a line starts, or at the one after its last segment. The
+        // points that only tell where a closed line goes on repeat others.
+        let is_cap = end < StrokePoint::END_JOIN_ROUND;
+        let has_fan =
+            has_fan && (is_cap || !is_skipped) && index < 1 << StrokePoint::FAN_PART_SHIFT;
+        points[index].kind = end
+            | if has_fan { StrokePoint::FANNED } else { 0 }
+            | if is_skipped { StrokePoint::SKIPPED } else { 0 }
+            | if is_shared { StrokePoint::SHARED } else { 0 }
+            | if is_shared && !fits {
+                StrokePoint::TIGHT
+            } else {
+                0
+            }
+            | if is_smooth { StrokePoint::SMOOTH } else { 0 }
+            | if is_rounded { StrokePoint::ROUNDED } else { 0 };
+        before = after;
+        length_before = length;
+    }
+}
+
+/// A point of a line, and what is there: [`CAP`], [`JOIN`] or [`SMOOTH`].
+#[derive(Clone, Copy, Debug)]
+struct Vertex {
+    position: Point<f64>,
+    kind: u32,
+}
+
+/// The visible part of a segment.
+struct Piece {
+    from: Point<f64>,
+    to: Point<f64>,
+    /// Whether it starts or ends later or earlier than the segment, because that is too far away.
+    is_cut: [bool; 2],
+}
+
+struct Mesher<'a> {
+    scale: f64,
+    /// In device pixels, like everything else here.
+    radius: f64,
+    cap: LineCap,
+    /// Whether the direction of the line shows at its ends and corners, because they aren't round.
+    shows_caps: bool,
+    shows_joins: bool,
+    /// The corners of the box that segments have to reach into to cover a pixel.
+    shown: [Point<f64>; 2],
+    /// Segments end in this box if they would go on for much longer.
+    nearby: [Point<f64>; 2],
+    /// How far from the origin the line can be, and whether it is farther away somewhere.
+    max_extent: f64,
+    is_too_large: bool,
+    /// How much of the current curve can still be split.
+    remaining: usize,
+    /// The current contour.
+    line: Vec<Vertex>,
+    /// The last point of the contour so far, which the next one can still replace.
+    pending: Option<Vertex>,
+    /// The directions from the last point of `line` between which the next point has to be for
+    /// the segment to it to pass every point that `pending` replaced closely enough. They are less
+    /// than half a turn apart.
+    cone: Option<[Point<f64>; 2]>,
+    /// How far the farthest one of those points is from the last point of `line`.
+    farthest: f64,
+    /// Whether the segment to the next point shows its direction where it starts.
+    keeps_next: bool,
+    /// The corners of the box around `points`.
+    covered: [Point<f32>; 2],
+    points: &'a mut Vec<StrokePoint>,
+}
+
+fn cross(a: Point<f64>, b: Point<f64>) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+fn dot(a: Point<f64>, b: Point<f64>) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+fn rounded(position: Point<f64>) -> Point<f32> {
+    position.map(|length| length as f32)
+}
+
+impl Mesher<'_> {
+    fn add_contour(&mut self, curves: &[CenterCurve], closed: bool) {
+        let (Some(first), Some(last)) = (curves.first(), curves.last()) else {
+            return;
+        };
+        let scale = self.scale;
+        // Points on huge curves can be far closer to zero than the ones that define them.
+        let scaled = |p: Point<f32>| p.map(|length| f64::from(length) * scale);
+        let closing_kind = if closed { self.joint(last, first) } else { CAP };
+        self.line.clear();
+        self.pending = None;
+        self.cone = None;
+        let start = scaled(first.start());
+        self.check_extent(start);
+        self.line.push(Vertex {
+            position: start,
+            kind: closing_kind,
+        });
+        let mut shows_start = self.shows_direction(closing_kind);
+        self.keeps_next = shows_start;
+        for (index, curve) in curves.iter().enumerate() {
+            let (kind, is_end) = match curves.get(index + 1) {
+                Some(next) => (self.joint(curve, next), false),
+                None => (closing_kind, !closed),
+            };
+            let shows_end = self.shows_direction(kind);
+            match *curve {
+                CenterCurve::Line { to, .. } => {
+                    let to = scaled(to);
+                    self.check_extent(to);
+                    self.push(to, kind, is_end, true);
+                }
+                CenterCurve::Quadratic { from, ctrl, to } if !shows_start && !shows_end => {
+                    let curve = [from, ctrl, to].map(scaled);
+                    curve.iter().for_each(|&p| self.check_extent(p));
+                    self.add_quadratic(curve, (kind, is_end));
+                }
+                CenterCurve::Quadratic { .. } | CenterCurve::Cubic { .. } => {
+                    let cubic = curve.as_cubic().map(|p| p * scale);
+                    cubic.iter().for_each(|&p| self.check_extent(p));
+                    self.remaining = MAX_SEGMENTS;
+                    self.add_cubic(cubic, [shows_start, shows_end], (kind, is_end), MAX_DEPTH);
+                }
+            }
+            shows_start = shows_end;
+        }
+        if let Some(pending) = self.pending.take() {
+            self.keep(pending);
+        }
+        self.finish_contour(closed);
+    }
+
+    fn check_extent(&mut self, position: Point<f64>) {
+        // Also true for coordinates that aren't numbers.
+        if !(position.x.abs() <= self.max_extent && position.y.abs() <= self.max_extent) {
+            self.is_too_large = true;
+        }
+    }
+
+    /// Whether the direction of the line shows at a point of this kind.
+    fn shows_direction(&self, kind: u32) -> bool {
+        match kind {
+            CAP => self.shows_caps,
+            JOIN => self.shows_joins,
+            _ => false,
+        }
+    }
+
+    /// What is between two curves that follow each other.
+    fn joint(&self, before: &CenterCurve, after: &CenterCurve) -> u32 {
+        // Round joins look the same for both kinds.
+        if !self.shows_joins {
+            return JOIN;
+        }
+        let direction = |lines: [Point<f32>; 3]| {
+            lines
+                .into_iter()
+                .find(|line| line.x != 0. || line.y != 0.)
+                .map(|line| line.map(f64::from))
+        };
+        let before = match *before {
+            CenterCurve::Line { from, to } => direction([to - from; 3]),
+            CenterCurve::Quadratic { from, ctrl, to } => {
+                direction([to - ctrl, to - from, to - from])
+            }
+            CenterCurve::Cubic {
+                from,
+                ctrl1,
+                ctrl2,
+                to,
+            } => direction([to - ctrl2, to - ctrl1, to - from]),
+        };
+        let after = match *after {
+            CenterCurve::Line { from, to } => direction([to - from; 3]),
+            CenterCurve::Quadratic { from, ctrl, to } => {
+                direction([ctrl - from, to - from, to - from])
+            }
+            CenterCurve::Cubic {
+                from,
+                ctrl1,
+                ctrl2,
+                to,
+            } => direction([ctrl1 - from, ctrl2 - from, to - from]),
+        };
+        let (Some(before), Some(after)) = (before, after) else {
+            return JOIN;
+        };
+        let lengths = (dot(before, before) * dot(after, after)).sqrt();
+        let (sine, cosine) = (cross(before, after), dot(before, after));
+        if cosine <= 0. {
+            return JOIN;
+        }
+        // Both a pointed and a flat corner differ from a round one by about this much, for a
+        // radius of one.
+        let half_tangent = sine.abs() / (lengths + cosine);
+        let difference = half_tangent * half_tangent * half_tangent * 2. / 3.;
+        if difference * self.radius * self.radius < NEGLIGIBLE_AREA {
+            SMOOTH
+        } else {
+            JOIN
+        }
+    }
+
+    /// Whether the box around the points is too far away for anything in it to cover a pixel.
+    fn is_hidden(&self, points: &[Point<f64>]) -> bool {
+        let [min, max] = self.shown;
+        points.iter().all(|p| p.x < min.x)
+            || points.iter().all(|p| p.x > max.x)
+            || points.iter().all(|p| p.y < min.y)
+            || points.iter().all(|p| p.y > max.y)
+    }
+
+    /// Adds the segments along a curve, which ends in a point of the given kind. `shows` is whether
+    /// the direction of the curve shows where it starts and ends. `is_end` is whether the contour
+    /// ends there.
+    fn add_cubic(
+        &mut self,
+        curve: [Point<f64>; 4],
+        shows: [bool; 2],
+        (kind, is_end): (u32, bool),
+        depth: u32,
+    ) {
+        let [from, ctrl1, ctrl2, to] = curve;
+        // It stays between its control points, and so does a segment between its ends.
+        if self.is_hidden(&curve) {
+            self.remaining = self.remaining.saturating_sub(1);
+            self.push(to, kind, is_end, true);
+            return;
+        }
+        // Splitting a cubic curve evenly into `n` segments leaves them at most `3 bend / 4n²` away
+        // (Wang's formula).
+        let bends = [from - ctrl1 * 2. + ctrl2, ctrl1 - ctrl2 * 2. + to];
+        let bend = sideways_bend(&curve, bends);
+        let count = (0.75 * bend / FLATNESS).sqrt().ceil().max(1.);
+        if count > MAX_EVEN_SEGMENTS as f64 && depth > 0 && self.remaining > 0 {
+            let middle = |a: Point<f64>, b: Point<f64>| (a + b) * 0.5;
+            let (start, center, end) =
+                (middle(from, ctrl1), middle(ctrl1, ctrl2), middle(ctrl2, to));
+            let (before, after) = (middle(start, center), middle(center, end));
+            let split = middle(before, after);
+            self.add_cubic(
+                [from, start, before, split],
+                [shows[0], false],
+                (SMOOTH, false),
+                depth - 1,
+            );
+            self.add_cubic(
+                [split, after, end, to],
+                [false, shows[1]],
+                (kind, is_end),
+                depth - 1,
+            );
+            return;
+        }
+
+        // A single segment from a point to itself would leave out a loop.
+        let count = if from == to { count.max(3.) } else { count };
+        let count = (count as usize)
+            .min(MAX_EVEN_SEGMENTS)
+            .min(self.remaining)
+            .max(1);
+        self.remaining = self.remaining.saturating_sub(count);
+        let cubed = to - from + (ctrl1 - ctrl2) * 3.;
+        let squared = bends[0] * 3.;
+        let linear = (ctrl1 - from) * 3.;
+        let at = |t: f64| ((cubed * t + squared) * t + linear) * t + from;
+        let step = 1. / count as f64;
+        let radius = self.radius;
+        // Where the direction shows, the first segment is halved until it has about that of the
+        // curve. It is about halfway between that and the direction at its other end.
+        let halvings = |shows: bool, end: Point<f64>, sign: f64, end_t: f64| {
+            if !shows {
+                return 0;
+            }
+            let near = at(end_t + sign * step * 1e-3) - end;
+            let far = at(end_t + sign * step) - end;
+            let turn = cross(near, far).abs().atan2(dot(near, far));
+            (turn * radius / FLATNESS).log2().ceil().clamp(0., 12.) as i32
+        };
+        let first = halvings(shows[0], from, 1., 0.);
+        let last = halvings(shows[1], to, -1., 1.);
+        let mut add = |t: f64| self.push(at(t), SMOOTH, false, false);
+        if count == 1 && (first > 0 || last > 0) {
+            // Both ends are in the same segment.
+            (1..=first).rev().for_each(|n| add(0.5_f64.powi(n + 1)));
+            add(0.5);
+            (1..=last).for_each(|n| add(1. - 0.5_f64.powi(n + 1)));
+        } else {
+            (1..=first).rev().for_each(|n| add(step * 0.5_f64.powi(n)));
+            for index in 1..count {
+                add(index as f64 * step);
+            }
+            (1..=last).for_each(|n| add(1. - step * 0.5_f64.powi(n)));
+        }
+        let is_whole = count == 1 && first == 0 && last == 0;
+        self.push(to, kind, is_end, is_whole);
+    }
+
+    /// The directions that are close enough to the one to `offset` for a line from where that
+    /// starts to pass it within [`MERGE_DISTANCE`], or nothing if every direction is.
+    fn cone(offset: Point<f64>, distance: f64) -> Option<[Point<f64>; 2]> {
+        if distance <= MERGE_DISTANCE {
+            return None;
+        }
+        // Turned by the angle with this tangent. Their lengths don't matter.
+        Some([
+            point(
+                offset.x * distance + offset.y * MERGE_DISTANCE,
+                offset.y * distance - offset.x * MERGE_DISTANCE,
+            ),
+            point(
+                offset.x * distance - offset.y * MERGE_DISTANCE,
+                offset.y * distance + offset.x * MERGE_DISTANCE,
+            ),
+        ])
+    }
+
+    /// Adds a point to the contour. If `can_merge`, it replaces the points before it that a segment
+    /// to it passes closely, and the next one can replace it, unless the direction of the line
+    /// shows there.
+    fn push(&mut self, position: Point<f64>, kind: u32, is_end: bool, can_merge: bool) {
+        let vertex = Vertex { position, kind };
+        let is_kept = match kind {
+            JOIN => self.shows_joins,
+            _ => is_end && self.shows_caps,
+        };
+        let is_fixed = is_kept || !can_merge;
+        if let Some(pending) = self.pending.take() {
+            let Some(anchor) = self.line.last().map(|vertex| vertex.position) else {
+                return;
+            };
+            let offset = position - anchor;
+            let distance = dot(offset, offset).sqrt();
+            let is_between = self.cone.is_none_or(|[first, last]| {
+                cross(first, offset) >= 0. && cross(offset, last) >= 0.
+            });
+            if !is_fixed && is_between && distance >= self.farthest - MERGE_DISTANCE {
+                self.cone = match (self.cone, Self::cone(offset, distance)) {
+                    (Some([first, last]), Some([new_first, new_last])) => Some([
+                        if cross(first, new_first) > 0. {
+                            new_first
+                        } else {
+                            first
+                        },
+                        if cross(last, new_last) < 0. {
+                            new_last
+                        } else {
+                            last
+                        },
+                    ]),
+                    (cone, None) => cone,
+                    (None, cone) => cone,
+                };
+                self.farthest = self.farthest.max(distance);
+                self.pending = Some(vertex);
+                return;
+            }
+            self.keep(pending);
+        }
+        if is_fixed || self.keeps_next {
+            self.keep(vertex);
+            // The segment after a corner shows its direction, too.
+            self.keeps_next = is_kept && !is_end;
+            return;
+        }
+        let Some(anchor) = self.line.last().map(|vertex| vertex.position) else {
+            return;
+        };
+        let offset = position - anchor;
+        let distance = dot(offset, offset).sqrt();
+        self.cone = Self::cone(offset, distance);
+        self.farthest = distance;
+        self.pending = Some(vertex);
+    }
+
+    /// Adds the segments along a quadratic curve whose direction doesn't show at its ends. It
+    /// ends in a point of the given kind, which the contour may end at.
+    fn add_quadratic(&mut self, [from, ctrl, to]: [Point<f64>; 3], (kind, is_end): (u32, bool)) {
+        // It stays between its control points, and so does a segment between its ends.
+        if self.is_hidden(&[from, ctrl, to]) {
+            self.push(to, kind, is_end, true);
+            return;
+        }
+        // The curve is `from + 2 * first * t + bend * t²`. Splitting it evenly into `n` segments
+        // leaves them at most `bend / 4n²` away, but only by what of the bend is sideways. That
+        // is the most where the curve is slowest. If it turns back, the segments would also be
+        // shorter than it.
+        let first = ctrl - from;
+        let last = to - ctrl;
+        let bend = last - first;
+        let along = to - from;
+        let bend_squared = dot(bend, bend);
+        let mut sideways_squared = bend_squared;
+        if dot(first, along) > 0. && dot(last, along) > 0. {
+            let slowest = first + bend * (-dot(first, bend) / bend_squared).clamp(0., 1.);
+            let slowest_squared = dot(slowest, slowest);
+            let turn = cross(bend, first);
+            if turn * turn < bend_squared * slowest_squared {
+                sideways_squared = turn * turn / slowest_squared;
+            }
+        }
+        let count = (sideways_squared.sqrt() / (4. * FLATNESS)).sqrt().ceil();
+        if count.is_nan() || count > MAX_EVEN_SEGMENTS as f64 {
+            let two_thirds = |p: Point<f64>| p + (ctrl - p) * (2. / 3.);
+            self.remaining = MAX_SEGMENTS;
+            self.add_cubic(
+                [from, two_thirds(from), two_thirds(to), to],
+                [false; 2],
+                (kind, is_end),
+                MAX_DEPTH,
+            );
+            return;
+        }
+        let count = (count as usize).max(1);
+        let step = 1. / count as f64;
+        for index in 1..count {
+            let t = index as f64 * step;
+            let position = (bend * t + first * 2.) * t + from;
+            self.push(position, SMOOTH, false, false);
+        }
+        // Only what is too short to split may be a part of a longer segment.
+        self.push(to, kind, is_end, count == 1);
+    }
+
+    /// Adds a point to the contour for good.
+    fn keep(&mut self, vertex: Vertex) {
+        self.cone = None;
+        self.farthest = 0.;
+        let count = self.line.len();
+        if let Some(last) = self.line.last_mut()
+            && rounded(last.position) == rounded(vertex.position)
+        {
+            // A segment without a length has no direction. What is at its end replaces what was
+            // at its start, except where the contour starts.
+            if count > 1 {
+                last.kind = vertex.kind;
+            }
+            return;
+        }
+        self.line.push(vertex);
+    }
+
+    /// Which part of the segment from a point to one that is `along` away is in the box with the
+    /// given corners, as shares of its length, if any is.
+    fn part_within(
+        from: Point<f64>,
+        along: Point<f64>,
+        [min, max]: [Point<f64>; 2],
+    ) -> Option<(f64, f64)> {
+        let (mut start, mut end) = (0_f64, 1_f64);
+        for (from, along, min, max) in [
+            (from.x, along.x, min.x, max.x),
+            (from.y, along.y, min.y, max.y),
+        ] {
+            if along != 0. {
+                let (first, second) = ((min - from) / along, (max - from) / along);
+                start = start.max(first.min(second));
+                end = end.min(first.max(second));
+            } else if !(from >= min && from <= max) {
+                return None;
+            }
+        }
+        (start <= end).then_some((start, end))
+    }
+
+    /// The part of a segment that can cover pixels, if any.
+    fn piece(&self, from: Point<f64>, to: Point<f64>) -> Option<Piece> {
+        let along = to - from;
+        // A segment can pass by what is shown with an end to either side of it.
+        Self::part_within(from, along, self.shown)?;
+        let [min, max] = self.nearby;
+        let is_nearby =
+            |p: Point<f64>| p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y;
+        if is_nearby(from) && is_nearby(to) {
+            return Some(Piece {
+                from,
+                to,
+                is_cut: [false; 2],
+            });
+        }
+        let (start, end) = Self::part_within(from, along, self.nearby)?;
+        Some(Piece {
+            from: from + along * start,
+            // The end stays the same if it is nearby, so that it still meets the next segment.
+            to: if end == 1. { to } else { from + along * end },
+            is_cut: [start > 0., end < 1.],
+        })
+    }
+
+    fn add_point(&mut self, position: Point<f64>, kind: u32) {
+        let position = rounded(position);
+        let [min, max] = &mut self.covered;
+        *min = point(min.x.min(position.x), min.y.min(position.y));
+        *max = point(max.x.max(position.x), max.y.max(position.y));
+        self.points.push(StrokePoint {
+            position,
+            direction: point(1., 0.),
+            length: 0.,
+            kind,
+            stroke: 0,
+        });
+    }
+
+    /// Ends the line that the last point belongs to, if there is one.
+    fn end_run(&mut self, is_open: &mut bool) {
+        if !std::mem::take(is_open) {
+            return;
+        }
+        if let Some(last) = self.points.last_mut() {
+            // The line goes on, but nothing shows of that.
+            if last.kind == JOIN || last.kind == SMOOTH {
+                last.kind = HIDDEN;
+            }
+            last.kind |= SKIPPED;
+        }
+    }
+
+    /// Adds the points of the contour in `line`, leaving out what is out of sight.
+    fn finish_contour(&mut self, closed: bool) {
+        let mut line = std::mem::take(&mut self.line);
+        if closed
+            && let [first, .., last] = &mut line[..]
+            && rounded(first.position) == rounded(last.position)
+        {
+            first.kind = last.kind;
+            line.pop();
+        }
+        match line[..] {
+            [] => {}
+            // A contour without a length is a dot, unless its ends are cut off.
+            [dot] => {
+                let kind = if closed {
+                    Some(CAP | ROUND)
+                } else {
+                    (self.cap != LineCap::Butt).then_some(CAP)
+                };
+                if let Some(kind) = kind
+                    && !self.is_hidden(&[dot.position])
+                {
+                    self.add_point(dot.position, kind);
+                    self.add_point(dot.position, kind | SKIPPED);
+                }
+            }
+            _ => self.add_line(&line, closed),
+        }
+        self.line = line;
+    }
+
+    fn add_line(&mut self, line: &[Vertex], closed: bool) {
+        let [min, max] = self.shown;
+        let is_shown = |vertex: &Vertex| {
+            let p = vertex.position;
+            p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y
+        };
+        let count = line.len();
+        self.points.reserve(count + 3);
+        let is_whole = line.iter().all(is_shown);
+        if is_whole && !closed {
+            for vertex in line {
+                self.add_point(vertex.position, vertex.kind);
+            }
+            self.end_run(&mut true);
+            return;
+        }
+        if is_whole {
+            // Each segment needs the points before and after it, so some come twice.
+            let before = line[count - 1];
+            self.add_point(before.position, before.kind | SKIPPED);
+            for vertex in line {
+                self.add_point(vertex.position, vertex.kind);
+            }
+            self.add_point(line[0].position, line[0].kind | SKIPPED);
+            self.add_point(line[1].position, line[1].kind | SKIPPED);
+            return;
+        }
+
+        let segment_count = if closed { count } else { count - 1 };
+        let piece = |mesher: &Self, index: usize| {
+            mesher.piece(line[index].position, line[(index + 1) % count].position)
+        };
+        // A closed line starts after a part that is out of sight, so that the rest is in one piece.
+        let first = if closed {
+            (0..segment_count)
+                .find(|&index| piece(self, index).is_none())
+                .map_or(0, |hidden| hidden + 1)
+        } else {
+            0
+        };
+        let mut is_open = false;
+        for index in (first..segment_count).chain(0..first) {
+            let Some(piece) = piece(self, index) else {
+                self.end_run(&mut is_open);
+                continue;
+            };
+            if piece.is_cut[0] {
+                self.end_run(&mut is_open);
+            }
+            if !is_open {
+                let kind = match line[index].kind {
+                    CAP if !piece.is_cut[0] => CAP,
+                    _ => HIDDEN,
+                };
+                self.add_point(piece.from, kind);
+                is_open = true;
+            }
+            let end = line[(index + 1) % count];
+            self.add_point(piece.to, end.kind);
+            if piece.is_cut[1] || end.kind == CAP {
+                self.end_run(&mut is_open);
+                if piece.is_cut[1]
+                    && let Some(last) = self.points.last_mut()
+                {
+                    last.kind = HIDDEN | SKIPPED;
+                }
+            }
+        }
+        self.end_run(&mut is_open);
+    }
+}
