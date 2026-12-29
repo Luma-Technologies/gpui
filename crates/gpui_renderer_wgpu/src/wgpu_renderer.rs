@@ -3517,6 +3517,56 @@ mod tests {
         validate_wgsl(WEBGL_SHADERS, naga::valid::Capabilities::empty());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stroke_coverage_is_premultiplied_once_on_transparent_surfaces() -> anyhow::Result<()> {
+        use gpui::{point, px, size};
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        if !renderer.draws_stroke_segments() {
+            return Ok(());
+        }
+        let mut path = gpui::PathBuilder::stroke(px(6.));
+        path.move_to(point(px(4.), px(8.25)));
+        path.line_to(point(px(28.), px(8.25)));
+        let mut scene = Scene::default();
+        scene.insert_primitive(PaintedPath::with_stroke_segments(
+            path.build()?,
+            1.,
+            ContentMask {
+                bounds: Bounds::new(Point::default(), size(px(32.), px(16.))),
+            },
+            gpui::red().opacity(0.5).into(),
+        ));
+        scene.finish();
+        let size = device_size(32, 16);
+        renderer.ensure_render_target(size)?;
+        let view = renderer.render_target.as_ref().unwrap().view.clone();
+        renderer
+            .core
+            .render_frame(&scene, &view, size, wgpu::Color::TRANSPARENT, None)?;
+        let expected = renderer.read_image()?;
+        renderer.core.rebuild_pipelines(
+            renderer.core.target_format,
+            wgpu::CompositeAlphaMode::PreMultiplied,
+        );
+        renderer
+            .core
+            .render_frame(&scene, &view, size, wgpu::Color::TRANSPARENT, None)?;
+        let actual = renderer.read_image()?;
+        // Include both the solid middle and partially covered edge pixels.
+        assert!(expected.pixels().iter().any(|p| (1..120).contains(&p[3])));
+        assert!(
+            expected
+                .pixels()
+                .iter()
+                .any(|p| (127..=128).contains(&p[3]))
+        );
+        for (a, b) in actual.as_bytes().iter().zip(expected.as_bytes()) {
+            assert!(a.abs_diff(*b) <= 1, "{a} vs {b}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn stroke_shader_is_valid_wgsl() {
         validate_wgsl(strokes::SHADERS, naga::valid::Capabilities::empty());

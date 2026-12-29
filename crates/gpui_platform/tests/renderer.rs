@@ -606,6 +606,108 @@ fn coverage_bounds(overlap: Overlap) -> (f32, f32) {
     }
 }
 
+/// Exercise both sides of the narrow-stroke cutoff with fractional turns.
+#[test]
+fn fractional_stroke_edges_follow_supersampled_coverage() -> Result<()> {
+    use gpui::private::rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut rng = StdRng::seed_from_u64(0xaab0a4d);
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 256., gpui::white()));
+        let mut rows = Vec::new();
+        for row in 0..16 {
+            let width = [0.45, 1.49, 1.51, 4.8][row % 4];
+            let alpha = if row % 8 < 4 { 1. } else { 0.6 };
+            let y = 8. + row as f32 * 16.;
+            let mut jitter = || rng.random_range(-2.5..2.5);
+            let points = [
+                (6. + jitter(), y + jitter()),
+                (28. + jitter(), y + jitter()),
+                (56. + jitter(), y + jitter()),
+            ];
+            scene.insert_primitive(round_stroke(width, &points, gpui::black().opacity(alpha))?);
+            rows.push((segments_through(&points), width, alpha));
+        }
+        scene.finish();
+        if STROKES.get() == Strokes::Segments {
+            assert_eq!(scene.strokes.len(), rows.len());
+        }
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 256))?;
+        let (peak, mean) = coverage_bounds(Overlap::None);
+        for (row, (segments, width, alpha)) in rows.iter().enumerate() {
+            let mut total = 0.;
+            let mut edges = 0;
+            for y in row * 16..(row + 1) * 16 {
+                for x in 0..64 {
+                    let expected = stroke_share(segments, width / 2., x, y);
+                    let actual = (1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.) / alpha;
+                    let error = (expected - actual).abs();
+                    assert!(
+                        error <= peak,
+                        "{x}, {y} covered {actual}, expected {expected} for {segments:?}"
+                    );
+                    if expected > 0. && expected < 1. {
+                        edges += 1;
+                        total += error;
+                    }
+                }
+            }
+            assert!(
+                // Measure mean error in the displayed channel, including opacity.
+                alpha * total / (edges as f32) < mean,
+                "row {row}, error {total} across {edges} edges"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn clipped_gradient_strokes_fade_with_their_composite() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 80., 40., gpui::white()));
+        scene.push_composite(0.5, BlendMode::Normal);
+        let mut path = PathBuilder::stroke(px(8.));
+        path.move_to(point(px(8.), px(16.)));
+        path.line_to(point(px(72.), px(16.)));
+        let mask = ContentMask {
+            bounds: Bounds::new(point(px(15.6), px(0.)), gpui::size(px(48.), px(40.))),
+        };
+        let color = linear_gradient(
+            90.,
+            linear_color_stop(gpui::red().opacity(0.5), 0.),
+            linear_color_stop(gpui::blue().opacity(0.5), 1.),
+        );
+        scene.insert_primitive(painted(path.build()?, 1., mask, color.into()));
+        scene.pop_composite();
+        scene.insert_primitive(solid_quad(68., 10., 8., 8., gpui::rgb(0x00ff00).into()));
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(80, 40))?;
+        assert_pixel(&image, 15, 16, WHITE);
+        assert_pixel(&image, 64, 16, WHITE);
+        assert_pixel(&image, 72, 14, GREEN);
+        // The clip must not change where the gradient starts or ends.
+        for x in [16, 39, 63] {
+            let blue = (x as f32 + 0.5 - 8.) / 64.;
+            assert_pixel(
+                &image,
+                x,
+                16,
+                [
+                    (255. - 63.75 * blue).round() as u8,
+                    191,
+                    (191.25 + 63.75 * blue).round() as u8,
+                    255,
+                ],
+            );
+        }
+        Ok(())
+    })
+}
+
 /// Where parts of a line cross, turn or lie side by side, and along curves, pixels used to be up to
 /// 40% too dark or light.
 #[test]
