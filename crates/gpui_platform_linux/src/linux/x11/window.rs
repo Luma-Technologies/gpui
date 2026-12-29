@@ -2165,6 +2165,15 @@ impl PlatformWindow for X11Window {
         client.update_ime_position(bounds);
     }
 
+    fn draws_stroke_segments(&self) -> bool {
+        self.0
+            .state
+            .borrow()
+            .renderer
+            .as_ref()
+            .is_some_and(WgpuRenderer::draws_stroke_segments)
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.0.state.borrow().renderer.as_ref()?.gpu_specs()
     }

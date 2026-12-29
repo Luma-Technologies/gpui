@@ -1,3 +1,5 @@
+mod strokes;
+
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -73,7 +75,15 @@ struct GlobalParams {
     quad_base: u32,
 }
 
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+// The four-step gaps in Scene::write_stroke_points allow for rounding
+// on both D24 and D32F attachments. Other backends keep their depth format.
+fn depth_format(adapter: &wgpu::AdapterInfo) -> wgpu::TextureFormat {
+    if cfg!(target_os = "linux") && adapter.backend == wgpu::Backend::Vulkan {
+        wgpu::TextureFormat::Depth24PlusStencil8
+    } else {
+        wgpu::TextureFormat::Depth32Float
+    }
+}
 
 /// The buffer for what the shaders of one render pass share.
 struct PassGlobals {
@@ -149,6 +159,7 @@ pub struct WgpuSurfaceConfig {
 }
 
 struct WgpuPipelines {
+    strokes: Option<strokes::Pipelines>,
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
@@ -191,6 +202,7 @@ struct InstanceAllocation {
 }
 
 struct InstanceBindings {
+    strokes: Option<strokes::Bindings>,
     quads: InstanceBinding,
     shadows: InstanceBinding,
     path_tiles: PathTileBinding,
@@ -883,6 +895,7 @@ impl WgpuRendererCore {
         alpha_mode: wgpu::CompositeAlphaMode,
         dual_source_blending: bool,
         uses_texture_instance_data: bool,
+        depth_format: wgpu::TextureFormat,
     ) -> WgpuPipelines {
         // Diagnostic guard: verify the device actually has
         // DUAL_SOURCE_BLENDING. We have a crash report (ZED-5G1) where a
@@ -906,7 +919,9 @@ impl WgpuRendererCore {
         }
         let dual_source_blending = dual_source_blending && device_has_feature;
 
-        let (shader_source, subpixel_shader_source) = if uses_texture_instance_data {
+        let (shader_source, subpixel_shader_source) = if depth_format.has_stencil_aspect() {
+            (strokes::SHADERS, SUBPIXEL_STORAGE_BUFFER_SHADERS)
+        } else if uses_texture_instance_data {
             (WEBGL_SHADERS, SUBPIXEL_WEBGL_SHADERS)
         } else {
             (STORAGE_BUFFER_SHADERS, SUBPIXEL_STORAGE_BUFFER_SHADERS)
@@ -981,7 +996,7 @@ impl WgpuRendererCore {
                     conservative: false,
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
+                    format: depth_format,
                     depth_write_enabled: Some(depth_write_enabled),
                     depth_compare: Some(wgpu::CompareFunction::Greater),
                     stencil: wgpu::StencilState::default(),
@@ -1143,7 +1158,7 @@ impl WgpuRendererCore {
             &layouts.surfaces,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target)],
+            &[Some(color_target.clone())],
             false,
             &shader_module,
         );
@@ -1186,6 +1201,9 @@ impl WgpuRendererCore {
         ];
 
         WgpuPipelines {
+            strokes: depth_format
+                .has_stencil_aspect()
+                .then(|| strokes::Pipelines::new(device, layouts, &shader_module, &color_target)),
             quads,
             opaque_quads,
             shadows,
@@ -1294,8 +1312,13 @@ impl WgpuRenderer {
         self.core().is_some_and(|core| core.dual_source_blending)
     }
 
-    /// Returns `None` once GPU resources have been released by `destroy` or a pending
-    /// device recovery.
+    /// Whether this renderer can consume center-line stroke batches.
+    pub fn draws_stroke_segments(&self) -> bool {
+        self.core()
+            .is_some_and(|core| core.resources.pipelines.strokes.is_some())
+    }
+
+    /// Returns `None` once GPU resources have been released.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         let adapter_info = &self.core()?.adapter_info;
         Some(GpuSpecs {
@@ -1450,6 +1473,7 @@ impl WgpuRendererCore {
         let device = Arc::clone(&context.device);
         let queue = Arc::clone(&context.queue);
         let rendering_params = RenderingParameters::new();
+        let adapter_info = context.adapter.get_info();
         let uses_texture_instance_data = context.uses_texture_instance_data();
         let dual_source_blending = context.supports_dual_source_blending();
         let bind_group_layouts =
@@ -1462,6 +1486,7 @@ impl WgpuRendererCore {
                 alpha_mode,
                 dual_source_blending,
                 uses_texture_instance_data,
+                depth_format(&adapter_info),
             )
         };
         let pipelines = create_pipelines(target_format);
@@ -1524,7 +1549,7 @@ impl WgpuRendererCore {
             is_bgr: false,
             dual_source_blending,
             transient_attachments: context.supports_transient_attachments(),
-            adapter_info: context.adapter.get_info(),
+            adapter_info,
             depth_texture: None,
             composite_targets: CompositeTargets::default(),
             target_format,
@@ -1553,6 +1578,7 @@ impl WgpuRendererCore {
                 alpha_mode,
                 self.dual_source_blending,
                 self.uses_texture_instance_data,
+                depth_format(&self.adapter_info),
             )
         };
         let pipelines = create_pipelines(surface_format);
@@ -1765,7 +1791,12 @@ impl WgpuRendererCore {
                             load: wgpu::LoadOp::Clear(0.0),
                             store: wgpu::StoreOp::Discard,
                         }),
-                        stencil_ops: None,
+                        stencil_ops: self.resources.pipelines.strokes.is_some().then_some(
+                            wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(0),
+                                store: wgpu::StoreOp::Discard,
+                            },
+                        ),
                     }),
                     ..Default::default()
                 });
@@ -1786,12 +1817,20 @@ impl WgpuRendererCore {
                 &mut pass,
             );
 
+            let mut stroke_groups = instance_bindings
+                .strokes
+                .iter()
+                .flat_map(|bindings| &bindings.groups)
+                .peekable();
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
             for batch in scene.batches() {
-                // Quad shaders assign each quad its own depth.
+                // Quad and stroke shaders assign their own depths.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
-                let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                let (minimum_depth, maximum_depth) = if matches!(
+                    &batch,
+                    PrimitiveBatch::Quads(_) | PrimitiveBatch::Strokes(_)
+                ) {
                     (0.0, 1.0)
                 } else {
                     let depth = quad_depth(quad_cursor, depth_scale);
@@ -1822,9 +1861,21 @@ impl WgpuRendererCore {
                         instance_range(range),
                         &mut pass,
                     ),
-                    // Only for renderers whose windows say that they draw them: see
-                    // `PlatformWindow::draws_stroke_segments`.
-                    PrimitiveBatch::Strokes(_) => {}
+                    PrimitiveBatch::Strokes(range) => {
+                        let strokes = pipelines
+                            .strokes
+                            .as_ref()
+                            .context("missing stroke pipelines")?;
+                        let bindings = instance_bindings
+                            .strokes
+                            .as_ref()
+                            .context("missing stroke data")?;
+                        while let Some(group) =
+                            stroke_groups.next_if(|group| group.strokes.start < range.end)
+                        {
+                            strokes.draw(&mut pass, bindings, group, size);
+                        }
+                    }
                     PrimitiveBatch::Paths(range) => {
                         let tiles_start = path_tile_cursor;
                         let paths = &scene.paths[range];
@@ -2021,7 +2072,7 @@ impl WgpuRendererCore {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
+                format: depth_format(&self.adapter_info),
                 usage,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
@@ -2045,6 +2096,7 @@ impl WgpuRendererCore {
             })
             .collect::<Vec<_>>();
         Ok(InstanceBindings {
+            strokes: self.write_strokes(scene, instance_offset)?,
             quads: self.write_instance_binding(
                 "quads_bind_group",
                 instance_offset,
@@ -3214,6 +3266,10 @@ impl WgpuHeadlessRenderer {
 
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
+    fn draws_stroke_segments(&self) -> bool {
+        self.core.resources.pipelines.strokes.is_some()
+    }
+
     fn render_scene_to_image(
         &mut self,
         scene: &Scene,
@@ -3457,6 +3513,26 @@ mod tests {
     fn webgl_shader_is_valid_wgsl_without_storage_buffers() {
         assert!(!WEBGL_SHADERS.contains("var<storage"));
         validate_wgsl(WEBGL_SHADERS, naga::valid::Capabilities::empty());
+    }
+
+    #[test]
+    fn stroke_shader_is_valid_wgsl() {
+        validate_wgsl(strokes::SHADERS, naga::valid::Capabilities::empty());
+        let module = naga::front::wgsl::parse_str(strokes::SHADERS).unwrap();
+        for (name, size) in [
+            ("points", size_of::<gpui::StrokePoint>()),
+            ("paints", size_of::<gpui::StrokePaint>()),
+        ] {
+            let (_, global) = module
+                .global_variables
+                .iter()
+                .find(|(_, global)| global.name.as_deref() == Some(name))
+                .unwrap();
+            let naga::TypeInner::Array { stride, .. } = module.types[global.ty].inner else {
+                panic!("{name} should be a storage array");
+            };
+            assert_eq!(stride as usize, size, "{name}");
+        }
     }
 
     #[test]
