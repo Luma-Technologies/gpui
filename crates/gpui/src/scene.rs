@@ -821,7 +821,14 @@ impl Scene {
                         },
                 });
                 let first = point_count;
+                // Match STROKE_WIDEST_EXACT_CAP in Metal. Check actual joins
+                // because a miter can turn into a bevel at its limit.
+                let mut wide_uncut = radius >= 2.5;
                 for point in mesh.points() {
+                    wide_uncut &= !matches!(
+                        point.kind & StrokePoint::END_MASK,
+                        StrokePoint::END_JOIN_BEVEL | StrokePoint::END_JOIN_MITER_CLIP
+                    );
                     write(StrokePoint {
                         position: point.position + offset,
                         stroke: paint,
@@ -853,6 +860,7 @@ impl Scene {
                 });
                 if !joins_group {
                     groups.push(StrokeGroup {
+                        wide_uncut: true,
                         strokes: index..index,
                         points: first..first,
                         joints: first_joint..first_joint,
@@ -867,6 +875,7 @@ impl Scene {
                 let Some(group) = groups.last_mut() else {
                     continue;
                 };
+                group.wide_uncut &= wide_uncut;
                 group.strokes.end = index + 1;
                 group.points.end = point_count;
                 group.joints.end = joints.len();
@@ -1851,6 +1860,9 @@ pub struct StrokeGroup {
     /// back to zero in every pixel of them in which a stroke wrote one: nothing that is drawn
     /// later is below the strokes that did. Empty for most groups.
     pub resets: Range<usize>,
+    /// Every stroke has a radius of at least 2.5 device pixels and none
+    /// of its joins are beveled or clipped.
+    pub wide_uncut: bool,
     /// What to draw for them.
     pub kind: StrokeGroupKind,
     /// What the strokes are clipped to.
@@ -2206,6 +2218,59 @@ mod tests {
                     point(0.6, if i % 2 == 0 { 0.8 } else { -0.8 })
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_stroke_coverage_is_selected_per_group() -> anyhow::Result<()> {
+        use crate::{LineJoin, PathBuilder, PathStyle, StrokeOptions, black, px};
+        for (width, join) in [
+            (4.99, LineJoin::Round),
+            (8., LineJoin::Bevel),
+            (8., LineJoin::MiterClip),
+            (8., LineJoin::Miter),
+        ] {
+            let mut scene = Scene::default();
+            scene.push_layer();
+            // The first pair share a group. The last stroke crosses the first,
+            // so it must get its own group, unaffected by the second stroke.
+            for (x, width, join) in [
+                (8., 6., LineJoin::Round),
+                (80., width, join),
+                (8., 5., LineJoin::Round),
+            ] {
+                let mut path =
+                    PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                        line_width: width,
+                        line_join: join,
+                        miter_limit: 1.1,
+                        ..Default::default()
+                    }));
+                path.move_to(point(px(x), px(40.)));
+                path.line_to(point(px(x + 15.), px(10.)));
+                path.line_to(point(px(x + 30.), px(40.)));
+                scene.insert_primitive(PaintedPath::with_stroke_segments(
+                    path.build()?,
+                    1.,
+                    ContentMask {
+                        bounds: Bounds::new(Point::default(), size(px(128.), px(64.))),
+                    },
+                    black().opacity(0.5).into(),
+                ));
+            }
+            scene.pop_layer();
+            scene.finish();
+            let groups = scene.stroke_points(
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            assert_eq!(groups.len(), 2, "{join:?}");
+            assert_eq!(groups[0].strokes, 0..2);
+            assert!(!groups[0].wide_uncut, "{join:?}");
+            assert!(groups[1].wide_uncut, "{join:?}");
         }
         Ok(())
     }

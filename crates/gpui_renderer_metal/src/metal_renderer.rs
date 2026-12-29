@@ -6,7 +6,7 @@ use gpui::BgraImage;
 use gpui::{
     AtlasTextureId, BlendMode, Bounds, CompositeTargets, ContentMask, DevicePixels, PaintComposite,
     PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, StrokeGroup,
-    StrokeGroupKind, StrokePoint, quad_depth, quad_depth_scale, size,
+    StrokeGroupKind, quad_depth, quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -143,6 +143,7 @@ pub struct MetalRenderer {
     stroke_edges_pipeline_states: StrokePipelineStates,
     stroke_alone_edges_pipeline_states: StrokePipelineStates,
     stroke_wide_edges_pipeline_states: StrokePipelineStates,
+    stroke_wide_opaque_pipeline_states: StrokePipelineStates,
     /// Sets depths back: see [`StrokeGroup::resets`].
     stroke_resets_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// The corners of the middles of [`STROKE_SEGMENTS_PER_DRAW`] segments as two triangles each,
@@ -401,6 +402,12 @@ impl MetalRenderer {
             "stroke_wide_edge_fragment",
             Some(Blending::STRAIGHT_ALPHA),
         )?;
+        let stroke_wide_opaque_pipeline_states = build_stroke_pipeline_states(
+            "wide_opaque_edges",
+            "",
+            "stroke_wide_opaque_edge_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
         let stroke_edges_pipeline_states = build_stroke_pipeline_states(
             "edges",
             "",
@@ -593,6 +600,7 @@ impl MetalRenderer {
             stroke_edges_pipeline_states,
             stroke_alone_edges_pipeline_states,
             stroke_wide_edges_pipeline_states,
+            stroke_wide_opaque_pipeline_states,
             stroke_resets_pipeline_state,
             stroke_middle_indices,
             stroke_edge_indices,
@@ -1018,17 +1026,22 @@ impl MetalRenderer {
         };
         let mut command_encoder = start_pass(self, Some(clear_alpha), 0)?;
 
-        // Keep the number of color loads bounded on still larger drawings.
+        // Smaller passes help with wide translucent strokes. Count their
+        // pieces twice, keeping the same 32-pass ceiling on large drawings.
+        let weight = |group: &StrokeGroup| {
+            let pieces = group.points.len() + group.joints.len();
+            if group.wide_uncut && group.kind == StrokeGroupKind::Translucent {
+                2 * pieces
+            } else {
+                pieces
+            }
+        };
         let pieces = instance_bindings
             .stroke_groups
-            .last()
-            .map_or(0, |g| g.points.end + g.joints.end);
-        let limit = if instance_bindings.wide_uncut {
-            12 * 1024
-        } else {
-            24 * 1024
-        };
-        let pieces_per_pass = pieces.div_ceil(32).max(limit);
+            .iter()
+            .map(weight)
+            .sum::<usize>();
+        let pieces_per_pass = pieces.div_ceil(32).max(24 * 1024);
         let mut stroke_pieces = 0;
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
@@ -1090,7 +1103,7 @@ impl MetalRenderer {
                             command_encoder = start_pass(self, None, quad_cursor)?;
                             stroke_pieces = 0;
                         }
-                        stroke_pieces += group.points.len() + group.joints.len();
+                        stroke_pieces += weight(group);
                         self.draw_strokes(
                             group,
                             instance_bindings,
@@ -1422,7 +1435,11 @@ impl MetalRenderer {
                     middles,
                 )),
                 Some((
-                    &self.stroke_edges_pipeline_states,
+                    if group.wide_uncut {
+                        &self.stroke_wide_opaque_pipeline_states
+                    } else {
+                        &self.stroke_edges_pipeline_states
+                    },
                     test,
                     StrokePart::Edges,
                     edges,
@@ -1443,7 +1460,7 @@ impl MetalRenderer {
                     edges,
                 )),
                 Some((
-                    if instance_bindings.wide_uncut {
+                    if group.wide_uncut {
                         &self.stroke_wide_edges_pipeline_states
                     } else {
                         &self.stroke_alone_edges_pipeline_states
@@ -2174,7 +2191,6 @@ struct InstanceBindings {
     stroke_joints: InstanceBinding,
     stroke_resets: InstanceBinding,
     stroke_groups: Vec<StrokeGroup>,
-    wide_uncut: bool,
     shadows: InstanceBinding,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
@@ -2196,16 +2212,10 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
     let mut stroke_paints = Vec::with_capacity(scene.strokes.len());
     let mut stroke_joints = Vec::new();
     let mut stroke_resets = Vec::new();
-    // Use the actual joins. A miter can turn into a bevel at its limit.
-    let mut clipped = false;
     let stroke_groups = scene.write_stroke_points(
         &mut stroke_paints,
         0,
         |point| {
-            clipped |= matches!(
-                point.kind & StrokePoint::END_MASK,
-                StrokePoint::END_JOIN_BEVEL | StrokePoint::END_JOIN_MITER_CLIP
-            );
             slots
                 .next()
                 .expect("reserved all stroke points")
@@ -2221,9 +2231,6 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         stroke_joints: writer.write(&stroke_joints)?,
         stroke_resets: writer.write(&stroke_resets)?,
         stroke_groups,
-        // Matches STROKE_WIDEST_EXACT_CAP in shaders.metal. A mixed scene
-        // uses the general shader, with the same groups and draw order.
-        wide_uncut: !clipped && stroke_paints.iter().all(|paint| paint.radius >= 2.5),
         quads: writer.write(&scene.quads)?,
         path_tiles: writer.write(&path_tiles)?,
         path_curves: writer.write(&path_curves)?,

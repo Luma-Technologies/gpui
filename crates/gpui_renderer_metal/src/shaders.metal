@@ -3124,13 +3124,20 @@ fragment float4 stroke_alone_edge_fragment(
   return stroke_edge_color(edge, points, paints, true, false);
 }
 
-// Translucent strokes with no clipped corners and no caps small enough to
+// Wide strokes with no clipped corners and no caps small enough to
 // integrate as half discs. The other coverage calculations are identical.
 fragment float4 stroke_wide_edge_fragment(
     StrokeVertex edge [[stage_in]],
     constant StrokePoint *points [[buffer(StrokeInputIndex_Points)]],
     constant StrokePaint *paints [[buffer(StrokeInputIndex_Paints)]]) {
   return stroke_edge_color(edge, points, paints, true, true);
+}
+
+fragment float4 stroke_wide_opaque_edge_fragment(
+    StrokeVertex edge [[stage_in]],
+    constant StrokePoint *points [[buffer(StrokeInputIndex_Points)]],
+    constant StrokePaint *paints [[buffer(StrokeInputIndex_Paints)]]) {
+  return stroke_edge_color(edge, points, paints, false, true);
 }
 
 struct SurfaceVertexOutput {
