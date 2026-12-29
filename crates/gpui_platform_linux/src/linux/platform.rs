@@ -998,13 +998,22 @@ impl Platform for LinuxPlatform {
         self.with_common(|common| {
             common
                 .system_notifications
-                .show(common.app_name.as_deref(), notification)
+                // GAIA PATCH: notification I/O uses the background executor.
+                .show(
+                    &common.background_executor,
+                    common.app_name.as_deref(),
+                    notification,
+                )
         });
     }
 
     fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
-        self.with_common(|common| common.system_notifications.dismiss(tag));
-        Task::ready(())
+        // GAIA PATCH: wait for the desktop's CloseNotification call.
+        self.with_common(|common| {
+            common
+                .system_notifications
+                .dismiss(&common.background_executor, tag)
+        })
     }
 
     fn on_system_notification_response(
