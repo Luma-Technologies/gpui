@@ -2454,17 +2454,22 @@ float stroke_inside(float2 first, float first_inside, float2 second, float secon
     return stroke_edge(least, normal);
   }
   if (abs(first.x * second.y - first.y * second.x) < 1.0 / 64.0) {
-    // Lines that are next to each other. Where the third one crosses them in the pixel, it
-    // takes the place of the second.
     if (is_through.z && abs(first.x * third.y - first.y * third.x) >= 1.0 / 64.0) {
-      return stroke_within(first, first_inside, third, third_inside, second, second_inside);
+      // Use the crossing pair for the apex and share one copy of stroke_within.
+      float2 prior = second;
+      float prior_inside = second_inside;
+      second = third;
+      second_inside = third_inside;
+      third = prior;
+      third_inside = prior_inside;
+    } else {
+      // Otherwise, what the one that leaves the least does, or what is between the two where
+      // their insides face each other, as the edges of a stroke that turns right back do.
+      float2 edges = float2(stroke_edge(first_inside, first), stroke_edge(second_inside, second));
+      float both = dot(first, second) < 0.0 ? max(edges.x + edges.y - 1.0, 0.0)
+                                            : min(edges.x, edges.y);
+      return min(both, stroke_edge(third_inside, third));
     }
-    // Otherwise, what the one that leaves the least does, or what is between the two where
-    // their insides face each other, as the edges of a stroke that turns right back do.
-    float2 edges = float2(stroke_edge(first_inside, first), stroke_edge(second_inside, second));
-    float both = dot(first, second) < 0.0 ? max(edges.x + edges.y - 1.0, 0.0)
-                                          : min(edges.x, edges.y);
-    return min(both, stroke_edge(third_inside, third));
   }
   return stroke_within(first, first_inside, second, second_inside, third, third_inside);
 }
@@ -2904,7 +2909,7 @@ float stroke_ended(StrokePiece piece, StrokeEnd end, float straight, bool is_alo
 // it crosses itself, and where it turns so tightly that it meets itself again. Each of them
 // then covers its share of what the others left.
 float4 stroke_edge_color(StrokeVertex edge, constant StrokePoint *points,
-                         constant StrokePaint *paints, bool is_alone) {
+                         constant StrokePaint *paints, bool is_alone, bool wide_uncut) {
   uint stroke_id = points[edge.index].stroke;
   StrokeInput input = stroke_piece(edge.index, points, paints[stroke_id].miter_limit, !is_alone);
   input.position = edge.position;
@@ -2937,8 +2942,9 @@ float4 stroke_edge_color(StrokeVertex edge, constant StrokePoint *points,
                            (input.ends & STROKE_ENDS_COVERED_END) != 0u);
   bool2 is_turn = is_joint && !is_covered &&
                   (!owned.is_past || (is_alone && is_corner && turns.zw < STROKE_SLIGHT_TURN));
-  float2 limits = stroke_limits(input.ends, piece.radius, paints[stroke_id].miter_limit,
-                                turns.zw);
+  float2 limits = wide_uncut ? float2(STROKE_UNCUT)
+                             : stroke_limits(input.ends, piece.radius, paints[stroke_id].miter_limit,
+                                             turns.zw);
   bool2 has_limit = limits < STROKE_UNCUT;
   bool2 is_near = is_turn && cuts < STROKE_PIXEL_REACH;
   bool2 is_cut_off = is_turn && has_limit && to_ends < STROKE_PIXEL_REACH;
@@ -2950,7 +2956,7 @@ float4 stroke_edge_color(StrokeVertex edge, constant StrokePoint *points,
   // cap there.
   bool2 is_reversed = is_tight && !is_covered && abs(input.bends) > 0.5 * STROKE_BEND_BACK;
   bool2 is_cap = (!is_joint || is_reversed) && is_round && to_ends < STROKE_PIXEL_REACH &&
-                 piece.radius < STROKE_WIDEST_EXACT_CAP;
+                 !wide_uncut && piece.radius < STROKE_WIDEST_EXACT_CAP;
   bool2 is_wide = (is_near || is_cut_off) && !is_cap &&
                   (cosines < STROKE_SLIGHT_TURN || (has_limit && tips > 0.05));
   bool2 is_slight = is_near && !is_wide && !is_cap;
@@ -3105,7 +3111,7 @@ fragment float4 stroke_edge_fragment(
     StrokeVertex edge [[stage_in]],
     constant StrokePoint *points [[buffer(StrokeInputIndex_Points)]],
     constant StrokePaint *paints [[buffer(StrokeInputIndex_Paints)]]) {
-  return stroke_edge_color(edge, points, paints, false);
+  return stroke_edge_color(edge, points, paints, false, false);
 }
 
 // The same, for strokes that show what is below them: see `StrokeGroupKind::Translucent`. The
@@ -3115,7 +3121,16 @@ fragment float4 stroke_alone_edge_fragment(
     StrokeVertex edge [[stage_in]],
     constant StrokePoint *points [[buffer(StrokeInputIndex_Points)]],
     constant StrokePaint *paints [[buffer(StrokeInputIndex_Paints)]]) {
-  return stroke_edge_color(edge, points, paints, true);
+  return stroke_edge_color(edge, points, paints, true, false);
+}
+
+// Translucent strokes with no clipped corners and no caps small enough to
+// integrate as half discs. The other coverage calculations are identical.
+fragment float4 stroke_wide_edge_fragment(
+    StrokeVertex edge [[stage_in]],
+    constant StrokePoint *points [[buffer(StrokeInputIndex_Points)]],
+    constant StrokePaint *paints [[buffer(StrokeInputIndex_Paints)]]) {
+  return stroke_edge_color(edge, points, paints, true, true);
 }
 
 struct SurfaceVertexOutput {

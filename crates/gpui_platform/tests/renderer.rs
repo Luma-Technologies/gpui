@@ -1788,6 +1788,62 @@ fn strokes_start_over_after_one_that_is_out_of_sight() -> Result<()> {
     })
 }
 
+/// A narrow cap or a bevel elsewhere in the scene selects the general
+/// edge shader. Both shaders must cover the same pixels on the wide lines.
+#[test]
+fn wide_strokes_keep_their_coverage_in_mixed_scenes() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut images = Vec::new();
+        for extra in [None, Some(LineJoin::Round), Some(LineJoin::Bevel)] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 96., 96., gpui::white()));
+            let red = gpui::red().opacity(0.75);
+            let blue = gpui::blue().opacity(0.5);
+            scene.insert_primitive(round_stroke(
+                5.,
+                &[(8.4, 8.1), (48.1, 45.7), (16.2, 21.8), (84.4, 8.5)],
+                red,
+            )?);
+            scene.insert_primitive(stroke_through(
+                PathBuilder::stroke(px(12.)),
+                &[(8.4, 40.5), (44.2, 14.3), (86.8, 42.5)],
+                blue,
+            )?);
+            if let Some(join) = extra {
+                let path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: if join == LineJoin::Round { 2. } else { 16. },
+                    line_cap: LineCap::Round,
+                    line_join: join,
+                    ..Default::default()
+                }));
+                scene.insert_primitive(stroke_through(
+                    path,
+                    &[(12., 86.), (48., 66.), (84., 86.)],
+                    red,
+                )?);
+            }
+            scene.finish();
+            images.push(renderer.render_scene_to_image(&scene, device_size(96, 96))?);
+        }
+        for image in &images[1..] {
+            for y in 0..54 {
+                for x in 0..96 {
+                    assert_eq!(
+                        rgba_pixel(image, x, y),
+                        rgba_pixel(&images[0], x, y),
+                        "({x}, {y})"
+                    );
+                }
+            }
+        }
+        // A bevel cuts off the tip above the two outer edge endpoints.
+        assert_pixel(&images[2], 48, 58, WHITE);
+        assert_ne!(rgba_pixel(&images[2], 48, 60), WHITE);
+        Ok(())
+    })
+}
+
 /// A large stroke can end a render pass. The next stroke must still see the
 /// colors below it and stay behind an opaque rectangle painted above it.
 #[test]

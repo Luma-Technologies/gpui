@@ -6,7 +6,7 @@ use gpui::BgraImage;
 use gpui::{
     AtlasTextureId, BlendMode, Bounds, CompositeTargets, ContentMask, DevicePixels, PaintComposite,
     PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, StrokeGroup,
-    StrokeGroupKind, quad_depth, quad_depth_scale, size,
+    StrokeGroupKind, StrokePoint, quad_depth, quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -142,6 +142,7 @@ pub struct MetalRenderer {
     stroke_edge_depths_pipeline_states: StrokePipelineStates,
     stroke_edges_pipeline_states: StrokePipelineStates,
     stroke_alone_edges_pipeline_states: StrokePipelineStates,
+    stroke_wide_edges_pipeline_states: StrokePipelineStates,
     /// Sets depths back: see [`StrokeGroup::resets`].
     stroke_resets_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// The corners of the middles of [`STROKE_SEGMENTS_PER_DRAW`] segments as two triangles each,
@@ -394,6 +395,12 @@ impl MetalRenderer {
             "stroke_alone_edge_fragment",
             Some(Blending::STRAIGHT_ALPHA),
         )?;
+        let stroke_wide_edges_pipeline_states = build_stroke_pipeline_states(
+            "wide_edges",
+            "",
+            "stroke_wide_edge_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
         let stroke_edges_pipeline_states = build_stroke_pipeline_states(
             "edges",
             "",
@@ -585,6 +592,7 @@ impl MetalRenderer {
             stroke_edge_depths_pipeline_states,
             stroke_edges_pipeline_states,
             stroke_alone_edges_pipeline_states,
+            stroke_wide_edges_pipeline_states,
             stroke_resets_pipeline_state,
             stroke_middle_indices,
             stroke_edge_indices,
@@ -988,7 +996,7 @@ impl MetalRenderer {
                 )
             })?;
         let depth_scale = quad_depth_scale(scene.quads.len());
-        let start_pass = |clear_alpha| {
+        let start_pass = |renderer: &Self, clear_alpha, quad_cursor: u32| {
             let encoder = new_command_encoder_for_texture(
                 &frame.command_buffer,
                 texture,
@@ -998,12 +1006,29 @@ impl MetalRenderer {
                 clear_alpha,
             )?;
             encoder.setStencilReferenceValue(STROKE_DEPTH_MARK);
+            // A fresh depth attachment needs the opaque prepass for quads still
+            // above us. Replaying earlier quads would cover finished strokes.
+            renderer.draw_opaque_quads(
+                quad_cursor as usize..scene.quads.len(),
+                instance_bindings,
+                &encoder,
+            );
+            encoder.setDepthStencilState(Some(&renderer.depth_test_state));
             Ok::<_, anyhow::Error>(encoder)
         };
-        let mut command_encoder = start_pass(Some(clear_alpha))?;
-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
-        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+        let mut command_encoder = start_pass(self, Some(clear_alpha), 0)?;
 
+        // Keep the number of color loads bounded on still larger drawings.
+        let pieces = instance_bindings
+            .stroke_groups
+            .last()
+            .map_or(0, |g| g.points.end + g.joints.end);
+        let limit = if instance_bindings.wide_uncut {
+            12 * 1024
+        } else {
+            24 * 1024
+        };
+        let pieces_per_pass = pieces.div_ceil(32).max(limit);
         let mut stroke_pieces = 0;
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
@@ -1060,16 +1085,9 @@ impl MetalRenderer {
                         // Large stroke meshes can exhaust the space an Apple GPU has for
                         // binned triangles on its first frame. Bound the work in each pass,
                         // keeping all depth and stencil operations of a group together.
-                        // After the last quad, later groups only need the previous color.
-                        // Until then the opaque prepass can still hide them with depth.
-                        const PIECES_PER_PASS: usize = 24 * 1024;
-                        if self.is_apple_gpu
-                            && quad_cursor as usize == scene.quads.len()
-                            && stroke_pieces >= PIECES_PER_PASS
-                        {
+                        if self.is_apple_gpu && stroke_pieces >= pieces_per_pass {
                             command_encoder.endEncoding();
-                            command_encoder = start_pass(None)?;
-                            command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                            command_encoder = start_pass(self, None, quad_cursor)?;
                             stroke_pieces = 0;
                         }
                         stroke_pieces += group.points.len() + group.joints.len();
@@ -1151,14 +1169,16 @@ impl MetalRenderer {
 
     fn draw_opaque_quads(
         &self,
-        quad_count: usize,
+        quads: Range<usize>,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return;
         }
-        let quad_count_value = quad_count as u32;
+        // The vertex shader walks backward from the last quad, preserving
+        // the original indices and depths even when drawing only a suffix.
+        let quad_count_value = quads.end as u32;
 
         command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
         command_encoder.setDepthStencilState(Some(&self.depth_write_state));
@@ -1179,7 +1199,7 @@ impl MetalRenderer {
                 MTLPrimitiveType::TriangleStrip,
                 0,
                 4,
-                quad_count,
+                quads.len(),
                 0,
             );
         }
@@ -1423,7 +1443,11 @@ impl MetalRenderer {
                     edges,
                 )),
                 Some((
-                    &self.stroke_alone_edges_pipeline_states,
+                    if instance_bindings.wide_uncut {
+                        &self.stroke_wide_edges_pipeline_states
+                    } else {
+                        &self.stroke_alone_edges_pipeline_states
+                    },
                     &self.stroke_edges_state,
                     StrokePart::Sides,
                     edges,
@@ -2150,6 +2174,7 @@ struct InstanceBindings {
     stroke_joints: InstanceBinding,
     stroke_resets: InstanceBinding,
     stroke_groups: Vec<StrokeGroup>,
+    wide_uncut: bool,
     shadows: InstanceBinding,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
@@ -2171,10 +2196,16 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
     let mut stroke_paints = Vec::with_capacity(scene.strokes.len());
     let mut stroke_joints = Vec::new();
     let mut stroke_resets = Vec::new();
+    // Use the actual joins. A miter can turn into a bevel at its limit.
+    let mut clipped = false;
     let stroke_groups = scene.write_stroke_points(
         &mut stroke_paints,
         0,
         |point| {
+            clipped |= matches!(
+                point.kind & StrokePoint::END_MASK,
+                StrokePoint::END_JOIN_BEVEL | StrokePoint::END_JOIN_MITER_CLIP
+            );
             slots
                 .next()
                 .expect("reserved all stroke points")
@@ -2190,6 +2221,9 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         stroke_joints: writer.write(&stroke_joints)?,
         stroke_resets: writer.write(&stroke_resets)?,
         stroke_groups,
+        // Matches STROKE_WIDEST_EXACT_CAP in shaders.metal. A mixed scene
+        // uses the general shader, with the same groups and draw order.
+        wide_uncut: !clipped && stroke_paints.iter().all(|paint| paint.radius >= 2.5),
         quads: writer.write(&scene.quads)?,
         path_tiles: writer.write(&path_tiles)?,
         path_curves: writer.write(&path_curves)?,
