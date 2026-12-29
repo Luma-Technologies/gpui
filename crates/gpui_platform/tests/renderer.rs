@@ -2086,6 +2086,71 @@ fn dense_strokes_preserve_color_and_quad_order() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn large_translucent_layers_preserve_colored_overlap_chains() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let draw = |layered: bool| -> Result<Scene> {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 192., 144., gpui::white()));
+            if layered {
+                scene.push_layer();
+            }
+            // Each run is long enough to reorder. Inside a chain the middle
+            // stroke crosses both neighbors, which miss one another.
+            for run in 0..3 {
+                if run == 1 {
+                    scene.insert_primitive(round_stroke(
+                        5.,
+                        &[(6., 20.), (186., 20.)],
+                        gpui::black(),
+                    )?);
+                } else if run == 2 {
+                    let mut fill = PathBuilder::fill();
+                    fill.move_to(point(px(5.), px(12.)));
+                    fill.line_to(point(px(185.), px(12.)));
+                    fill.line_to(point(px(110.), px(110.)));
+                    fill.close();
+                    scene.insert_primitive(painted_path(fill, gpui::black().opacity(0.65))?);
+                }
+                for chain in 0..24 {
+                    let x = 10.25 + (chain % 6) as f32 * 31. + run as f32;
+                    let y = 8.5 + (chain / 6) as f32 * 34.;
+                    let colors = [gpui::red(), gpui::blue(), gpui::green()];
+                    for j in 0..3 {
+                        let color = colors[(j + run) % 3].opacity(0.6);
+                        let x = x + 6. * j as f32;
+                        scene.insert_primitive(round_stroke(9., &[(x, y), (x, y + 21.)], color)?);
+                    }
+                }
+            }
+            if layered {
+                scene.pop_layer();
+            }
+            scene.finish();
+            if STROKES.get() == Strokes::Segments {
+                assert_eq!(scene.strokes.len(), 217);
+                assert_eq!(scene.paths.len(), 1);
+            }
+            Ok(scene)
+        };
+        let size = device_size(192, 144);
+        let separate = renderer.render_scene_to_image(&draw(false)?, size)?;
+        let layered = renderer.render_scene_to_image(&draw(true)?, size)?;
+        for y in 0..144 {
+            for x in 0..192 {
+                let a = rgba_pixel(&separate, x, y);
+                let b = rgba_pixel(&layered, x, y);
+                assert!(
+                    colors_match(a, b),
+                    "({x}, {y}) separate {a:?}, layered {b:?}"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
 /// The strokes of a layer share its place in the drawing order. Where they cross, they are
 /// still drawn one over the other in the order they were painted in, as they are without the
 /// layer: the second one used to be left out there.
