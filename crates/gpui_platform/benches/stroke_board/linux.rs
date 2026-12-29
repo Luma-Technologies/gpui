@@ -71,11 +71,24 @@ struct Board {
     zoom: f32,
     width: f32,
     mixed: bool,
+    quads: bool,
 }
 
 impl Board {
     fn paint(&self, scene: &mut Scene, frame: usize, segments: bool) -> Result<()> {
         scene.clear();
+        if self.quads {
+            for n in 0..COUNT {
+                scene.insert_primitive(overlay(
+                    (n % 80) as f32 * 32.,
+                    (n / 80) as f32 * 25.,
+                    30.,
+                    23.,
+                ));
+            }
+            scene.finish();
+            return Ok(());
+        }
         let zoom = self.zoom * (1. + frame as f32 * 0.001);
         let mask = ContentMask {
             bounds: Bounds::new(Point::default(), size(px(1280.), px(800.))),
@@ -165,6 +178,7 @@ pub(super) fn run() -> Result<()> {
         zoom: zoom.parse()?,
         width: width.parse()?,
         mixed: mixed == "mixed",
+        quads: mixed == "quads",
     };
     let size = size(DevicePixels(2560), DevicePixels(1600));
     let mut scene = Scene::default();
@@ -180,8 +194,19 @@ pub(super) fn run() -> Result<()> {
                 wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
             )
     );
-    let segments = renderer.draws_stroke_segments() && std::env::var_os("BOARD_TILES").is_none();
-    let mut rows = Vec::with_capacity(frames);
+    let segments = std::env::var_os("BOARD_TILES").is_none();
+    ensure!(
+        !segments || renderer.draws_stroke_segments(),
+        "no segment support"
+    );
+    if std::env::var_os("BOARD_TIMESTAMPS_ONLY").is_some() {
+        renderer.timestamps_only();
+    }
+    let pipelined = std::env::var_os("BOARD_PIPELINED").is_some();
+    let mut cpu = Vec::with_capacity(frames);
+    let mut stats = gpui::GpuStats::default();
+    let sequence = Instant::now();
+
     for frame in 0..frames {
         let thread = thread_ns();
         let start = Instant::now();
@@ -190,36 +215,73 @@ pub(super) fn run() -> Result<()> {
         renderer.render_scene(&scene, size)?;
         let wall = start.elapsed().as_nanos();
         let thread = thread_ns() - thread;
-        let stats = renderer.take_gpu_stats()?;
+        if !pipelined {
+            let frame_stats = renderer.take_gpu_stats()?;
+            ensure!(frame_stats.frame_times.len() == 1);
+            stats.frame_times.extend(frame_stats.frame_times);
+            stats
+                .vertex_shader_invocations
+                .extend(frame_stats.vertex_shader_invocations);
+            stats
+                .fragment_shader_invocations
+                .extend(frame_stats.fragment_shader_invocations);
+        }
         let complete = start.elapsed().as_nanos();
         ensure!(scene.len() == COUNT + if board.mixed { 6 } else { 0 });
         let meshes = scene.strokes.len();
-        ensure!(
-            !segments || board.mixed || meshes == COUNT,
-            "only {meshes} meshes"
-        );
-        ensure!(stats.frame_times.len() == 1 && !stats.frame_times[0].is_zero());
-        let gpu = stats.frame_times[0].as_nanos();
-        let vertices = stats
-            .vertex_shader_invocations
-            .first()
-            .copied()
-            .unwrap_or_default();
-        let fragments = stats
-            .fragment_shader_invocations
-            .first()
-            .copied()
-            .unwrap_or_default();
-        ensure!(stats.vertex_shader_invocations.is_empty() || (vertices > 0 && fragments > 0));
-        rows.push(format!("{frame},{construction},{build},{wall},{thread},{gpu},{complete},{vertices},{fragments},{meshes}"));
+        if !segments || board.quads {
+            ensure!(meshes == 0);
+        } else if board.mixed {
+            ensure!(meshes > 0);
+        } else {
+            ensure!(meshes == COUNT, "only {meshes} meshes");
+        }
+        cpu.push((build, wall, thread, complete, meshes));
     }
+    let mut intervals = Vec::new();
+    if pipelined {
+        (stats, intervals) = renderer.take_gpu_stats_with_intervals()?;
+        ensure!(intervals.len() + 1 == frames);
+    }
+    let total = sequence.elapsed().as_nanos();
+    ensure!(stats.frame_times.len() == frames);
+    ensure!(
+        stats.vertex_shader_invocations.is_empty()
+            || (stats.vertex_shader_invocations.len() == frames
+                && stats.fragment_shader_invocations.len() == frames)
+    );
     if let Some(path) = std::env::var_os("BOARD_IMAGE") {
         let image = renderer.render_scene_to_image(&scene, size)?;
         ensure!(image.pixels().iter().any(|px| px[2] > px[1]));
         std::fs::write(path, image.as_bytes())?;
     }
-    for row in rows {
-        println!("{row}");
+    for (frame, (build, wall, thread, complete, meshes)) in cpu.into_iter().enumerate() {
+        let gpu = stats.frame_times[frame].as_nanos();
+        ensure!(gpu > 0);
+        let vertices = stats
+            .vertex_shader_invocations
+            .get(frame)
+            .copied()
+            .unwrap_or_default();
+        let fragments = stats
+            .fragment_shader_invocations
+            .get(frame)
+            .copied()
+            .unwrap_or_default();
+        ensure!(stats.vertex_shader_invocations.is_empty() || (vertices > 0 && fragments > 0));
+        let sync = if pipelined {
+            String::new()
+        } else {
+            complete.to_string()
+        };
+        let interval = frame
+            .checked_sub(1)
+            .and_then(|i| intervals.get(i))
+            .map(|d| d.as_nanos().to_string())
+            .unwrap_or_default();
+        println!(
+            "{frame},{construction},{build},{wall},{thread},{gpu},{sync},{vertices},{fragments},{meshes},{total},{interval}"
+        );
     }
     Ok(())
 }

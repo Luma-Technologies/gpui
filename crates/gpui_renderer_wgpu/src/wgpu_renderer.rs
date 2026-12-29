@@ -2973,17 +2973,39 @@ impl GpuFrameProfiler {
     }
 
     fn take_stats(&mut self, queue: &wgpu::Queue) -> anyhow::Result<gpui::GpuStats> {
+        self.take_stats_with_intervals(queue, None)
+    }
+
+    fn take_stats_with_intervals(
+        &mut self,
+        queue: &wgpu::Queue,
+        mut intervals: Option<&mut Vec<std::time::Duration>>,
+    ) -> anyhow::Result<gpui::GpuStats> {
         let mut stats = gpui::GpuStats::default();
         let passes_per_frame = std::mem::take(&mut self.passes_per_frame);
         if let Some(timestamps) = &mut self.timestamps {
             let values = timestamps.read(&self.device, queue)?;
             let mut passes = values.chunks_exact(2);
+            let mut previous_end = None;
             for pass_count in &passes_per_frame {
+                let mut end = None;
                 let ticks: u64 = passes
                     .by_ref()
                     .take(*pass_count as usize)
-                    .map(|pass| pass[1].saturating_sub(pass[0]))
+                    .map(|pass| {
+                        end = Some(pass[1]);
+                        pass[1].saturating_sub(pass[0])
+                    })
                     .sum();
+                if let (Some(intervals), Some(previous), Some(current)) =
+                    (intervals.as_deref_mut(), previous_end, end)
+                {
+                    let elapsed = current.saturating_sub(previous);
+                    intervals.push(std::time::Duration::from_nanos(
+                        (elapsed as f64 * self.nanoseconds_per_tick) as u64,
+                    ));
+                }
+                previous_end = end;
                 stats.frame_times.push(std::time::Duration::from_nanos(
                     (ticks as f64 * self.nanoseconds_per_tick) as u64,
                 ));
@@ -3139,6 +3161,31 @@ impl QueryPool {
 
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 impl WgpuHeadlessRenderer {
+    /// Take the same GPU stats as `take_gpu_stats`, plus intervals between
+    /// consecutive frames' last pass timestamps. Includes GPU idle time.
+    #[cfg(feature = "bench-support")]
+    pub fn take_gpu_stats_with_intervals(
+        &mut self,
+    ) -> anyhow::Result<(gpui::GpuStats, Vec<std::time::Duration>)> {
+        let Some(profiler) = &mut self.gpu_frame_profiler else {
+            return Err(gpui::GpuStatsUnsupported.into());
+        };
+        let mut intervals = Vec::new();
+        let stats =
+            profiler.take_stats_with_intervals(&self.context.queue, Some(&mut intervals))?;
+        self.check_gpu_errors()?;
+        Ok((stats, intervals))
+    }
+
+    /// Measure pass timestamps without counting shader invocations.
+    #[cfg(feature = "bench-support")]
+    pub fn timestamps_only(&mut self) {
+        if let Some(profiler) = &mut self.gpu_frame_profiler {
+            assert!(profiler.passes_per_frame.is_empty());
+            profiler.pass_statistics = None;
+        }
+    }
+
     /// Identifies the adapter that actually submitted benchmark frames.
     #[cfg(feature = "bench-support")]
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
