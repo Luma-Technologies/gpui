@@ -1338,7 +1338,12 @@ fn closed_strokes_that_leave_the_mask_keep_their_corners() -> Result<()> {
             path.line_to(point(px(far), px(20.)));
             path.line_to(point(px(20.), px(42.)));
             path.close();
-            scene.insert_primitive(painted(path.build()?, 1., mask.clone(), gpui::black().into()));
+            scene.insert_primitive(painted(
+                path.build()?,
+                1.,
+                mask.clone(),
+                gpui::black().into(),
+            ));
             scene.finish();
             let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
             for (x, y) in [(17, 17), (22, 17), (17, 22), (17, 44), (40, 20), (20, 30)] {
@@ -2529,50 +2534,4 @@ fn assert_pixel(image: &gpui::BgraImage, x: usize, y: usize, expected: [u8; 4]) 
         colors_match(actual, expected),
         "pixel ({x}, {y}) was {actual:?}, expected {expected:?}"
     );
-}
-
-#[test]
-fn tmp_probe() -> Result<()> {
-    STROKES.set(Strokes::Segments);
-    let mut renderer = headless_renderer()?;
-    let (from, at) = ((14.3_f32, 22.6_f32), (52.7_f32, 35.1_f32));
-    let back = (from.0 - at.0, from.1 - at.1);
-    let join = match std::env::var("JOIN").as_deref() {
-        Ok("bevel") => LineJoin::Bevel,
-        Ok("miter") => LineJoin::Miter,
-        Ok("round") => LineJoin::Round,
-        _ => LineJoin::MiterClip,
-    };
-    let cap = if join == LineJoin::Round { LineCap::Round } else if std::env::var("SQUARE").is_ok() { LineCap::Square } else { LineCap::Butt };
-    let degrees: Vec<f32> = std::env::var("DEG").map_or(vec![-0.3], |v| v.split(',').map(|n| n.parse().unwrap()).collect());
-    let lengths: Vec<f32> = std::env::var("LEN").map_or(vec![0.5], |v| v.split(',').map(|n| n.parse().unwrap()).collect());
-    for degrees in degrees {
-        for &length in &lengths {
-            let (sin, cos) = degrees.to_radians().sin_cos();
-            let to = (at.0 + length * (back.0 * cos - back.1 * sin), at.1 + length * (back.0 * sin + back.1 * cos));
-            let points = [from, at, to];
-            for (width, alpha) in [(1.2, 1.), (4., 1.), (12., 1.), (1.2, 0.5), (4., 0.5), (12., 0.5)] {
-                let options = StrokeOptions { line_width: width, line_cap: cap, line_join: join, ..Default::default() };
-                let parts = if join == LineJoin::Round { Vec::new() } else { stroke_parts(&points, &options) };
-                let path = PathBuilder::default().with_style(PathStyle::Stroke(options));
-                let mut scene = Scene::default();
-                scene.insert_primitive(solid_quad(0., 0., 96., 64., gpui::white()));
-                scene.insert_primitive(stroke_through(path, &points, gpui::black().opacity(alpha))?);
-                scene.finish();
-                let image = renderer.render_scene_to_image(&scene, device_size(96, 64))?;
-                let mut worst = (0_f32, 0, 0, 0_f32, 0_f32);
-                let mut over = 0;
-                for (x, y) in (0..96 * 64).map(|index| (index % 96, index / 96)) {
-                    let expected = if join == LineJoin::Round { stroke_share(&segments_through(&points), width / 2., x, y) } else { parts_share(&parts, x, y) };
-                    let actual = (1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.) / alpha;
-                    let error = (actual - expected).abs();
-                    if error > 0.08 { over += 1; }
-                    if error > worst.0 { worst = (error, x, y, actual, expected); }
-                }
-                eprintln!("{degrees:>5} {length} w{width:<4} a{alpha}: worst {:.3} at ({}, {}): {:.3} not {:.3}; {over} over 0.08", worst.0, worst.1, worst.2, worst.3, worst.4);
-            }
-        }
-    }
-    STROKES.set(Strokes::Tiles);
-    Ok(())
 }

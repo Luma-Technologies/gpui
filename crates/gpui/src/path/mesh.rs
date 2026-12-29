@@ -303,7 +303,7 @@ const FAN_FLATNESS: f32 = 0.1;
 
 /// Tells the GPU where the segment from each point goes and what is at the point, so that it
 /// doesn't have to work that out for every vertex. Up to here, `kind` is one of [`CAP`],
-/// [`HIDDEN`], [`JOIN`] and [`SMOOTH`], with [`SKIPPED`] and [`ROUND`].
+/// [`HIDDEN`], [`JOIN`] and [`SMOOTH`], with [`SKIPPED`], [`ROUND`] and [`FLAT`].
 ///
 /// Returns nothing if segments can't draw the stroke: where its line turns back by more than
 /// [`WIDEST_SHARED_TURN`] at a corner with a tip, neither of the two segments there could tell
@@ -412,13 +412,11 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
                         is_far_around,
                     )
                 }
-                LineJoin::Round | LineJoin::Bevel | LineJoin::Miter | LineJoin::MiterClip => {
-                    (
-                        StrokePoint::END_JOIN_BEVEL,
-                        cosine > WIDEST_SHARED_TURN,
-                        is_far_around,
-                    )
-                }
+                LineJoin::Round | LineJoin::Bevel | LineJoin::Miter | LineJoin::MiterClip => (
+                    StrokePoint::END_JOIN_BEVEL,
+                    cosine > WIDEST_SHARED_TURN,
+                    is_far_around,
+                ),
             },
         };
         // The tangent of half of the turn, and what a pointed tip covers beyond a round one.
@@ -1040,9 +1038,7 @@ impl Mesher<'_> {
             let along = point(along.x / length, along.y / length);
             let place = |vertex: &Vertex| dot(vertex.position - from, along);
             let last = (index..line.len())
-                .find(|&next| {
-                    cross(line[next].position - from, along).abs() > STRAIGHT_DISTANCE
-                })
+                .find(|&next| cross(line[next].position - from, along).abs() > STRAIGHT_DISTANCE)
                 .unwrap_or(line.len())
                 - 1;
             if let Some(kept) = self.far_ends(&line[first..=last], place) {
@@ -1061,7 +1057,11 @@ impl Mesher<'_> {
     /// leaving some out would show.
     fn far_ends(&self, run: &[Vertex], place: impl Fn(&Vertex) -> f64) -> Option<Vec<Vertex>> {
         let count = run.len();
-        if count < 4 || run[2..count - 1].iter().any(|vertex| vertex.kind != run[1].kind) {
+        if count < 4
+            || run[2..count - 1]
+                .iter()
+                .any(|vertex| vertex.kind != run[1].kind)
+        {
             return None;
         }
         let places: Vec<f64> = run.iter().map(place).collect();
@@ -1115,9 +1115,9 @@ impl Mesher<'_> {
             } else if places[last] == places[last_kept]
                 || (places[last] > places[last_kept]) != arrives_forwards
             {
-                let turn = (1..last).rev().find(|&offset| {
-                    (places[offset] > places[offset - 1]) != arrives_forwards
-                })?;
+                let turn = (1..last)
+                    .rev()
+                    .find(|&offset| (places[offset] > places[offset - 1]) != arrives_forwards)?;
                 if turn <= last_kept {
                     return None;
                 }
@@ -1137,8 +1137,7 @@ impl Mesher<'_> {
             let is_turn = |offset: usize| {
                 let kind = run[offset].kind;
                 (offset != 0 && offset != last)
-                    || (kind & KIND_MASK == CAP
-                        && (self.cap != LineCap::Butt || kind & ROUND != 0))
+                    || (kind & KIND_MASK == CAP && (self.cap != LineCap::Butt || kind & ROUND != 0))
             };
             let mut rest = &kept[..];
             for offset in 1..last {
@@ -1148,8 +1147,7 @@ impl Mesher<'_> {
                 if rest.first() == Some(&offset) {
                     continue;
                 }
-                let (before, at, after) =
-                    (places[offset - 1], places[offset], places[offset + 1]);
+                let (before, at, after) = (places[offset - 1], places[offset], places[offset + 1]);
                 let sticks_out = if at > before && at > after {
                     places[high] - at < self.radius && !is_turn(high)
                 } else if at < before && at < after {

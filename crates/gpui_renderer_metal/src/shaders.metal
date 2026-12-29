@@ -1986,8 +1986,18 @@ StrokeInput stroke_segment(uint vertex_id, constant StrokePoint *points,
   bool is_capped = !is_fanned && is_shared_end && is_tight_end &&
                    ((cosine < -0.5 && (is_round_join || end == STROKE_END_JOIN_BEVEL)) ||
                     is_clipped);
-  bool is_on_line =
-      !is_tight_end || (!is_inside && !is_capped && (is_outer || !is_cut_join));
+  // What is covered entirely between the two segments is so because the other one goes on
+  // past it. Where that one ends at a flat cap before it is as far from the point as this
+  // vertex, it doesn't, and the segment's edge shader tells what is covered there. A stroke
+  // that shows what is below it needs what it covers entirely to tell its pieces apart.
+  uint other_id = is_end ? point_id + 1u : max(point_id, 1u) - 1u;
+  uint far_cap = stroke_cap_kind(
+      stroke_point_kind(points[is_end ? point_id + 2u : other_id].kind, is_flat));
+  bool is_cut_short =
+      is_flat && (far_cap == STROKE_CUT_BUTT || far_cap == STROKE_CUT_SQUARE) &&
+      points[other_id].length + (far_cap == STROKE_CUT_SQUARE ? radius : 0.0) < across;
+  bool is_on_line = !is_tight_end ||
+                    (!is_inside && !is_capped && (is_outer || (!is_cut_join && !is_cut_short)));
   if (is_fanned && (!is_shared_end || !is_inside)) {
     // The line across the segment at the point. Before a flat cap, it is where pixels are
     // covered entirely.
@@ -2937,6 +2947,24 @@ float4 stroke_edge_color(StrokeInput input, constant StrokePaint *paints, bool i
       end.before = is_end ? cuts.y : cuts.x;
       end.far = is_end ? fars.y : fars.x;
       share += stroke_ended(piece, end, straight, is_alone);
+    }
+  }
+  // Past a turn, what a segment tells of the pixel takes the other one to go on for as long as
+  // it takes. Where that one ends at a flat cap instead, nothing is past the cut across it: of
+  // what is past this segment's end in the pixel, only as much as the cut leaves.
+  float2 flat_caps = stroke_caps(input.ends, piece.radius);
+  bool2 is_cut_short =
+      is_joint && !is_covered && flat_caps >= 0.0 && to_ends < STROKE_PIXEL_REACH;
+  for (uint at = is_cut_short.x ? 0u : 1u; at < (is_cut_short.y ? 2u : 1u); at++) {
+    bool is_end = at == 1u;
+    float2 from_turn = float2(is_end ? -to_ends.y : local.x, local.y);
+    float2 other = is_end ? float2(cosines.y, sines.y) : float2(-cosines.x, sines.x);
+    float before_far = (is_end ? input.others.y + flat_caps.y : input.others.x + flat_caps.x) -
+                       dot(from_turn, other);
+    if (before_far < STROKE_PIXEL_REACH) {
+      float reached = stroke_edge(before_far, piece.along * other.x + piece.across * other.y);
+      float past = stroke_edge(is_end ? -to_ends.y : -to_ends.x, piece.along);
+      share *= 1.0 - past * (1.0 - reached);
     }
   }
   // Where the line turns back tightly at one end of the segment, its other end can be beside
