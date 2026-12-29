@@ -132,3 +132,11 @@ gpui_renderer_wgpu = { workspace = true, optional = true }
 [target.'cfg(target_family = "wasm")'.dependencies]
 gpui_platform_web.workspace = true
 console_error_panic_hook.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+
+[[bench]]
+name = "stroke_board"
+harness = false
+required-features = ["bench-support"]

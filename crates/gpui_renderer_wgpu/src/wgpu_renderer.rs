@@ -3085,6 +3085,12 @@ impl QueryPool {
 
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 impl WgpuHeadlessRenderer {
+    /// Identifies the adapter that actually submitted benchmark frames.
+    #[cfg(feature = "bench-support")]
+    pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
+        &self.core.adapter_info
+    }
+
     pub fn new() -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
         // The device may be shared with earlier renderers; observe only errors raised from

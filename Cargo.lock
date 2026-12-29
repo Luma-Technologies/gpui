@@ -2294,6 +2294,7 @@ dependencies = [
  "gpui_platform_windows",
  "gpui_renderer_wgpu",
  "inventory",
+ "libc",
  "libtest-mimic",
 ]
 
