@@ -1,0 +1,52 @@
+name: Sync GPUI main from upstream
+
+on:
+  schedule:
+    - cron: '31 2,8,14,20 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-gpui-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'Luma-Technologies/gpui' && github.ref == 'refs/heads/gaia-main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: upstream-sync
+    steps:
+      - name: Fast-forward main to zed-industries/gpui
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          fork=repos/Luma-Technologies/gpui
+          parent=zed-industries/gpui
+          if [[ $(gh api "$fork" --jq .parent.full_name) != "$parent" ]]; then
+            echo "::error::Cannot confirm the expected upstream repository."
+            exit 1
+          fi
+
+          current=$(gh api "$fork/git/ref/heads/main" --jq .object.sha)
+          upstream=$(gh api "repos/$parent/git/ref/heads/main" --jq .object.sha)
+          [[ $current =~ ^[0-9a-f]{40}$ && $upstream =~ ^[0-9a-f]{40}$ ]]
+          if [[ $current == "$upstream" ]]; then
+            echo "Already synced at $current."
+            exit 0
+          fi
+
+          status=$(gh api "$fork/compare/$current...$upstream" --jq .status)
+          if [[ $status != ahead ]]; then
+            echo "::error::Cannot fast-forward main from $current to $upstream ($status)."
+            exit 1
+          fi
+
+          # GitHub also checks the fast-forward at write time if main moved.
+          updated=$(gh api --method PATCH "$fork/git/refs/heads/main" \
+            -f sha="$upstream" -F force=false --jq .object.sha)
+          [[ $updated == "$upstream" ]]
+          echo "Synced main from $current to $updated."
