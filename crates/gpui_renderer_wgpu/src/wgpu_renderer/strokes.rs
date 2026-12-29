@@ -417,10 +417,15 @@ impl Pipelines {
                 } else {
                     &self.alone
                 };
-                // On discrete Radeon hardware, keeping the interior pipeline
-                // bound saves a costly state change in every small group.
-                // Integrated Radeon favors disabling color writes instead.
-                if !has_middle || device_type != wgpu::DeviceType::DiscreteGpu {
+                // Keeping the interior pipeline bound saves a state change at
+                // the expense of blending transparent black. On discrete RADV
+                // this helps small groups on layered boards, but larger groups
+                // and integrated RADV benefit from disabling color writes.
+                const DEPTH_ONLY_POINTS: usize = 1024;
+                if !has_middle
+                    || device_type != wgpu::DeviceType::DiscreteGpu
+                    || group.points.len() >= DEPTH_ONLY_POINTS
+                {
                     pass.set_pipeline(&self.edge_depth);
                 }
                 // Equality needs identical vertex positions and depths. Both
