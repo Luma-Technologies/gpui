@@ -88,7 +88,7 @@ def runs(phase):
         case "cold":
             # 40 processes per case and arm. Retain both transition frames too.
             return WIDE, 40, 3
-        case "mixed" | "pipeline":
+        case "mixed" | "pipeline" | "mixed-pipeline":
             return WIDE, 2, 40
         case "quads":
             return WIDE[:1], 8, 40
@@ -125,7 +125,9 @@ def measure(phase):
         raise ValueError("binaries changed since build")
     (OUT / f"{phase}.json").write_text(manifest)
     cases, repeats, frames = runs(phase)
-    scene = phase if phase in ("mixed", "quads") else "grid"
+    scene = "mixed" if phase == "mixed-pipeline" else phase
+    if scene not in ("mixed", "quads"):
+        scene = "grid"
     arms = ("base", "candidate", "tiles") if phase == "tiles" else ("base", "candidate")
     adapter = None
     with (OUT / f"{phase}.csv").open("w") as log:
@@ -140,7 +142,7 @@ def measure(phase):
                         env["BOARD_TILES"] = "1"
                     if phase == "uncached":
                         env["MESA_SHADER_CACHE_DISABLE"] = "true"
-                    if phase == "pipeline":
+                    if phase in ("pipeline", "mixed-pipeline"):
                         env["BOARD_PIPELINED"] = "1"
                     if phase == "timestamps":
                         env["BOARD_TIMESTAMPS_ONLY"] = "1"
@@ -216,7 +218,8 @@ def summarize(phase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=["build", "smoke", "quick", "grid", "cold", "mixed",
-                                          "pipeline", "timestamps", "tiles", "quads", "uncached"])
+                                          "pipeline", "mixed-pipeline", "timestamps", "tiles",
+                                          "quads", "uncached"])
     parser.add_argument("--summary-only", action="store_true")
     args = parser.parse_args()
     OUT.mkdir(exist_ok=True, parents=True)
