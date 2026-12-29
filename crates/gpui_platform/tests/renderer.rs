@@ -1744,9 +1744,13 @@ fn strokes_that_cross_in_a_layer_keep_their_order() -> Result<()> {
                 if is_layer {
                     scene.push_layer();
                 }
-                let lines: [(&[(f32, f32)], Hsla); 4] = [
+                let lines: [(&[(f32, f32)], Hsla); 6] = [
                     (&[(20., 30.), (60., 30.)], gpui::red()),
                     (&[(40., 20.), (40., 40.)], gpui::blue()),
+                    // The short first segment makes this one use tiles. It must
+                    // still cover the first line and be covered by the next one.
+                    (&[(52., 18.), (52.1, 18.), (52.1, 42.)], gpui::green()),
+                    (&[(45., 39.), (67., 39.)], gpui::blue()),
                     // Apart from those, and from each other.
                     (&[(8., 50.), (30., 56.)], gpui::green()),
                     (&[(50., 56.), (72., 50.)], gpui::red()),

@@ -344,6 +344,7 @@ impl Scene {
             Primitive::Path(path) => {
                 let mut path = path.clone();
                 path.order = order;
+                path.paint_index = (self.paths.len() + self.strokes.len()) as u32;
                 if path.is_mesh() {
                     self.strokes.push(path);
                 } else {
@@ -1146,20 +1147,23 @@ impl<'a> Iterator for BatchIterator<'a> {
     type Item = PrimitiveBatch;
 
     fn next(&mut self) -> Option<Self::Item> {
+        // A stroke may need tiles instead of a mesh. Merge both streams in
+        // paint order within a layer, stopping a batch at each change of renderer.
+        let path_key = |path: &PaintedPath| (path.order, path.paint_index);
+        let next_tile = self.paths_iter.peek().copied().map(path_key);
+        let next_mesh = self.strokes_iter.peek().copied().map(path_key);
+        let next_path = match (next_tile, next_mesh) {
+            (Some(tile), Some(mesh)) if mesh < tile => (Some(mesh.0), PrimitiveKind::Stroke),
+            (Some(tile), _) => (Some(tile.0), PrimitiveKind::Path),
+            (None, mesh) => (mesh.map(|key| key.0), PrimitiveKind::Stroke),
+        };
         let mut orders_and_kinds = [
             (
                 self.shadows_iter.peek().map(|s| s.order),
                 PrimitiveKind::Shadow,
             ),
             (self.quads_iter.peek().map(|q| q.order), PrimitiveKind::Quad),
-            (
-                self.paths_iter.peek().map(|path| path.order),
-                PrimitiveKind::Path,
-            ),
-            (
-                self.strokes_iter.peek().map(|stroke| stroke.order),
-                PrimitiveKind::Stroke,
-            ),
+            next_path,
             (
                 self.underlines_iter.peek().map(|u| u.order),
                 PrimitiveKind::Underline,
@@ -1236,7 +1240,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.paths_iter.next();
                 while self
                     .paths_iter
-                    .next_if(|path| (path.order, batch_kind) < max_order_and_kind)
+                    .next_if(|path| {
+                        (path.order, batch_kind) < max_order_and_kind
+                            && next_mesh.is_none_or(|mesh| path_key(path) < mesh)
+                    })
                     .is_some()
                 {
                     paths_end += 1;
@@ -1250,7 +1257,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.strokes_iter.next();
                 while self
                     .strokes_iter
-                    .next_if(|stroke| (stroke.order, batch_kind) < max_order_and_kind)
+                    .next_if(|stroke| {
+                        (stroke.order, batch_kind) < max_order_and_kind
+                            && next_tile.is_none_or(|tile| path_key(stroke) < tile)
+                    })
                     .is_some()
                 {
                     strokes_end += 1;
@@ -1754,6 +1764,8 @@ pub struct PathPaint {
 #[expect(missing_docs)]
 pub struct PaintedPath {
     order: DrawOrder,
+    /// Insertion order across tiled paths and stroke meshes that share a draw order.
+    paint_index: u32,
     pub(crate) bounds: Bounds<ScaledPixels>,
     geometry: PathGeometry,
     /// How far the path has moved since `geometry` was computed.
@@ -1907,6 +1919,7 @@ impl PaintedPath {
             };
             return Self {
                 order: 0,
+                paint_index: 0,
                 bounds: mesh.painted_bounds().intersect(&target),
                 offset: Point::default(),
                 paint: PathPaint {
@@ -1930,6 +1943,7 @@ impl PaintedPath {
         };
         Self {
             order: 0,
+            paint_index: 0,
             bounds: tiles.painted_bounds(target),
             geometry: PathGeometry::Tiles(Rc::new(tiles)),
             offset: Point::default(),
@@ -1962,6 +1976,7 @@ impl PaintedPath {
             offset: total_offset,
             paint,
             order: _,
+            paint_index: _,
             geometry: _,
         } = self;
         bounds.origin += offset;
