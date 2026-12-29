@@ -171,10 +171,10 @@ pub(super) fn mesh_stroke(
     options: &StrokeOptions,
     scale: f32,
     visible: Bounds<ScaledPixels>,
-) -> StrokeMesh {
+) -> Option<StrokeMesh> {
     let radius = options.line_width / 2. * scale;
     if line.is_empty() || radius < f32::MIN_POSITIVE {
-        return StrokeMesh::default();
+        return Some(StrokeMesh::default());
     }
     // Everything a segment draws is within this distance of it.
     let reach = f64::from(radius) * options.reach() + 1.;
@@ -225,10 +225,10 @@ pub(super) fn mesh_stroke(
         log::warn!(
             "stroke reaches farther than {MAX_STROKE_EXTENT} device pixels from the origin; skipping"
         );
-        return StrokeMesh::default();
+        return Some(StrokeMesh::default());
     }
 
-    finish(&mut points, options, radius);
+    finish(&mut points, options, radius)?;
 
     let corner = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
     let painted_bounds = if points.is_empty() {
@@ -251,19 +251,24 @@ pub(super) fn mesh_stroke(
         LineJoin::Miter => StrokePaint::JOIN_MITER,
         LineJoin::MiterClip => StrokePaint::JOIN_MITER_CLIP,
     };
-    StrokeMesh {
+    Some(StrokeMesh {
         painted_bounds,
         points,
         radius,
         miter_limit: options.miter_limit,
         shape: cap << StrokePaint::CAP_SHIFT | join << StrokePaint::JOIN_SHIFT,
-    }
+    })
 }
 
 /// The cosine of the widest round turn that is [`StrokePoint::SHARED`]. The line through the
 /// middle of a turn is the farther from the point on its outside the wider the turn is, and the
 /// segments are drawn as far as there.
 const WIDEST_ROUND_SHARED_TURN: f32 = -0.98;
+
+/// The cosine of the widest turn that the GPU can tell the angle of, which it calculates in
+/// `f32`: a twelfth of a degree short of turning right back. Wider ones are
+/// [`StrokePoint::REVERSED`].
+const WIDEST_SHARED_TURN: f32 = -1. + 1e-6;
 
 /// The cosine of the widest round turn whose segments end at the line through the middle of it.
 const WIDEST_ROUND_SMOOTH_TURN: f32 = -0.5;
@@ -285,7 +290,11 @@ const FAN_FLATNESS: f32 = 0.1;
 /// Tells the GPU where the segment from each point goes and what is at the point, so that it
 /// doesn't have to work that out for every vertex. Up to here, `kind` is one of [`CAP`],
 /// [`HIDDEN`], [`JOIN`] and [`SMOOTH`], with [`SKIPPED`] and [`ROUND`].
-fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) {
+///
+/// Returns nothing if segments can't draw the stroke: where its line turns back by more than
+/// [`WIDEST_SHARED_TURN`] at a corner with a tip, neither of the two segments there could tell
+/// what the tip covers.
+fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> Option<()> {
     // Four at a time, which the compiler turns into as many instructions as for one.
     const LANES: usize = 4;
     let mut start = 0;
@@ -352,6 +361,10 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) {
         let fits = reach * sine.abs() <= 0.5 * (shortest - SHORTEST_SMOOTH_SIDE) * (1. + cosine);
         // Otherwise, they go on to the point on the inside of the turn, and overlap there.
         let is_far_around = cosine < widest_unfanned;
+        let is_reversed = cosine <= WIDEST_SHARED_TURN;
+        // The points that only tell where a closed line goes on repeat others, and the first and
+        // the last of them have nothing before or after them.
+        let is_too_wide = is_reversed && !is_skipped;
         let (end, is_shared, has_fan) = match kind & KIND_MASK {
             HIDDEN => (StrokePoint::END_BUTT, false, false),
             CAP if kind & ROUND != 0 => (StrokePoint::END_ROUND, false, true),
@@ -360,27 +373,37 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) {
             SMOOTH | JOIN if kind & KIND_MASK == SMOOTH || options.line_join == LineJoin::Round => {
                 (
                     StrokePoint::END_JOIN_ROUND,
-                    cosine >= WIDEST_ROUND_SHARED_TURN,
+                    cosine > WIDEST_SHARED_TURN,
                     is_far_around,
                 )
             }
             _ => match options.line_join {
                 // The tip is the radius divided by the cosine of half of the turn away.
                 LineJoin::Miter | LineJoin::MiterClip
-                    if limit > 1. && (1. + cosine) * limit * limit >= 2. && cosine > -1. + 1e-6 =>
+                    if limit > 1. && (1. + cosine) * limit * limit >= 2. =>
                 {
+                    if is_too_wide {
+                        return None;
+                    }
                     (StrokePoint::END_JOIN_MITER, true, false)
                 }
-                LineJoin::MiterClip if cosine < 1. - 1e-6 => (
-                    StrokePoint::END_JOIN_MITER_CLIP,
-                    cosine >= WIDEST_ROUND_SHARED_TURN,
-                    is_far_around,
-                ),
-                LineJoin::Round | LineJoin::Bevel | LineJoin::Miter | LineJoin::MiterClip => (
-                    StrokePoint::END_JOIN_BEVEL,
-                    cosine >= WIDEST_ROUND_SHARED_TURN,
-                    is_far_around,
-                ),
+                LineJoin::MiterClip if cosine < 1. - 1e-6 => {
+                    if is_too_wide {
+                        return None;
+                    }
+                    (
+                        StrokePoint::END_JOIN_MITER_CLIP,
+                        cosine > WIDEST_SHARED_TURN,
+                        is_far_around,
+                    )
+                }
+                LineJoin::Round | LineJoin::Bevel | LineJoin::Miter | LineJoin::MiterClip => {
+                    (
+                        StrokePoint::END_JOIN_BEVEL,
+                        cosine > WIDEST_SHARED_TURN,
+                        is_far_around,
+                    )
+                }
             },
         };
         // The tangent of half of the turn, and what a pointed tip covers beyond a round one.
@@ -392,7 +415,10 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) {
             end,
             StrokePoint::END_JOIN_MITER | StrokePoint::END_JOIN_MITER_CLIP
         );
-        let fits = fits && (has_tip || cosine >= WIDEST_ROUND_SMOOTH_TURN);
+        // A corner that is cut off has no tip either where the line all but turns back.
+        let fits = fits
+            && (has_tip || cosine >= WIDEST_ROUND_SMOOTH_TURN)
+            && (end != StrokePoint::END_JOIN_MITER_CLIP || cosine >= WIDEST_ROUND_SHARED_TURN);
         let is_smooth = is_shared && fits;
         // A cap is at a point where a line starts, or at the one after its last segment. The
         // points that only tell where a closed line goes on repeat others.
@@ -408,11 +434,22 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) {
             } else {
                 0
             }
+            | if is_reversed
+                && matches!(
+                    end,
+                    StrokePoint::END_JOIN_ROUND | StrokePoint::END_JOIN_BEVEL
+                )
+            {
+                StrokePoint::REVERSED
+            } else {
+                0
+            }
             | if is_smooth { StrokePoint::SMOOTH } else { 0 }
             | if is_rounded { StrokePoint::ROUNDED } else { 0 };
         before = after;
         length_before = length;
     }
+    Some(())
 }
 
 /// A point of a line, and what is there: [`CAP`], [`JOIN`] or [`SMOOTH`].
@@ -951,38 +988,44 @@ impl Mesher<'_> {
             p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y
         };
         let count = line.len();
-        self.points.reserve(count + 3);
+        self.points.reserve(count + 5);
+        let segment_count = if closed { count } else { count - 1 };
+        let piece = |mesher: &Self, index: usize| {
+            mesher.piece(line[index].position, line[(index + 1) % count].position)
+        };
+        // A closed line starts where it is interrupted, so that the rest is in one piece.
         let is_whole = line.iter().all(is_shown);
-        if is_whole && !closed {
+        let first = if closed && is_whole {
+            None
+        } else if closed {
+            (0..segment_count).find_map(|index| match piece(self, index) {
+                None => Some(index + 1),
+                Some(piece) if piece.is_cut[0] => Some(index),
+                Some(piece) if piece.is_cut[1] => Some(index + 1),
+                Some(_) => None,
+            })
+        } else if is_whole {
             for vertex in line {
                 self.add_point(vertex.position, vertex.kind);
             }
             self.end_run(&mut true);
             return;
-        }
-        if is_whole {
-            // Each segment needs the points before and after it, so some come twice.
-            let before = line[count - 1];
-            self.add_point(before.position, before.kind | SKIPPED);
+        } else {
+            Some(0)
+        };
+        let Some(first) = first else {
+            // Each segment needs the two points before it and the two after its end, so some
+            // come twice.
+            for vertex in [line[(2 * count - 2) % count], line[count - 1]] {
+                self.add_point(vertex.position, vertex.kind | SKIPPED);
+            }
             for vertex in line {
                 self.add_point(vertex.position, vertex.kind);
             }
-            self.add_point(line[0].position, line[0].kind | SKIPPED);
-            self.add_point(line[1].position, line[1].kind | SKIPPED);
+            for vertex in [line[0], line[1], line[2 % count]] {
+                self.add_point(vertex.position, vertex.kind | SKIPPED);
+            }
             return;
-        }
-
-        let segment_count = if closed { count } else { count - 1 };
-        let piece = |mesher: &Self, index: usize| {
-            mesher.piece(line[index].position, line[(index + 1) % count].position)
-        };
-        // A closed line starts after a part that is out of sight, so that the rest is in one piece.
-        let first = if closed {
-            (0..segment_count)
-                .find(|&index| piece(self, index).is_none())
-                .map_or(0, |hidden| hidden + 1)
-        } else {
-            0
         };
         let mut is_open = false;
         for index in (first..segment_count).chain(0..first) {

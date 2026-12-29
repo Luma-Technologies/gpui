@@ -739,14 +739,29 @@ fn stroke_parts(points: &[(f32, f32)], options: &StrokeOptions) -> Vec<Vec<(f32,
         let from = add(at, (before.1, -before.0), side);
         let to = add(at, (after.1, -after.0), side);
         let mut part = vec![at, from];
-        let half_cos = ((1. + before.0 * after.0 + before.1 * after.1) / 2.).sqrt();
+        let half_cos = ((1. + before.0 * after.0 + before.1 * after.1) / 2.)
+            .max(0.)
+            .sqrt();
         match options.line_join {
             LineJoin::Miter if 1. / half_cos <= options.miter_limit => {
                 let half_sin = (1. - half_cos * half_cos).sqrt();
                 part.push(add(from, before, radius * half_sin / half_cos));
             }
             LineJoin::Miter | LineJoin::Bevel => {}
-            join => unreachable!("{join:?}"),
+            // The tip is cut off across the middle of the turn, as far from the point as the
+            // limit tells.
+            LineJoin::MiterClip => {
+                let half_sin = (1. - half_cos * half_cos).sqrt();
+                let limit = options.miter_limit.max(1.);
+                if half_sin > 1e-6 && limit * half_cos < 1. {
+                    let side = radius * (limit - half_cos) / half_sin;
+                    part.push(add(from, before, side));
+                    part.push(add(to, after, -side));
+                } else if half_sin > 1e-6 {
+                    part.push(add(from, before, radius * half_sin / half_cos));
+                }
+            }
+            LineJoin::Round => unreachable!(),
         }
         part.push(to);
         parts.push(part);
@@ -830,6 +845,7 @@ fn flat_ends_and_sharp_corners_cover_as_much_of_each_pixel_as_they_should() -> R
         let styles = [
             (LineCap::Butt, LineJoin::Miter),
             (LineCap::Butt, LineJoin::Bevel),
+            (LineCap::Butt, LineJoin::MiterClip),
             (LineCap::Square, LineJoin::Miter),
             (LineCap::Square, LineJoin::Bevel),
         ];
@@ -872,6 +888,97 @@ fn flat_ends_and_sharp_corners_cover_as_much_of_each_pixel_as_they_should() -> R
                 assert!(
                     mean < max_mean,
                     "{name}: {mean} off on average, {options:?}"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A line that all but turns back on itself has a corner that is round, cut off straight, or as
+/// long as its limit allows, whichever way its strokes are painted. Each pixel beside both of its
+/// segments is as dark as both cover it together, also where one of them ends there.
+#[test]
+fn corners_of_lines_that_turn_back_cover_as_much_of_each_pixel_as_they_should() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let (from, at) = ((14.3_f32, 22.6_f32), (52.7_f32, 35.1_f32));
+        let back = (from.0 - at.0, from.1 - at.1);
+        let styles = [
+            (LineCap::Butt, LineJoin::Bevel),
+            (LineCap::Butt, LineJoin::Miter),
+            (LineCap::Butt, LineJoin::MiterClip),
+            (LineCap::Square, LineJoin::MiterClip),
+            (LineCap::Round, LineJoin::Round),
+        ];
+        for (((line_cap, line_join), degrees), length) in styles
+            .into_iter()
+            .flat_map(|style| [20_f32, 2., -1., -0.3, 0.].map(|degrees| (style, degrees)))
+            .flat_map(|case| [0.5, 1.3].map(|length| (case, length)))
+        {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let to = (
+                at.0 + length * (back.0 * cos - back.1 * sin),
+                at.1 + length * (back.0 * sin + back.1 * cos),
+            );
+            let points = [from, at, to];
+            for (width, alpha) in [(1.2, 1.), (4., 1.), (12., 1.), (4., 0.5), (12., 0.5)] {
+                // The pieces of a stroke that shows what is below it are drawn without knowing
+                // of each other: one of them for each pixel. Where the flat end of one segment
+                // is in the other one or beside it, that can be the one that covers less of the
+                // pixel: a square end that sticks out, or one that the other segment goes past.
+                let is_alone = alpha < 1.;
+                let has_end_beside = line_cap != LineCap::Butt || length > 1.;
+                let overlap = if is_alone && has_end_beside {
+                    Overlap::Some
+                } else {
+                    Overlap::None
+                };
+                let (max_error, max_mean) = coverage_bounds(overlap);
+                let options = StrokeOptions {
+                    line_width: width,
+                    line_cap,
+                    line_join,
+                    ..Default::default()
+                };
+                let is_round = line_join == LineJoin::Round;
+                let parts = if is_round {
+                    Vec::new()
+                } else {
+                    stroke_parts(&points, &options)
+                };
+                let segments = segments_through(&points);
+                let path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 96., 64., gpui::white()));
+                let color = gpui::black().opacity(alpha);
+                scene.insert_primitive(stroke_through(path, &points, color)?);
+                scene.finish();
+                let image = renderer.render_scene_to_image(&scene, device_size(96, 64))?;
+                let (mut sum, mut edges) = (0., 0);
+                for (x, y) in (0..96 * 64).map(|index| (index % 96, index / 96)) {
+                    let expected = if is_round {
+                        stroke_share(&segments, width / 2., x, y)
+                    } else {
+                        parts_share(&parts, x, y)
+                    };
+                    let actual = (1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.) / alpha;
+                    let error = (actual - expected).abs();
+                    assert!(
+                        error < max_error,
+                        "({x}, {y}) is {actual} covered instead of {expected}: {degrees} degrees, \
+                         {length} as long, {alpha} opaque, {options:?}"
+                    );
+                    if expected > 0. && expected < 1. {
+                        sum += error;
+                        edges += 1;
+                    }
+                }
+                let mean = sum / edges as f32;
+                assert!(
+                    mean < max_mean,
+                    "{mean} off on average: {degrees} degrees, {length} as long, {alpha} \
+                     opaque, {options:?}"
                 );
             }
         }
@@ -1089,6 +1196,76 @@ fn strokes_with_corners_do_not_change_other_paths() -> Result<()> {
         }
         assert_pixel(&images[1], 30, 57, BLACK);
         assert_pixel(&images[0], 30, 57, WHITE);
+        Ok(())
+    })
+}
+
+/// Strokes are drawn in their places among what is drawn between them, whatever else of the
+/// frame they could have been drawn together with.
+#[test]
+fn strokes_keep_their_order_among_other_primitives() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        for is_quad in [false, true] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+            let across = [(8., 32.), (56., 32.)];
+            scene.insert_primitive(round_stroke(8., &across, gpui::red())?);
+            if is_quad {
+                scene.insert_primitive(solid_quad(16., 16., 32., 32., gpui::black()));
+            } else {
+                let mut fill = PathBuilder::fill();
+                fill.move_to(point(px(16.), px(16.)));
+                fill.line_to(point(px(48.), px(16.)));
+                fill.line_to(point(px(48.), px(48.)));
+                fill.line_to(point(px(16.), px(48.)));
+                fill.close();
+                scene.insert_primitive(painted_path(fill, gpui::black())?);
+            }
+            let down = [(32., 8.), (32., 56.)];
+            scene.insert_primitive(round_stroke(8., &down, gpui::blue())?);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+            assert_pixel(&image, 10, 32, RED);
+            assert_pixel(&image, 20, 32, BLACK);
+            assert_pixel(&image, 44, 32, BLACK);
+            assert_pixel(&image, 54, 32, RED);
+            assert_pixel(&image, 32, 10, BLUE);
+            assert_pixel(&image, 32, 20, BLUE);
+            assert_pixel(&image, 32, 32, BLUE);
+            assert_pixel(&image, 32, 54, BLUE);
+        }
+        Ok(())
+    })
+}
+
+/// A closed line that is only partly in sight keeps the corner that it starts and ends at,
+/// whether its far end is left out or not.
+#[test]
+fn closed_strokes_that_leave_the_mask_keep_their_corners() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mask = ContentMask {
+            bounds: Bounds::new(Point::default(), gpui::size(px(64.), px(64.))),
+        };
+        for far in [200., 6000.] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+            let mut path = PathBuilder::stroke(px(8.));
+            path.move_to(point(px(20.), px(20.)));
+            path.line_to(point(px(far), px(20.)));
+            path.line_to(point(px(20.), px(42.)));
+            path.close();
+            scene.insert_primitive(painted(path.build()?, 1., mask.clone(), gpui::black().into()));
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+            for (x, y) in [(17, 17), (22, 17), (17, 22), (17, 44), (40, 20), (20, 30)] {
+                assert_eq!(rgba_pixel(&image, x, y), BLACK, "({x}, {y}) with {far}");
+            }
+            for (x, y) in [(14, 14), (30, 30), (60, 60)] {
+                assert_eq!(rgba_pixel(&image, x, y), WHITE, "({x}, {y}) with {far}");
+            }
+        }
         Ok(())
     })
 }
@@ -2270,4 +2447,50 @@ fn assert_pixel(image: &gpui::BgraImage, x: usize, y: usize, expected: [u8; 4]) 
         colors_match(actual, expected),
         "pixel ({x}, {y}) was {actual:?}, expected {expected:?}"
     );
+}
+
+#[test]
+fn tmp_probe() -> Result<()> {
+    STROKES.set(Strokes::Segments);
+    let mut renderer = headless_renderer()?;
+    let (from, at) = ((14.3_f32, 22.6_f32), (52.7_f32, 35.1_f32));
+    let back = (from.0 - at.0, from.1 - at.1);
+    let join = match std::env::var("JOIN").as_deref() {
+        Ok("bevel") => LineJoin::Bevel,
+        Ok("miter") => LineJoin::Miter,
+        Ok("round") => LineJoin::Round,
+        _ => LineJoin::MiterClip,
+    };
+    let cap = if join == LineJoin::Round { LineCap::Round } else if std::env::var("SQUARE").is_ok() { LineCap::Square } else { LineCap::Butt };
+    let degrees: Vec<f32> = std::env::var("DEG").map_or(vec![-0.3], |v| v.split(',').map(|n| n.parse().unwrap()).collect());
+    let lengths: Vec<f32> = std::env::var("LEN").map_or(vec![0.5], |v| v.split(',').map(|n| n.parse().unwrap()).collect());
+    for degrees in degrees {
+        for &length in &lengths {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let to = (at.0 + length * (back.0 * cos - back.1 * sin), at.1 + length * (back.0 * sin + back.1 * cos));
+            let points = [from, at, to];
+            for (width, alpha) in [(1.2, 1.), (4., 1.), (12., 1.), (1.2, 0.5), (4., 0.5), (12., 0.5)] {
+                let options = StrokeOptions { line_width: width, line_cap: cap, line_join: join, ..Default::default() };
+                let parts = if join == LineJoin::Round { Vec::new() } else { stroke_parts(&points, &options) };
+                let path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 96., 64., gpui::white()));
+                scene.insert_primitive(stroke_through(path, &points, gpui::black().opacity(alpha))?);
+                scene.finish();
+                let image = renderer.render_scene_to_image(&scene, device_size(96, 64))?;
+                let mut worst = (0_f32, 0, 0, 0_f32, 0_f32);
+                let mut over = 0;
+                for (x, y) in (0..96 * 64).map(|index| (index % 96, index / 96)) {
+                    let expected = if join == LineJoin::Round { stroke_share(&segments_through(&points), width / 2., x, y) } else { parts_share(&parts, x, y) };
+                    let actual = (1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.) / alpha;
+                    let error = (actual - expected).abs();
+                    if error > 0.08 { over += 1; }
+                    if error > worst.0 { worst = (error, x, y, actual, expected); }
+                }
+                eprintln!("{degrees:>5} {length} w{width:<4} a{alpha}: worst {:.3} at ({}, {}): {:.3} not {:.3}; {over} over 0.08", worst.0, worst.1, worst.2, worst.3, worst.4);
+            }
+        }
+    }
+    STROKES.set(Strokes::Tiles);
+    Ok(())
 }

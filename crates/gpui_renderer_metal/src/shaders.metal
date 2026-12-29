@@ -1539,6 +1539,19 @@ constant uint STROKE_POINT_TIGHT = 32u;
 constant uint STROKE_POINT_SMOOTH = 64u;
 constant uint STROKE_POINT_ROUNDED = 128u;
 constant uint STROKE_POINT_FANNED = 256u;
+constant uint STROKE_POINT_REVERSED = 512u;
+
+// What is at a point, for a stroke whose edges are all at one depth or not: see
+// `StrokePoint::REVERSED`.
+uint stroke_point_kind(uint kind, bool is_flat) {
+  if (!is_flat || (kind & STROKE_POINT_REVERSED) == 0u) {
+    return kind;
+  }
+  // The stroke goes around the point of a round join there, by half of a circle.
+  uint rounded =
+      (kind & STROKE_END_KIND_MASK) == STROKE_END_JOIN_ROUND ? STROKE_POINT_ROUNDED : 0u;
+  return kind | STROKE_POINT_SHARED | STROKE_POINT_TIGHT | rounded;
+}
 // `StrokePaint::FLAT`.
 constant uint STROKE_FLAT = 16u;
 // How far the triangles of a segment reach into what is drawn next to it, so that no pixel
@@ -1665,6 +1678,8 @@ float stroke_flat_cap_start(uint end, float radius, float segment_length) {
 constant uint STROKE_CUT_NONE = 0u;
 constant uint STROKE_CUT_BUTT = 1u;
 constant uint STROKE_CUT_SQUARE = 2u;
+// The stroke ends there, and goes around the point.
+constant uint STROKE_CUT_ROUND = 3u;
 // How a corner is cut off: not at all, as a flat one, or as a pointed one that is too long.
 constant uint STROKE_LIMIT_NONE = 0u;
 constant uint STROKE_LIMIT_BEVEL = 1u;
@@ -1682,14 +1697,21 @@ constant uint STROKE_ENDS_FAR_SHIFT = 16u;
 constant float STROKE_ENDS_FAR_SCALE = 16.0 / (255.0 * 255.0);
 // Half of the stroke's width.
 constant uint STROKE_ENDS_FAR_HALF = 64u;
+// Less than this is a corner that is cut off near its point, where the stroke all but turns
+// back: within about a quarter of half of the stroke's width. `STROKE_WIDEST_CUT_NEAR` is the
+// cosine of the turn that it takes.
+constant uint STROKE_ENDS_FAR_CUT = 34u;
+constant float STROKE_WIDEST_CUT_NEAR = -0.859;
 
 uint stroke_cap_kind(uint kind) {
   uint end = kind & STROKE_END_KIND_MASK;
   if ((kind & STROKE_POINT_SHARED) != 0u) {
     return STROKE_CUT_NONE;
   }
-  return end == STROKE_END_SQUARE ? STROKE_CUT_SQUARE
-                                  : end == STROKE_END_BUTT ? STROKE_CUT_BUTT : STROKE_CUT_NONE;
+  return end == STROKE_END_SQUARE
+             ? STROKE_CUT_SQUARE
+             : end == STROKE_END_BUTT ? STROKE_CUT_BUTT
+                                      : end == STROKE_END_ROUND ? STROKE_CUT_ROUND : STROKE_CUT_NONE;
 }
 
 uint stroke_limit_kind(uint kind) {
@@ -1702,12 +1724,17 @@ uint stroke_limit_kind(uint kind) {
              : end == STROKE_END_JOIN_MITER_CLIP ? STROKE_LIMIT_CLIP : STROKE_LIMIT_NONE;
 }
 
-// How far past their far points the segments before and after a segment are cut off straight,
-// or less than nothing where they aren't.
+// How far past their far points the segments before and after a segment are cut off straight.
+// Less than nothing where they aren't: `STROKE_CAP_ROUND` where the stroke ends at the point all
+// the same, and `STROKE_CAP_NONE` where it goes on.
+constant float STROKE_CAP_NONE = -1.0;
+constant float STROKE_CAP_ROUND = -2.0;
+
 float2 stroke_caps(uint ends, float radius) {
   uint2 kinds = (uint2(ends, ends >> 2u) >> STROKE_ENDS_CAP_SHIFT) & 3u;
-  return select(select(float2(radius), float2(0.0), kinds == uint2(STROKE_CUT_BUTT)),
-                float2(-1.0), kinds == uint2(STROKE_CUT_NONE));
+  return select(select(select(float2(radius), float2(0.0), kinds == uint2(STROKE_CUT_BUTT)),
+                       float2(STROKE_CAP_ROUND), kinds == uint2(STROKE_CUT_ROUND)),
+                float2(STROKE_CAP_NONE), kinds == uint2(STROKE_CUT_NONE));
 }
 
 // How far from the points at the start and at the end of a segment corners are cut off, for the
@@ -1733,10 +1760,11 @@ float2 stroke_limits(uint ends, float radius, float miter_limit, float2 cosines)
 // That is nothing at a butt cap, and half of the stroke's width at a square or round one, and
 // where the stroke goes around the point of a turn. Where it turns back at a corner, it is
 // where the segment's line leaves the corner: at the cut across one that is cut off, or else at
-// the other segment's edge, which is far for a long tip. What is farther along than that is
+// the other segment's edge, whichever is nearer: the edge is far where the stroke all but turns
+// right back. What is farther along than that is
 // drawn for the segments there, as all past a turn that doesn't turn back is: those are many
 // along a line that bends, each as short as a part of a pixel.
-uint stroke_far_reach(uint point_id, constant StrokePoint *points) {
+uint stroke_far_reach(uint point_id, constant StrokePoint *points, float miter_limit) {
   uint kind = points[point_id].kind;
   uint end = kind & STROKE_END_KIND_MASK;
   if (end <= STROKE_END_JOIN_ROUND) {
@@ -1750,14 +1778,24 @@ uint stroke_far_reach(uint point_id, constant StrokePoint *points) {
   if (cosine >= 0.0) {
     return STROKE_ENDS_FAR_HALF;
   }
-  float share = end == STROKE_END_JOIN_BEVEL ? sqrt(max(1.0 + cosine, 0.0) / (1.0 - cosine))
-                                             : rsqrt(max(1.0 - cosine * cosine, 1e-6));
+  float share = sqrt(max(1.0 + cosine, 0.0) / (1.0 - cosine));
+  if (end != STROKE_END_JOIN_BEVEL) {
+    share = rsqrt(max(1.0 - cosine * cosine, 1e-6));
+    if (end == STROKE_END_JOIN_MITER_CLIP) {
+      share = min(share, max(miter_limit, 1.0) * rsqrt(0.5 - 0.5 * cosine));
+    }
+  }
   return min(uint(sqrt(share / STROKE_ENDS_FAR_SCALE) + 0.5), 255u);
 }
 
-StrokeInput stroke_piece(uint point_id, constant StrokePoint *points) {
-  uint start_kind = points[point_id].kind;
-  uint end_kind = points[point_id + 1u].kind;
+// The tangent of half of the angle that a line turns by, for its sine and cosine: endless
+// where it turns right back, which `f32` can still tell the sine and cosine of.
+constant float STROKE_BEND_BACK = 1e9;
+
+StrokeInput stroke_piece(uint point_id, constant StrokePoint *points, float miter_limit,
+                         bool is_flat) {
+  uint start_kind = stroke_point_kind(points[point_id].kind, is_flat);
+  uint end_kind = stroke_point_kind(points[point_id + 1u].kind, is_flat);
   uint stroke_id = points[point_id].stroke;
   uint2 ends = uint2(start_kind, end_kind) & STROKE_END_KIND_MASK;
   bool2 is_shared = bool2((start_kind & STROKE_POINT_SHARED) != 0u,
@@ -1778,19 +1816,26 @@ StrokeInput stroke_piece(uint point_id, constant StrokePoint *points) {
   output.length = segment_length;
   output.from = from;
   output.others = float2(points[max(point_id, 1u) - 1u].length, points[point_id + 1u].length);
-  output.ends = stroke_cap_kind(points[max(point_id, 1u) - 1u].kind) << STROKE_ENDS_CAP_SHIFT |
-                stroke_cap_kind(points[point_id + 2u].kind) << (STROKE_ENDS_CAP_SHIFT + 2u) |
+  output.ends = stroke_cap_kind(stroke_point_kind(points[max(point_id, 1u) - 1u].kind, is_flat))
+                    << STROKE_ENDS_CAP_SHIFT |
+                stroke_cap_kind(stroke_point_kind(points[point_id + 2u].kind, is_flat))
+                    << (STROKE_ENDS_CAP_SHIFT + 2u) |
                 stroke_limit_kind(start_kind) << STROKE_ENDS_LIMIT_SHIFT |
                 stroke_limit_kind(end_kind) << (STROKE_ENDS_LIMIT_SHIFT + 2u) |
                 (!is_shared.x && ends.x == STROKE_END_SQUARE ? STROKE_ENDS_SQUARE_START : 0u) |
                 (!is_shared.y && ends.y == STROKE_END_SQUARE ? STROKE_ENDS_SQUARE_END : 0u) |
-                stroke_far_reach(max(point_id, 1u) - 1u, points) << STROKE_ENDS_FAR_SHIFT |
-                stroke_far_reach(point_id + 2u, points) << (STROKE_ENDS_FAR_SHIFT + 8u);
+                stroke_far_reach(max(point_id, 1u) - 1u, points, miter_limit)
+                    << STROKE_ENDS_FAR_SHIFT |
+                stroke_far_reach(point_id + 2u, points, miter_limit)
+                    << (STROKE_ENDS_FAR_SHIFT + 8u);
   output.along = along;
   float2 sines = float2(previous.x * along.y - previous.y * along.x,
                         along.x * next.y - along.y * next.x);
   float2 cosines = float2(dot(previous, along), dot(along, next));
-  output.bends = select(float2(0.0), sines / max(1.0 + cosines, 1e-6), is_shared);
+  float2 bends = select(sines / max(1.0 + cosines, 1e-6),
+                        select(float2(-STROKE_BEND_BACK), float2(STROKE_BEND_BACK), sines >= 0.0),
+                        1.0 + cosines <= 1e-6);
+  output.bends = select(float2(0.0), bends, is_shared);
   bool2 is_rounded = bool2(is_shared.x && (start_kind & STROKE_POINT_ROUNDED) != 0u,
                            is_shared.y && (end_kind & STROKE_POINT_ROUNDED) != 0u);
   uint flags = (is_round.x || is_rounded.x ? STROKE_ROUND_START : 0u) |
@@ -1854,6 +1899,10 @@ float2 stroke_before_cut(float2 offset, float2 away, float2 before, float2 after
   return offset - away * clamp(over / max(half_sine, 1e-3), 0.0, 0.5 * segment_length);
 }
 
+// The cosine of the widest turn at a corner whose tip is cut off that the segments are drawn up
+// to the tip of. `mesh.rs` has them overlap at wider ones: see `WIDEST_ROUND_SHARED_TURN`.
+constant float STROKE_WIDEST_POINTED_CLIP = -0.98;
+
 StrokeInput stroke_segment(uint vertex_id, constant StrokePoint *points,
                            constant StrokePaint *paints,
                            constant Size_DevicePixels *viewport_size, bool is_middle) {
@@ -1865,7 +1914,9 @@ StrokeInput stroke_segment(uint vertex_id, constant StrokePoint *points,
     return stroke_nothing();
   }
   uint stroke_id = points[point_id].stroke;
-  uint end_kind = points[point_id + 1u].kind;
+  bool is_flat = (paints[stroke_id].shape & STROKE_FLAT) != 0u;
+  start_kind = stroke_point_kind(start_kind, is_flat);
+  uint end_kind = stroke_point_kind(points[point_id + 1u].kind, is_flat);
   uint2 ends = uint2(start_kind, end_kind) & STROKE_END_KIND_MASK;
   bool2 is_shared = bool2((start_kind & STROKE_POINT_SHARED) != 0u,
                           (end_kind & STROKE_POINT_SHARED) != 0u);
@@ -1915,14 +1966,17 @@ StrokeInput stroke_segment(uint vertex_id, constant StrokePoint *points,
   // the turn on its outside, and as the point on its inside.
   // Where a fan is drawn at the point, the segment ends at the line across it: all of it at a
   // cap, and its outside at a turn. See `stroke_fan`.
-  bool is_flat = (paints[stroke_id].shape & STROKE_FLAT) != 0u;
   bool is_fanned = !is_flat && ((is_end ? end_kind : start_kind) & STROKE_POINT_FANNED) != 0u;
   // What is cut off of a corner isn't covered entirely, and neither are the pixels that the cut
   // goes through. A stroke that shows what is below it has something around what it covers
   // entirely there if it has a fan. Without one, the turn is too slight to tell.
   bool is_cut_back = is_cut_join && !is_outer && (is_flat || is_fanned);
-  bool is_capped = !is_fanned && is_shared_end && is_tight_end && cosine < -0.5 &&
-                   (is_round_join || end == STROKE_END_JOIN_BEVEL);
+  // A corner whose tip is cut off has its two edges meet far from the point where the line all
+  // but turns right back, and is drawn as far as the cut instead.
+  bool is_clipped = end == STROKE_END_JOIN_MITER_CLIP && cosine < STROKE_WIDEST_POINTED_CLIP;
+  bool is_capped = !is_fanned && is_shared_end && is_tight_end &&
+                   ((cosine < -0.5 && (is_round_join || end == STROKE_END_JOIN_BEVEL)) ||
+                    is_clipped);
   bool is_on_line =
       !is_tight_end || (!is_inside && !is_capped && (is_outer || !is_cut_join));
   if (is_fanned && (!is_shared_end || !is_inside)) {
@@ -1949,7 +2003,7 @@ StrokeInput stroke_segment(uint vertex_id, constant StrokePoint *points,
   } else if ((is_end ? is_round.y : is_round.x) || (is_capped && (is_outer || is_round_join))) {
     // Around the point. What is within the inner vertices' distance of it is covered entirely,
     // so they are on that circle, an eighth of the way around from the line.
-    offset = is_outer ? offset + away * (radius + margin)
+    offset = is_outer ? offset + away * ((is_clipped ? limit : 0.0) + radius + margin)
                       : (normal * side + away) * (0.7071 * across);
   } else {
     // A line across the segment: at the point, or beyond it by half of the width for a square
@@ -1964,7 +2018,7 @@ StrokeInput stroke_segment(uint vertex_id, constant StrokePoint *points,
   }
   float2 position = joint + offset;
 
-  StrokeInput output = stroke_piece(point_id, points);
+  StrokeInput output = stroke_piece(point_id, points, paints[stroke_id].miter_limit, is_flat);
   output.position = to_device_position_impl(position, viewport_size);
   // A stroke that is narrower than a pixel covers none entirely.
   float level = is_outer ? -1.0 / 16.0 : min(radius / STROKE_PIXEL_REACH, 1.0);
@@ -2149,7 +2203,8 @@ StrokeInput stroke_fan(uint vertex_id, uint fan, constant StrokePoint *points,
   } else {
     return stroke_nothing();
   }
-  StrokeInput output = stroke_piece(segment_id, points);
+  StrokeInput output =
+      stroke_piece(segment_id, points, paints[stroke_id].miter_limit, false);
   // What is covered entirely has no vertex of a segment at the point. No pixel is drawn twice
   // for it.
   float2 position = joint + (is_middle && is_center ? into_stroke : offset);
@@ -2345,9 +2400,17 @@ float stroke_inside(float2 first, float first_inside, float2 second, float secon
     return stroke_edge(least, normal);
   }
   if (abs(first.x * second.y - first.y * second.x) < 1.0 / 64.0) {
-    // Lines that are next to each other: what the one that leaves the least does.
-    return min(min(stroke_edge(first_inside, first), stroke_edge(second_inside, second)),
-               stroke_edge(third_inside, third));
+    // Lines that are next to each other. Where the third one crosses them in the pixel, it
+    // takes the place of the second.
+    if (is_through.z && abs(first.x * third.y - first.y * third.x) >= 1.0 / 64.0) {
+      return stroke_within(first, first_inside, third, third_inside, second, second_inside);
+    }
+    // Otherwise, what the one that leaves the least does, or what is between the two where
+    // their insides face each other, as the edges of a stroke that turns right back do.
+    float2 edges = float2(stroke_edge(first_inside, first), stroke_edge(second_inside, second));
+    float both = dot(first, second) < 0.0 ? max(edges.x + edges.y - 1.0, 0.0)
+                                          : min(edges.x, edges.y);
+    return min(both, stroke_edge(third_inside, third));
   }
   return stroke_within(first, first_inside, second, second_inside, third, third_inside);
 }
@@ -2407,10 +2470,8 @@ float2 stroke_cuts(StrokeInput input, float4 turns, float2 local, float radius) 
                           (input.ends & STROKE_ENDS_SQUARE_END) != 0u);
   float2 to_ends = float2(local.x, input.length - local.x);
   // At a turn, along what is halfway between the directions of the two segments.
-  float2 sines = turns.xy;
-  float2 cosines = turns.zw;
-  float2 turned = (to_ends * (1.0 + cosines) - local.y * sines) *
-                  rsqrt(max(2.0 + 2.0 * cosines, 1e-6));
+  // From the tangents of half of the turns, which also tell where the line turns right back.
+  float2 turned = (to_ends - local.y * input.bends) * rsqrt(1.0 + input.bends * input.bends);
   float2 flat = to_ends + select(float2(0.0), float2(radius), is_square);
   return select(select(flat, float2(STROKE_UNCUT), is_round), turned, is_joint);
 }
@@ -2439,23 +2500,93 @@ constant float STROKE_UNSURE = 1.0 / 256.0;
 //
 // A segment is as far as its line, or as its point where the center is past the end of the
 // line. Where it is cut off straight, the line goes on as far as that, and it draws nothing
-// that is too far past it, so it isn't nearer there. Nor is it past the cut at all where the
-// center is beside this segment or beyond its other end: this one covers more of the pixel
-// then, and the other one only adds the little that it covers.
+// that is too far past it, so it isn't nearer there.
+//
+// Where the stroke ends at the far point of one of the two, in a pixel that is beside the other
+// one, between its ends, the one that ends draws the pixel whichever is nearer
+// (`STROKE_ENDS`), and tells what both cover of it: see `stroke_edge_color`. The other one
+// leaves it out (`STROKE_YIELDS`). `is_within` is whether the pixel is that far from this
+// segment's ends, `is_ending` whether its own far end is in it, and `reach` how far from its
+// line a segment draws.
+constant float STROKE_YIELDS = -2.0;
+constant float STROKE_ENDS = 2.0;
+
+//
+// Where the two are as near, the pixel is on one side of the line through the middle of the
+// turn, and that tells whose it is. Two things come before that:
+//
+// - Where the stroke all but turns back at the far point of one of them, at a corner that is
+//   cut off, nothing is past the cut, however near the point is. So past that point, and
+//   beside the other one, the other one draws the pixel whatever else does, and the one whose
+//   point it is only if it is nearer for sure. Farther past the point than the corner reaches,
+//   being nearer to it tells nothing at all. `own_far` and `own_near` are how far past this
+//   segment's own far point and past the point of the turn the center is, `cut_far` is how far
+//   past the other one's far point the cut is along its line, or less than nothing if it
+//   doesn't end at such a corner, and `is_own_cut_far` whether this one does.
+// - Where the line turns right back, both are on the same line, and all of what is beside both
+//   is as near to both. The one that comes first draws it then, so that of any number of
+//   segments that go back and forth over each other, only one does. `order` is one for the
+//   first of the two there, minus one for the second, and nothing at other turns.
 float stroke_nearer(float2 offset, float sine, float cosine, float2 range, float cap,
-                    float distance, float inside) {
+                    float distance, float inside, float reach, bool is_within, bool is_ending,
+                    float own_far, float own_near, float order, float cut_far,
+                    bool is_own_cut_far) {
   float2 other = float2(offset.x * cosine + offset.y * sine, offset.y * cosine - offset.x * sine);
   float past = other.x - clamp(other.x, range.x, range.y);
-  float far = range.x < 0.0 ? -past : past;
-  if (cap >= 0.0 && far > 0.0) {
-    bool is_beside = range.x < 0.0 ? offset.x >= 0.0 : offset.x <= 0.0;
-    if (far >= cap + (is_beside ? 0.0 : STROKE_PIXEL_REACH)) {
+  // Both segments work out where the other one is, each from where the center is from itself,
+  // so what they get differs a little. The one that ends draws wherever the other one may
+  // leave the pixel out, and a pixel right where that starts may be drawn for both.
+  float along = range.x < 0.0 ? -other.x : other.x;
+  if (is_ending && along > STROKE_PIXEL_REACH &&
+      along < abs(range.x + range.y) - STROKE_PIXEL_REACH) {
+    return STROKE_ENDS;
+  }
+  // How far the center is past the other one's far point.
+  float far = range.x < 0.0 ? range.x - other.x : other.x - range.y;
+  float near = STROKE_PIXEL_REACH - STROKE_UNSURE;
+  // The other one's triangles start at the line across it at the point of the turn, so it has
+  // nothing to draw for what is before that, however short it is.
+  bool is_beside = is_within && along > STROKE_UNSURE;
+  if (cap >= 0.0) {
+    if (far >= cap + STROKE_PIXEL_REACH) {
       return 1.0;
     }
-    past = max(far - cap, 0.0);
+    if (is_beside && far > -near && far - cap < near && abs(other.y) < reach - STROKE_UNSURE) {
+      return STROKE_YIELDS;
+    }
+    if (far > 0.0) {
+      // Past the cut, the other one has next to nothing, and this one draws what is on its own
+      // side of the turn.
+      bool is_on_side = range.x < 0.0 ? offset.x >= 0.0 : offset.x <= 0.0;
+      if (is_on_side && far >= cap) {
+        return 1.0;
+      }
+      past = max(far - cap, 0.0);
+    }
+  } else if (cap == STROKE_CAP_ROUND && is_beside && far > -near &&
+             length(float2(max(far, 0.0), other.y)) < reach - STROKE_UNSURE) {
+    return STROKE_YIELDS;
   }
-  return length(float2(past, other.y)) - distance +
-         STROKE_NEARER * clamp(inside / STROKE_OWN, -1.0, 1.0);
+  float side = clamp(inside / STROKE_OWN, -1.0, 1.0);
+  // Both segments tell how far past a far point the center is, each from itself. The one that
+  // is beside takes the pixel a little before the other one lets go of it.
+  bool is_past_far = cap == STROKE_CAP_NONE && far > 0.5 * STROKE_UNSURE;
+  // Past the point of this turn, what this segment tells of the pixel is what the turn covers,
+  // which takes the other one to go on straight.
+  if (is_past_far && cut_far >= 0.0 && own_near <= 0.5 * STROKE_UNSURE &&
+      (own_far <= 0.5 * STROKE_UNSURE || far > 2.0 * cut_far + 0.5 * STROKE_UNSURE)) {
+    return 1.0;
+  }
+  bool is_beside_other = other.x >= min(range.x, range.y) && other.x <= max(range.x, range.y);
+  if (order != 0.0) {
+    // Past the far point of one of them, the other one is the one that is beside.
+    side = is_past_far && own_far <= 0.5 * STROKE_UNSURE
+               ? 1.0
+               : own_far > STROKE_UNSURE && far <= 0.0 ? -1.0 : order;
+  } else if (is_own_cut_far && own_far > STROKE_UNSURE && is_beside_other) {
+    side = -1.0;
+  }
+  return length(float2(past, other.y)) - distance + STROKE_NEARER * side;
 }
 
 // Whether a segment draws a pixel, and what both of the stroke's edge shaders need to tell.
@@ -2481,7 +2612,10 @@ StrokeOwned stroke_owned(StrokeInput input, float4 turns, float2 local, float2 c
   float2 local_end = float2(local.x - input.length, local.y);
   StrokeOwned owned;
   owned.is_drawn = false;
-  owned.is_past = is_tight && cuts < -STROKE_OWN;
+  // Where the line turns right back, the line through the middle of the turn is the segment's
+  // own, and has it on both sides.
+  bool2 is_reversed = is_tight && abs(input.bends) > 0.5 * STROKE_BEND_BACK;
+  owned.is_past = is_tight && !is_reversed && cuts < -STROKE_OWN;
   // This segment is the nearest one for sure where the center is beside it, and on its side of
   // the lines through the middles of its turns.
   bool is_beside = local.x >= 0.0 && local_end.x <= 0.0;
@@ -2495,22 +2629,45 @@ StrokeOwned stroke_owned(StrokeInput input, float4 turns, float2 local, float2 c
   // segment that it turns to at its other end may be nearer, but with a flat corner at its far
   // point, that one may not reach as far.
   bool is_in_cap = (is_flat.x && local.x < 0.0) || (is_flat.y && local_end.x > 0.0);
-  bool2 is_unsure =
-      !is_alone && !is_in_cap && is_tight && (cuts < STROKE_OWN || !is_beside);
+  // The stroke ends at an end of this segment, in this pixel or before it: it is past where
+  // the cap starts. Where the stroke ends at the far point of the segment that this one turns
+  // to, that one may draw the pixel instead. See `stroke_nearer`.
+  bool2 is_ending = !is_joint && float2(local.x, -local_end.x) < STROKE_PIXEL_REACH;
   float2 caps = stroke_caps(input.ends, radius);
+  bool2 is_unsure = !is_alone && is_tight &&
+                    (is_ending.yx || is_reversed ||
+                     (!is_in_cap && (cuts < STROKE_OWN || !is_beside ||
+                                                     caps != float2(STROKE_CAP_NONE))));
+  float reach = radius + STROKE_PIXEL_REACH;
+  // The segments before and after this one end at corners where the stroke all but turns
+  // back, and that are cut off near the point: see `stroke_far_reach`. And so does this one,
+  // at its start and at its end.
+  float2 reaches = float2((uint2(input.ends, input.ends >> 8u) >> STROKE_ENDS_FAR_SHIFT) & 255u);
+  float2 cuts_far = select(float2(-1.0), (radius * STROKE_ENDS_FAR_SCALE) * reaches * reaches,
+                           reaches < float(STROKE_ENDS_FAR_CUT));
+  bool2 is_own_cut =
+      ((uint2(input.ends, input.ends >> 2u) >> STROKE_ENDS_LIMIT_SHIFT) & 3u) ==
+          uint2(STROKE_LIMIT_BEVEL) &&
+      turns.zw < STROKE_WIDEST_CUT_NEAR;
+  float within = STROKE_PIXEL_REACH + STROKE_UNSURE;
+  bool is_within = local.x > within && local_end.x < -within;
   if (is_unsure.x) {
     float nearer = stroke_nearer(local, -turns.x, turns.z,
                                  float2(-input.others.x, 0.0), caps.x,
-                                 length(float2(outside, local.y)), cuts.x);
-    if (nearer < -STROKE_UNSURE) {
+                                 length(float2(outside, local.y)), cuts.x, reach, is_within,
+                                 is_ending.y, local_end.x, -local.x,
+                                 is_reversed.x ? -1.0 : 0.0, cuts_far.x, is_own_cut.y);
+    if (nearer != STROKE_ENDS && !is_in_cap && nearer < -STROKE_UNSURE) {
       return owned;
     }
   }
   if (is_unsure.y) {
     float nearer = stroke_nearer(local_end, turns.y, turns.w,
                                  float2(0.0, input.others.y), caps.y,
-                                 length(float2(outside, local_end.y)), cuts.y);
-    if (nearer < STROKE_UNSURE) {
+                                 length(float2(outside, local_end.y)), cuts.y, reach, is_within,
+                                 is_ending.x, -local.x, local_end.x,
+                                 is_reversed.y ? 1.0 : 0.0, cuts_far.y, is_own_cut.x);
+    if (nearer != STROKE_ENDS && !is_in_cap && nearer < STROKE_UNSURE) {
       return owned;
     }
   }
@@ -2533,9 +2690,11 @@ struct StrokeEnd {
   // there.
   float joint;
   float away;
-  // The sine and cosine of the angle that the line turns to the left there.
+  // The sine and cosine of the angle that the line turns to the left there, and the tangent of
+  // half of it.
   float sine;
   float cosine;
+  float bend;
   // A turn that is too wide to take for slight, or else a cap: a round one, or else a flat one.
   bool is_wide;
   bool is_cap;
@@ -2575,11 +2734,18 @@ float stroke_ended(StrokePiece piece, StrokeEnd end, float straight, bool is_alo
                           piece.radius + inner * (offset.y * end.cosine - offset.x * turned),
                           STROKE_UNCUT);
   if (end.limit < STROKE_UNCUT) {
-    third = first + second;
-    third /= max(length(third), 1e-6);
+    // Halfway between the two, from the tangent of half of the turn: that also tells where
+    // the line turns right back.
+    third = (piece.across - piece.along * (end.away * end.bend)) *
+            (inner * rsqrt(1.0 + end.bend * end.bend));
     insides.z = end.limit + dot(piece.along * offset.x + piece.across * offset.y, third);
   }
-  bool is_outside = end.is_wide && !end.is_round && insides.x > -STROKE_PIXEL_REACH &&
+  // The outside of a turn is all past the line across the segment's end. Beside the segment,
+  // the other one's outer edge is only near where the line all but turns back, and is on the
+  // inside of the turn there.
+  bool is_outside = end.is_wide && !end.is_round &&
+                    end.away * offset.x > -STROKE_PIXEL_REACH &&
+                    insides.x > -STROKE_PIXEL_REACH &&
                     min(insides.y, insides.z) < STROKE_PIXEL_REACH;
   // How far past the inner edges.
   float2 past = insides.xy - 2.0 * piece.radius;
@@ -2598,12 +2764,10 @@ float stroke_ended(StrokePiece piece, StrokeEnd end, float straight, bool is_alo
   // On the inside, the other segment only covers what is before the line across its far end:
   // as much of the pixel as that line leaves, of what its edges do.
   float reached = 1.0;
-  if (is_alone) {
-    float2 other = float2(end.away * end.cosine, end.sine);
-    float before_far = end.far - dot(offset, other);
-    if (is_inside && before_far < STROKE_PIXEL_REACH) {
-      reached = stroke_edge(before_far, piece.along * other.x + piece.across * other.y);
-    }
+  float2 other = float2(end.away * end.cosine, end.sine);
+  float before_far = end.far - dot(offset, other);
+  if (is_inside && before_far < STROKE_PIXEL_REACH) {
+    reached = stroke_edge(before_far, piece.along * other.x + piece.across * other.y);
   }
   float change = 0.0;
   // The outside of a turn or a cap, and then the inside of a turn.
@@ -2612,6 +2776,12 @@ float stroke_ended(StrokePiece piece, StrokeEnd end, float straight, bool is_alo
     float3 within = is_inner ? float3(past, STROKE_UNCUT) : insides;
     float left = stroke_inside(first, within.x, second, within.y, third, within.z);
     float alone = stroke_edge(within.x, first);
+    if (is_inner && !is_outside && insides.y < STROKE_PIXEL_REACH) {
+      // Where the line all but turns back, the other segment's outer edge is past this one's
+      // inner edge beside it, and what is between the two is as much as both leave. Past the
+      // end, the outside of the turn takes that edge into account.
+      alone = max(alone + stroke_edge(insides.y, second) - 1.0, left);
+    }
     change += is_inner ? (alone - left) * reached : end.is_wide ? left - alone : left - straight;
   }
   if (end.is_cap) {
@@ -2719,11 +2889,15 @@ float4 stroke_edge_color(StrokeInput input, constant StrokePaint *paints, bool i
   }
   if (any(is_exact)) {
     float straight = offset.x == 0.0 ? share : stroke_strip(local.y, piece.radius, piece.across);
-    float2 fars = float2(STROKE_UNCUT);
-    if (is_alone) {
-      float2 reaches =
-          float2((uint2(input.ends, input.ends >> 8u) >> STROKE_ENDS_FAR_SHIFT) & 255u);
-      fars = input.others + (piece.radius * STROKE_ENDS_FAR_SCALE) * reaches * reaches;
+    float2 reaches =
+        float2((uint2(input.ends, input.ends >> 8u) >> STROKE_ENDS_FAR_SHIFT) & 255u);
+    float2 fars = input.others + (piece.radius * STROKE_ENDS_FAR_SCALE) * reaches * reaches;
+    if (!is_alone) {
+      // The pixel is drawn for the segment that is nearest to it. Where the stroke goes on past
+      // the other one's far point, the segments there are farther away, and still cover what
+      // is on the inside of this turn.
+      fars = select(fars, float2(STROKE_UNCUT),
+                    stroke_caps(input.ends, piece.radius) == float2(STROKE_CAP_NONE));
     }
     // The start, and then the end.
     for (uint at = is_exact.x ? 0u : 1u; at < (is_exact.y ? 2u : 1u); at++) {
@@ -2733,6 +2907,7 @@ float4 stroke_edge_color(StrokeInput input, constant StrokePaint *paints, bool i
       end.away = is_end ? 1.0 : -1.0;
       end.sine = is_end ? sines.y : sines.x;
       end.cosine = is_end ? cosines.y : cosines.x;
+      end.bend = is_end ? input.bends.y : input.bends.x;
       end.is_wide = is_end ? is_wide.y : is_wide.x;
       end.is_cap = is_end ? is_cap.y : is_cap.x;
       end.is_round = is_end ? is_round.y : is_round.x;
@@ -2740,6 +2915,40 @@ float4 stroke_edge_color(StrokeInput input, constant StrokePaint *paints, bool i
       end.before = is_end ? cuts.y : cuts.x;
       end.far = is_end ? fars.y : fars.x;
       share += stroke_ended(piece, end, straight, is_alone);
+    }
+  }
+  // Where the line turns back tightly at one end of the segment, its other end can be beside
+  // the segment that it turns to. The pixels that this one ends in are drawn for it all the
+  // same: see `stroke_owned`. The other one covers them as far as its edges go, and this one
+  // what is past the nearer of those: before its own edge there, and before its flat end.
+  bool2 is_ended = !is_joint && to_ends < STROKE_PIXEL_REACH;
+  bool2 is_beside = is_tight && is_ended.yx;
+  if (any(is_beside)) {
+    bool is_after = is_beside.y;
+    float sine = is_after ? sines.y : -sines.x;
+    float cosine = is_after ? cosines.y : cosines.x;
+    float2 from_turn = float2(is_after ? -to_ends.y : local.x, local.y);
+    float2 other = float2(from_turn.x * cosine + from_turn.y * sine,
+                          from_turn.y * cosine - from_turn.x * sine);
+    float along = is_after ? other.x : -other.x;
+    float other_length = is_after ? input.others.y : input.others.x;
+    if (along > STROKE_PIXEL_REACH && along < other_length - STROKE_PIXEL_REACH) {
+      float2 normal = (piece.across * cosine - piece.along * sine) * (other.y < 0.0 ? -1.0 : 1.0);
+      float covered = stroke_strip(other.y, piece.radius, normal);
+      // This segment's own edge in the pixel: around the point that it ends at, or else beside
+      // it.
+      bool is_round_end = is_after ? is_round.x : is_round.y;
+      float beyond = is_after ? min(local.x, 0.0) : max(-to_ends.y, 0.0);
+      float2 from_end = float2(is_round_end ? beyond : 0.0, local.y);
+      float distance = length(from_end);
+      float2 inward = distance > 1e-6
+                          ? -(piece.along * from_end.x + piece.across * from_end.y) / distance
+                          : piece.across;
+      float before = is_round_end ? STROKE_UNCUT : (is_after ? cuts.x : cuts.y);
+      float past = stroke_inside(normal, abs(other.y) - piece.radius, inward,
+                                 piece.radius - distance, piece.along * (is_after ? 1.0 : -1.0),
+                                 before);
+      share = max(share, min(covered + past, covered + share));
     }
   }
   share = saturate(share);

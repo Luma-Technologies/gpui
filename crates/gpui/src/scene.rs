@@ -627,7 +627,9 @@ impl Scene {
                 | PrimitiveBatch::NativeViews(_)
                 | PrimitiveBatch::Composites(_) => continue,
             };
-            // The draw order of the current group, if another stroke of this batch can join it.
+            // What is between two batches is drawn between their strokes, so a group is of one.
+            let first_group = groups.len();
+            // The draw order of the last stroke of this batch.
             let mut group_order = None;
             for index in strokes {
                 let stroke = &self.strokes[index];
@@ -710,7 +712,7 @@ impl Scene {
                 let mask = stroke.paint.content_mask.bounds;
                 // Where edges are drawn once for all of the group, those of strokes that may
                 // overlap are drawn one after the other.
-                let joins_group = groups.last().is_some_and(|group| {
+                let joins_group = groups[first_group..].last().is_some_and(|group| {
                     group.mask == mask
                         && group.kind == kind
                         && match kind {

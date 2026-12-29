@@ -499,6 +499,12 @@ impl StrokePoint {
     /// pixel, and those of a segment's own triangles can't fall off as a stroke does around a
     /// point or towards a line across it.
     pub const FANNED: u32 = 1 << 8;
+    /// At a round turn or one that is cut off straight: the line turns right back, as far as
+    /// `f32` can tell, so the segments before and after it lie on top of each other. For a
+    /// stroke with [`StrokePaint::FLAT`], it counts as a [`StrokePoint::TIGHT`] turn of half a
+    /// circle, so that each pixel beside both is drawn for one of them. Any other stroke leaves
+    /// one piece in each pixel anyway, and has each of the two end at the point.
+    pub const REVERSED: u32 = 1 << 9;
     /// The parts of the fan of triangles for a cap or a join are listed as the index of the
     /// point, the index of the part shifted by this, and one less than how many parts the fan has
     /// shifted by [`StrokePoint::FAN_COUNT_SHIFT`].
@@ -667,8 +673,9 @@ impl Path {
         }
     }
 
-    /// The points of a stroke in device pixels, for painting at the given display scale, or
-    /// nothing for a fill. Parts outside of `visible` are left out.
+    /// The points of a stroke in device pixels, for painting at the given display scale. Parts
+    /// outside of `visible` are left out. Nothing for a fill, and for a stroke that can't be drawn
+    /// as segments: one with a pointed corner where its line all but turns right back.
     pub(crate) fn mesh(&self, scale: f32, visible: Bounds<ScaledPixels>) -> Option<StrokeMesh> {
         match &self.shape {
             PathShape::Fill { .. } => None,
@@ -677,7 +684,7 @@ impl Path {
                 contours,
                 bounds: _,
                 options,
-            } => Some(mesh::mesh_stroke(line, contours, options, scale, visible)),
+            } => mesh::mesh_stroke(line, contours, options, scale, visible),
         }
     }
 
