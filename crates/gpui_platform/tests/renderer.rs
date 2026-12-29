@@ -1496,12 +1496,7 @@ fn closed_strokes_that_leave_the_mask_keep_their_corners() -> Result<()> {
             path.line_to(point(px(far), px(20.)));
             path.line_to(point(px(20.), px(42.)));
             path.close();
-            scene.insert_primitive(painted(
-                path.build()?,
-                1.,
-                mask.clone(),
-                gpui::black().into(),
-            ));
+            scene.insert_primitive(painted(path.build()?, 1., mask, gpui::black().into()));
             scene.finish();
             let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
             for (x, y) in [(17, 17), (22, 17), (17, 22), (17, 44), (40, 20), (20, 30)] {

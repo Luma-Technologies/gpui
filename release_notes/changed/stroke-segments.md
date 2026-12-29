@@ -5,5 +5,6 @@ join, however wide they are. On average, edges are antialiased about twice as
 precisely as the outlines of the last release were. The exception is where one
 stroke lies right beside or over itself, as in dense hatching drawn as a single
 line: the parts there are blended with each other instead of being added up in
-each pixel, which can show as a faint seam. Other platforms draw strokes as
-tiles.
+each pixel, which can show as a faint seam. A stroke with pointed corners whose
+line turns right back on itself is still drawn as tiles, and so are strokes on
+other platforms.
