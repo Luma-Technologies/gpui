@@ -331,35 +331,29 @@ const FAN_FLATNESS: f32 = 0.1;
 /// [`WIDEST_SHARED_TURN`] at a corner with a tip, neither of the two segments there could tell
 /// what the tip covers. A butt cap too close to a turn also needs tiles to antialias its edge.
 fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> Option<()> {
-    // Four at a time, which the compiler turns into as many instructions as for one.
-    const LANES: usize = 4;
-    let mut start = 0;
-    while start + 1 < points.len() {
-        let count = (points.len() - 1 - start).min(LANES);
-        let mut offsets = [[1_f32; LANES]; 2];
-        for lane in 0..count {
-            let offset = points[start + lane + 1].position - points[start + lane].position;
-            offsets[0][lane] = offset.x;
-            offsets[1][lane] = offset.y;
-        }
-        let mut lengths = [0_f32; LANES];
-        let mut scales = [0_f32; LANES];
-        for lane in 0..LANES {
-            let [x, y] = [offsets[0][lane], offsets[1][lane]];
-            lengths[lane] = (x * x + y * y).sqrt();
-            scales[lane] = 1. / lengths[lane];
-        }
-        for lane in 0..count {
-            if lengths[lane] > 0. {
-                let first = &mut points[start + lane];
-                first.direction = point(
-                    offsets[0][lane] * scales[lane],
-                    offsets[1][lane] * scales[lane],
-                );
-                first.length = lengths[lane];
+    // Fixed-size groups let the compiler normalize four directions at once.
+    // The last point of each group starts the next one.
+    let mut rest = &mut *points;
+    while let Some(group) = rest.first_chunk_mut::<5>() {
+        let offsets: [_; 4] = std::array::from_fn(|i| group[i + 1].position - group[i].position);
+        let lengths = offsets.map(|offset| (offset.x * offset.x + offset.y * offset.y).sqrt());
+        let scales = lengths.map(|length| 1. / length);
+        for i in 0..4 {
+            if lengths[i] > 0. {
+                group[i].direction = offsets[i] * scales[i];
+                group[i].length = lengths[i];
             }
         }
-        start += count;
+        rest = &mut rest[4..];
+    }
+    while let [first, second, ..] = rest {
+        let offset = second.position - first.position;
+        let length = (offset.x * offset.x + offset.y * offset.y).sqrt();
+        if length > 0. {
+            first.direction = offset * (1. / length);
+            first.length = length;
+        }
+        rest = &mut rest[1..];
     }
 
     let cap = match options.line_cap {

@@ -2136,18 +2136,26 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
     for path in &scene.paths {
         path.append_to(&mut path_paints, &mut path_curves, &mut path_tiles);
     }
-    let mut stroke_points = Vec::new();
-    let mut stroke_paints = Vec::new();
+    let (stroke_points, slots) = writer.allocate(scene.stroke_point_count())?;
+    let mut slots = slots.iter_mut();
+    let mut stroke_paints = Vec::with_capacity(scene.strokes.len());
     let mut stroke_joints = Vec::new();
     let mut stroke_resets = Vec::new();
-    let stroke_groups = scene.stroke_points(
+    let stroke_groups = scene.write_stroke_points(
         &mut stroke_paints,
-        &mut stroke_points,
+        0,
+        |point| {
+            slots
+                .next()
+                .expect("reserved all stroke points")
+                .write(point);
+        },
         &mut stroke_joints,
         &mut stroke_resets,
     );
+    debug_assert_eq!(slots.len(), 0);
     Ok(InstanceBindings {
-        stroke_points: writer.write(&stroke_points)?,
+        stroke_points,
         stroke_paints: writer.write(&stroke_paints)?,
         stroke_joints: writer.write(&stroke_joints)?,
         stroke_resets: writer.write(&stroke_resets)?,

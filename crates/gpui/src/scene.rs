@@ -490,7 +490,10 @@ impl Scene {
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
         self.paths.sort_by_key(|path| path.order);
-        self.strokes.sort_by_key(|stroke| stroke.order);
+        // Compare compact keys so sorting doesn't repeatedly move the stroke paints.
+        if !self.strokes.is_sorted_by_key(|stroke| stroke.order) {
+            self.strokes.sort_by_cached_key(|stroke| stroke.order);
+        }
         self.layered_stroke_orders.sort_unstable();
         self.layered_stroke_orders.dedup();
         sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
@@ -634,6 +637,35 @@ impl Scene {
         joints: &mut Vec<u32>,
         resets: &mut Vec<Bounds<ScaledPixels>>,
     ) -> Vec<StrokeGroup> {
+        self.write_stroke_points(paints, points.len(), |p| points.push(p), joints, resets)
+    }
+
+    /// Size of the point buffer for the scene, including the sentinel after the last segment.
+    pub fn stroke_point_count(&self) -> usize {
+        if self.strokes.is_empty() {
+            return 0;
+        }
+        1 + self
+            .strokes
+            .iter()
+            .filter_map(|stroke| match &stroke.geometry {
+                PathGeometry::Mesh(mesh) => Some(mesh.points().len()),
+                PathGeometry::Tiles(_) => None,
+            })
+            .take(1 << StrokePoint::STROKE_BITS)
+            .sum::<usize>()
+    }
+
+    /// Like [`Self::stroke_points`], writing directly into a renderer buffer.
+    /// `point_count` is the number of points already in that buffer.
+    pub fn write_stroke_points(
+        &self,
+        paints: &mut Vec<StrokePaint>,
+        mut point_count: usize,
+        mut write: impl FnMut(StrokePoint),
+        joints: &mut Vec<u32>,
+        resets: &mut Vec<Bounds<ScaledPixels>>,
+    ) -> Vec<StrokeGroup> {
         let mut groups: Vec<StrokeGroup> = Vec::new();
         if self.strokes.is_empty() {
             return groups;
@@ -766,7 +798,7 @@ impl Scene {
                 // The index of the point is all that there is room for below the part of a fan,
                 // and such a stroke isn't drawn right without its fans.
                 let has_fans =
-                    points.len() + mesh.points().len() <= 1 << StrokePoint::FAN_PART_SHIFT;
+                    point_count + mesh.points().len() <= 1 << StrokePoint::FAN_PART_SHIFT;
                 let (kind, edge_depth) = match kind {
                     StrokeGroupKind::Translucent if !has_fans => (StrokeGroupKind::Blended, depth),
                     StrokeGroupKind::Opaque
@@ -787,14 +819,15 @@ impl Scene {
                             StrokeGroupKind::Translucent => 0,
                         },
                 });
-                let first = points.len();
-                points.extend(mesh.points().iter().map(|point| StrokePoint {
-                    position: point.position + offset,
-                    direction: point.direction,
-                    length: point.length,
-                    kind: point.kind,
-                    stroke: paint,
-                }));
+                let first = point_count;
+                for point in mesh.points() {
+                    write(StrokePoint {
+                        position: point.position + offset,
+                        stroke: paint,
+                        ..*point
+                    });
+                }
+                point_count += mesh.points().len();
                 let first_joint = joints.len();
                 match kind {
                     StrokeGroupKind::Translucent => mesh.fans(first as u32, joints),
@@ -834,7 +867,7 @@ impl Scene {
                     continue;
                 };
                 group.strokes.end = index + 1;
-                group.points.end = points.len();
+                group.points.end = point_count;
                 group.joints.end = joints.len();
                 // Narrow strokes have no middles.
                 if radius >= StrokePaint::NARROW {
@@ -842,13 +875,13 @@ impl Scene {
                         group.middles.start = first;
                         group.middle_joints.start = first_joint;
                     }
-                    group.middles.end = points.len();
+                    group.middles.end = point_count;
                     group.middle_joints.end = joints.len();
                 }
             }
         }
         // Each segment looks at the two points after the one it starts at.
-        points.push(StrokePoint::default());
+        write(StrokePoint::default());
         groups
     }
 }
@@ -2129,6 +2162,7 @@ mod tests {
     fn separated_translucent_strokes_in_a_layer_share_a_group() -> anyhow::Result<()> {
         use crate::{PathBuilder, black, px};
         let mut scene = Scene::default();
+        assert_eq!(scene.stroke_point_count(), 0);
         scene.push_layer();
         // The third is inside the combined bounds but misses both earlier strokes.
         // The fourth crosses the first, so it needs a fresh depth and group.
@@ -2147,13 +2181,20 @@ mod tests {
         }
         scene.pop_layer();
         scene.finish();
+        let mut points = Vec::new();
         let groups = scene.stroke_points(
             &mut Vec::new(),
-            &mut Vec::new(),
+            &mut points,
             &mut Vec::new(),
             &mut Vec::new(),
         );
+        // Four pairs of endpoints and one sentinel, even across group boundaries.
+        assert_eq!(points.len(), 9);
+        assert_eq!(scene.stroke_point_count(), points.len());
+        assert_eq!(points.last(), Some(&StrokePoint::default()));
         assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].points, 0..6);
+        assert_eq!(groups[1].points, 6..8);
         assert_eq!(groups[0].strokes, 0..3);
         assert_eq!(groups[1].strokes, 3..4);
         Ok(())
