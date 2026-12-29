@@ -1788,6 +1788,93 @@ fn strokes_start_over_after_one_that_is_out_of_sight() -> Result<()> {
     })
 }
 
+/// A square cap on a separate stroke makes the whole group use the
+/// general shader. It must leave every pixel of the first stroke alone.
+#[test]
+fn simple_stroke_edges_match_general_coverage() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        for (width, alpha) in [(1., 1.), (1.49, 1.), (1., 0.6), (12., 0.6)] {
+            for (cap, join) in [
+                (LineCap::Round, LineJoin::Round),
+                (LineCap::Butt, LineJoin::Miter),
+            ] {
+                let mut images = Vec::new();
+                for extra in [false, true] {
+                    let mut scene = Scene::default();
+                    scene.insert_primitive(solid_quad(0., 0., 96., 96., gpui::white()));
+                    let line = |line_cap| {
+                        PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                            line_width: width,
+                            line_cap,
+                            line_join: join,
+                            ..Default::default()
+                        }))
+                    };
+                    let color = gpui::red().opacity(alpha);
+                    scene.insert_primitive(stroke_through(
+                        line(cap),
+                        &[
+                            (7.25, 22.8),
+                            (31.3, 20.8),
+                            (46.1, 24.8),
+                            (46.5, 25.1),
+                            (63.4, 29.7),
+                            (86.8, 28.2),
+                        ],
+                        color,
+                    )?);
+                    if width == 1. && alpha == 1. {
+                        // Just above the narrow far-cap threshold at 36°.
+                        // Try both directions at different pixel offsets.
+                        for (i, shift) in [0.05, 0.38, 0.64, 0.92].into_iter().enumerate() {
+                            let x = 10. + i as f32 * 19. + shift;
+                            let y = 42. + shift;
+                            for sign in [-1., 1.] {
+                                let mut points =
+                                    [(x, y), (x + 1.92, y), (x + 10.01017, y + sign * 5.87785)];
+                                if i % 2 == 0 {
+                                    points.reverse();
+                                }
+                                scene.insert_primitive(stroke_through(line(cap), &points, color)?);
+                            }
+                        }
+                    }
+                    if extra {
+                        scene.insert_primitive(stroke_through(
+                            line(LineCap::Square),
+                            &[(12., 80.), (84., 80.)],
+                            color,
+                        )?);
+                    }
+                    scene.finish();
+                    if matches!(STROKES.get(), Strokes::Segments) {
+                        let groups = scene.stroke_points(
+                            &mut Vec::new(),
+                            &mut Vec::new(),
+                            &mut Vec::new(),
+                            &mut Vec::new(),
+                        );
+                        assert_eq!(groups.len(), 1);
+                        assert_eq!(groups[0].simple_edges, !extra, "{width} {alpha} {cap:?}");
+                    }
+                    images.push(renderer.render_scene_to_image(&scene, device_size(96, 96))?);
+                }
+                for y in 0..52 {
+                    for x in 0..96 {
+                        assert_eq!(
+                            rgba_pixel(&images[0], x, y),
+                            rgba_pixel(&images[1], x, y),
+                            "{width} {alpha} {cap:?} at ({x}, {y})"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 /// A narrow cap or a bevel elsewhere in the scene selects the general
 /// edge shader. Both shaders must cover the same pixels on the wide lines.
 #[test]

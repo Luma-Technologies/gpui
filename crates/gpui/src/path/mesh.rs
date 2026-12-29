@@ -48,6 +48,7 @@ pub(crate) struct StrokeMesh {
     miter_limit: f32,
     /// The cap and the join, as in [`StrokePaint::shape`].
     shape: u32,
+    simple_edges: bool,
 }
 
 impl StrokeMesh {
@@ -58,6 +59,10 @@ impl StrokeMesh {
     /// The points, without the index of their stroke.
     pub(crate) fn points(&self) -> &[StrokePoint] {
         &self.points
+    }
+
+    pub(crate) fn simple_edges(&self) -> bool {
+        self.simple_edges
     }
 
     pub(crate) fn radius(&self) -> f32 {
@@ -256,7 +261,7 @@ pub(super) fn mesh_stroke(
         return Some(StrokeMesh::default());
     }
 
-    finish(&mut points, options, radius)?;
+    let simple_edges = finish(&mut points, options, radius)?;
 
     let corner = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
     let painted_bounds = if points.is_empty() {
@@ -280,6 +285,7 @@ pub(super) fn mesh_stroke(
         LineJoin::MiterClip => StrokePaint::JOIN_MITER_CLIP,
     };
     Some(StrokeMesh {
+        simple_edges,
         painted_bounds,
         points,
         radius,
@@ -331,7 +337,12 @@ const FAN_FLATNESS: f32 = 0.1;
 /// Returns nothing if segments can't draw the stroke: where its line turns back by more than
 /// [`WIDEST_SHARED_TURN`] at a corner with a tip, neither of the two segments there could tell
 /// what the tip covers. A butt cap too close to a turn also needs tiles to antialias its edge.
-fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> Option<()> {
+/// Returns whether the edge shader can skip clipped corners, reversals
+/// and overlap with a cap near a tight turn. Narrow opaque strokes
+/// can then also skip clipping to the neighboring segment's far cap.
+fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> Option<bool> {
+    let mut simple_edges = true;
+    let narrow = radius < StrokePaint::NARROW;
     // Fixed-size groups let the compiler normalize four directions at once.
     // The last point of each group starts the next one.
     let mut rest = &mut *points;
@@ -453,6 +464,46 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
         // A cap is at a point where a line starts, or at the one after its last segment. The
         // points that only tell where a closed line goes on repeat others.
         let is_cap = end < StrokePoint::END_JOIN_ROUND;
+        // A skipped join can be a copy used to close a contour. For narrow
+        // strokes require cos >= 0.8, so tan(angle / 2) is at most 1/3.
+        simple_edges &= if is_cap {
+            end != StrokePoint::END_SQUARE
+        } else {
+            !is_skipped
+                && cosine >= (if narrow { 0.8 } else { 0.5 })
+                && matches!(
+                    end,
+                    StrokePoint::END_JOIN_ROUND | StrokePoint::END_JOIN_MITER
+                )
+        };
+        if simple_edges && is_shared && (narrow || !fits) {
+            // The previous point already has its final kind. The next one
+            // still has its contour kind. Hidden ends act like butt caps.
+            let starts =
+                points[index - 1].kind & StrokePoint::END_MASK < StrokePoint::END_JOIN_ROUND;
+            let ends = matches!(points[index + 1].kind & KIND_MASK, CAP | HIDDEN);
+            if starts || ends {
+                let distance = if starts && ends {
+                    shortest
+                } else if starts {
+                    length_before
+                } else {
+                    length
+                };
+                simple_edges = if narrow {
+                    // Narrow opaque edges also omit far-cap clipping. The
+                    // adjacent strip extends at most reach / 3 past its joint
+                    // along its axis and reach across it. Project both onto
+                    // the capped segment and leave room for a whole pixel.
+                    fits && distance > PIXEL_REACH + reach * (0.35 + sine.abs())
+                } else {
+                    // Only translucent strokes use simple wide edges. Depth
+                    // chooses the owner. Project the cap's strip, padded by
+                    // a pixel, onto its neighbor to rule out overlap.
+                    radius >= 2.5 && (distance - 1.) * cosine > (radius + 1.) * sine.abs() + 1.
+                };
+            }
+        }
         // At a butt cap the solid middle must start a pixel's reach inside the
         // stroke. If the next turn is closer, its own middle can cover that
         // pixel too. Let tiles integrate the cap and the turn together.
@@ -495,6 +546,9 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
         before = after;
         length_before = length;
     }
+    if simple_edges {
+        return Some(true);
+    }
     // A reversal can expose a neighboring corner or be hidden by a later segment.
     for index in 1..points.len().saturating_sub(1) {
         let is_back = |point: &StrokePoint| {
@@ -528,7 +582,7 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
             points[index].kind |= StrokePoint::COVERED;
         }
     }
-    Some(())
+    Some(false)
 }
 
 /// A point of a line, and what is there: [`CAP`], [`JOIN`] or [`SMOOTH`].

@@ -718,6 +718,7 @@ impl Scene {
             let mut first_group = groups.len();
             // The draw order of the last stroke of this batch.
             let mut group_order = None;
+            let mut simple_tail = None;
             for index in strokes {
                 let stroke = &self.strokes[index];
                 let PathGeometry::Mesh(mesh) = &stroke.geometry else {
@@ -846,25 +847,60 @@ impl Scene {
                     // Leaves the depths as they are.
                     StrokeGroupKind::Blended => {}
                 }
+                let simple_edges = mesh.simple_edges()
+                    && matches!(stroke.paint.color.tag, BackgroundTag::Solid)
+                    && (kind == StrokeGroupKind::Translucent
+                        || (kind == StrokeGroupKind::Opaque && radius < StrokePaint::NARROW));
                 // Where edges are drawn once for all of the group, those of strokes that may
                 // overlap are drawn one after the other.
-                let joins_group = groups[first_group..].last().is_some_and(|group| {
+                const MIN_SIMPLE_POINTS: usize = 1024;
+                let mut start = index;
+                let mut first_point = first;
+                let mut joins_group = groups[first_group..].last().is_some_and(|group| {
                     group.mask == mask
                         && group.kind == kind
                         && match kind {
-                            StrokeGroupKind::Opaque => true,
+                            StrokeGroupKind::Opaque => {
+                                simple_edges
+                                    || !group.simple_edges
+                                    || group.points.len() < MIN_SIMPLE_POINTS
+                            }
                             StrokeGroupKind::Translucent | StrokeGroupKind::Blended => {
                                 group_order == Some(stroke.order)
                             }
                         }
                 });
+                // Split off a run of simple opaque strokes only once it is
+                // long enough to use the smaller shader. These strokes have
+                // no middles or fans, so only the point and stroke ranges
+                // move. Short runs stay in the general draw.
+                if joins_group
+                    && kind == StrokeGroupKind::Opaque
+                    && simple_edges
+                    && let Some(group) = groups.last_mut()
+                    && !group.simple_edges
+                {
+                    let (run, point, wide) =
+                        *simple_tail.get_or_insert((index, first, group.wide_uncut));
+                    if point_count - point >= MIN_SIMPLE_POINTS {
+                        group.strokes.end = run;
+                        group.points.end = point;
+                        group.wide_uncut = wide;
+                        start = run;
+                        first_point = point;
+                        joins_group = false;
+                    }
+                } else {
+                    simple_tail = None;
+                }
                 if !joins_group {
                     groups.push(StrokeGroup {
+                        simple_edges: true,
                         wide_uncut: true,
-                        strokes: index..index,
-                        points: first..first,
+                        strokes: start..index,
+                        points: first_point..first,
                         joints: first_joint..first_joint,
-                        middles: first..first,
+                        middles: first_point..first_point,
                         middle_joints: first_joint..first_joint,
                         resets: std::mem::replace(&mut reset, resets.len()..resets.len()),
                         kind,
@@ -876,6 +912,7 @@ impl Scene {
                     continue;
                 };
                 group.wide_uncut &= wide_uncut;
+                group.simple_edges &= simple_edges;
                 group.strokes.end = index + 1;
                 group.points.end = point_count;
                 group.joints.end = joints.len();
@@ -1863,6 +1900,10 @@ pub struct StrokeGroup {
     /// Every stroke has a radius of at least 2.5 device pixels and none
     /// of its joins are beveled or clipped.
     pub wide_uncut: bool,
+    /// The edges of these solid-color strokes need no tests for clipped
+    /// joins, reversals or a cap beside another segment. For opaque
+    /// strokes this also requires that no segment has a solid middle.
+    pub simple_edges: bool,
     /// What to draw for them.
     pub kind: StrokeGroupKind,
     /// What the strokes are clipped to.
@@ -2218,6 +2259,139 @@ mod tests {
                     point(0.6, if i % 2 == 0 { 0.8 } else { -0.8 })
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stroke_groups_only_skip_corner_work_when_all_segments_allow_it() -> anyhow::Result<()> {
+        use crate::{LineCap, LineJoin, PathBuilder, PathStyle, StrokeOptions, black, px};
+        let group = |width, cap, join, vertices: &[(f32, f32)]| -> anyhow::Result<StrokeGroup> {
+            let mut scene = Scene::default();
+            let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: width,
+                line_cap: cap,
+                line_join: join,
+                ..Default::default()
+            }));
+            for (index, &(x, y)) in vertices.iter().enumerate() {
+                if index == 0 {
+                    path.move_to(point(px(x), px(y)));
+                } else {
+                    path.line_to(point(px(x), px(y)));
+                }
+            }
+            scene.insert_primitive(PaintedPath::with_stroke_segments(
+                path.build()?,
+                1.,
+                ContentMask {
+                    bounds: Bounds::new(Point::default(), size(px(128.), px(64.))),
+                },
+                black().opacity(0.5).into(),
+            ));
+            scene.finish();
+            let groups = scene.stroke_points(
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            assert_eq!(groups.len(), 1);
+            Ok(groups.into_iter().next().unwrap())
+        };
+        let gentle = &[(10., 10.), (30., 10.), (50., 15.)];
+        let round =
+            |width, points: &[(f32, f32)]| group(width, LineCap::Round, LineJoin::Round, points);
+        assert!(round(1., gentle)?.simple_edges);
+        assert!(round(12., gentle)?.simple_edges);
+        assert!(!group(1., LineCap::Square, LineJoin::Round, gentle)?.simple_edges);
+        assert!(
+            !group(
+                12.,
+                LineCap::Butt,
+                LineJoin::Bevel,
+                &[(10., 10.), (30., 10.), (50., 30.)]
+            )?
+            .simple_edges
+        );
+        assert!(!round(12., &[(10., 10.), (30., 10.), (30., 30.)])?.simple_edges);
+        // At 36 degrees the far cap must be more than 1.898 px away.
+        for (length, simple) in [(1.88, false), (1.92, true)] {
+            let x = 10. + length;
+            let points = [(10., 10.), (x, 10.), (x + 8.09017, 15.87785)];
+            assert_eq!(round(1., &points)?.simple_edges, simple);
+        }
+        for (cosine, simple) in [(0.79_f32, false), (0.81, true)] {
+            let sine = (1. - cosine * cosine).sqrt();
+            let points = [
+                (10., 10.),
+                (30., 10.),
+                (30. + 10. * cosine, 10. + 10. * sine),
+            ];
+            assert_eq!(round(1., &points)?.simple_edges, simple);
+        }
+        // At this 30 degree turn the cap clears the next segment once
+        // its length exceeds 1 + (1 + 7 * 0.5) / cos(30 degrees).
+        for (length, simple) in [(6.1, false), (6.3, true)] {
+            let x = 10. + length;
+            let points = [(10., 10.), (x, 10.), (x + 0.866, 10.5), (40., 18.)];
+            assert_eq!(round(12., &points)?.simple_edges, simple);
+        }
+        // A cap beside a tight turn can cover the other segment.
+        for points in [
+            [(10., 10.), (11., 10.), (18., 14.)],
+            [(18., 14.), (11., 10.), (10., 10.)],
+        ] {
+            assert!(!round(12., &points)?.simple_edges);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_long_runs_of_simple_opaque_strokes_split_a_batch() -> anyhow::Result<()> {
+        use crate::{LineCap, PathBuilder, PathStyle, StrokeOptions, black, px};
+        for frequent in [true, false] {
+            let mut scene = Scene::default();
+            for i in 0..1500 {
+                let mut path =
+                    PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                        line_width: 1.,
+                        line_cap: if i == 750 || (frequent && i % 50 == 0) {
+                            LineCap::Square
+                        } else {
+                            LineCap::Round
+                        },
+                        ..Default::default()
+                    }));
+                path.move_to(point(px(4.), px(4.)));
+                path.line_to(point(px(20.), px(10.)));
+                scene.insert_primitive(PaintedPath::with_stroke_segments(
+                    path.build()?,
+                    1.,
+                    ContentMask {
+                        bounds: Bounds::new(Point::default(), size(px(32.), px(32.))),
+                    },
+                    black().into(),
+                ));
+            }
+            scene.finish();
+            let groups = scene.stroke_points(
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            if frequent {
+                assert_eq!(groups.len(), 1);
+                assert!(!groups[0].simple_edges);
+                continue;
+            }
+            assert_eq!(groups.len(), 3);
+            assert_eq!(groups[1].strokes, 750..751);
+            assert_eq!(groups[1].points, 1500..1502);
+            assert_eq!(groups[2].points, 1502..3000);
+            assert!(groups[0].simple_edges && groups[2].simple_edges);
+            assert!(!groups[1].simple_edges && groups[1].strokes.contains(&750));
         }
         Ok(())
     }

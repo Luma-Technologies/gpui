@@ -143,6 +143,9 @@ pub struct MetalRenderer {
     stroke_edges_pipeline_states: StrokePipelineStates,
     stroke_alone_edges_pipeline_states: StrokePipelineStates,
     stroke_wide_edges_pipeline_states: StrokePipelineStates,
+    stroke_simple_opaque_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    stroke_simple_pipeline_states: StrokePipelineStates,
+    stroke_simple_wide_pipeline_states: StrokePipelineStates,
     stroke_wide_opaque_pipeline_states: StrokePipelineStates,
     /// Sets depths back: see [`StrokeGroup::resets`].
     stroke_resets_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -150,6 +153,7 @@ pub struct MetalRenderer {
     /// and those of their edges as four each.
     stroke_middle_indices: Retained<ProtocolObject<dyn MTLBuffer>>,
     stroke_edge_indices: Retained<ProtocolObject<dyn MTLBuffer>>,
+    stroke_narrow_indices: Retained<ProtocolObject<dyn MTLBuffer>>,
     stroke_side_indices: Retained<ProtocolObject<dyn MTLBuffer>>,
     /// The same for one part of a fan: a triangle in the middle, and two for its edge.
     stroke_fan_middle_indices: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -402,6 +406,26 @@ impl MetalRenderer {
             "stroke_wide_edge_fragment",
             Some(Blending::STRAIGHT_ALPHA),
         )?;
+        let stroke_simple_opaque_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "stroke_segment_simple_opaque_edges",
+            "stroke_segment_vertex",
+            "stroke_simple_opaque_edge_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
+        let stroke_simple_pipeline_states = build_stroke_pipeline_states(
+            "simple_edges",
+            "",
+            "stroke_simple_edge_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
+        let stroke_simple_wide_pipeline_states = build_stroke_pipeline_states(
+            "simple_wide_edges",
+            "",
+            "stroke_simple_wide_edge_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
         let stroke_wide_opaque_pipeline_states = build_stroke_pipeline_states(
             "wide_opaque_edges",
             "",
@@ -439,6 +463,10 @@ impl MetalRenderer {
         let stroke_edge_indices = build_stroke_indices(&[
             0, 1, 4, 4, 1, 5, 2, 3, 6, 6, 3, 7, 0, 3, 1, 1, 3, 2, 4, 5, 7, 5, 6, 7,
         ])?;
+        // Without a middle or a clipped join the inner vertices coincide
+        // (1 with 2, 5 with 6). Omit the two degenerate triangles.
+        let stroke_narrow_indices =
+            build_stroke_indices(&[0, 1, 4, 4, 1, 5, 1, 3, 5, 5, 3, 7, 0, 3, 1, 4, 5, 7])?;
         // Along both sides only, for strokes whose ends are all drawn as fans.
         let stroke_side_indices = build_stroke_indices(&[0, 1, 4, 4, 1, 5, 2, 3, 6, 6, 3, 7])?;
         // The point, two vertices on the middle's side of the edge, and two outside.
@@ -600,10 +628,14 @@ impl MetalRenderer {
             stroke_edges_pipeline_states,
             stroke_alone_edges_pipeline_states,
             stroke_wide_edges_pipeline_states,
+            stroke_simple_opaque_pipeline_state,
+            stroke_simple_pipeline_states,
+            stroke_simple_wide_pipeline_states,
             stroke_wide_opaque_pipeline_states,
             stroke_resets_pipeline_state,
             stroke_middle_indices,
             stroke_edge_indices,
+            stroke_narrow_indices,
             stroke_side_indices,
             stroke_fan_middle_indices,
             stroke_fan_edge_indices,
@@ -1460,10 +1492,11 @@ impl MetalRenderer {
                     edges,
                 )),
                 Some((
-                    if group.wide_uncut {
-                        &self.stroke_wide_edges_pipeline_states
-                    } else {
-                        &self.stroke_alone_edges_pipeline_states
+                    match (group.simple_edges, group.wide_uncut) {
+                        (true, true) => &self.stroke_simple_wide_pipeline_states,
+                        (true, false) => &self.stroke_simple_pipeline_states,
+                        (false, true) => &self.stroke_wide_edges_pipeline_states,
+                        (false, false) => &self.stroke_alone_edges_pipeline_states,
                     },
                     &self.stroke_edges_state,
                     StrokePart::Sides,
@@ -1487,12 +1520,23 @@ impl MetalRenderer {
             ],
         };
         for (pipeline_states, depth_state, part, (points, joints)) in steps.into_iter().flatten() {
+            // Simple opaque strokes have neither middle triangles nor fans.
+            let narrow = matches!(part, StrokePart::Edges)
+                && group.kind == StrokeGroupKind::Opaque
+                && group.simple_edges
+                && group.middles.is_empty();
             let (indices, index_count, fan_indices, fan_index_count) = match part {
                 StrokePart::Middles => (
                     &self.stroke_middle_indices,
                     6,
                     &self.stroke_fan_middle_indices,
                     3,
+                ),
+                StrokePart::Edges if narrow => (
+                    &self.stroke_narrow_indices,
+                    18,
+                    &self.stroke_fan_edge_indices,
+                    6,
                 ),
                 StrokePart::Edges => (
                     &self.stroke_edge_indices,
@@ -1512,8 +1556,13 @@ impl MetalRenderer {
             }
             // Both are cheaper as indexed triangles than as instances. The shaders take the
             // segment or the part of a fan, and the corner, from the vertex index.
+            let segments = if narrow {
+                &self.stroke_simple_opaque_pipeline_state
+            } else {
+                &pipeline_states.segments
+            };
             let draws = [
-                (&pipeline_states.segments, indices, index_count, points),
+                (segments, indices, index_count, points),
                 (&pipeline_states.fans, fan_indices, fan_index_count, joints),
             ];
             for (pipeline_state, indices, index_count, pieces) in draws {
