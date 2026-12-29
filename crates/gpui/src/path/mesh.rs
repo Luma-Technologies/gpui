@@ -461,7 +461,7 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
         // At a butt cap the solid middle must start a pixel's reach inside the
         // stroke. If the next turn is closer, its own middle can cover that
         // pixel too. Let tiles integrate the cap and the turn together.
-        if end == StrokePoint::END_BUTT && has_fan {
+        if end == StrokePoint::END_BUTT && has_fan && radius >= StrokePaint::NARROW {
             let cap_length = if is_skipped { length_before } else { length };
             if cap_length < PIXEL_REACH {
                 let joins = if is_skipped {
@@ -1084,11 +1084,10 @@ impl Mesher<'_> {
             let (from, at) = (line[index - 1].position, line[index].position);
             let along = at - from;
             let back = line[index + 1].position - at;
-            let is_back = dot(along, back) < 0.
-                && cross(along, back).powi(2)
-                    <= STRAIGHT_SINE * STRAIGHT_SINE * dot(along, along) * dot(back, back);
             index += 1;
-            if !is_back {
+            // The first step back goes through the same rounding and angle
+            // checks as every subsequent step along this line.
+            if dot(along, back) >= 0. {
                 continue;
             }
             // All that follows along the same line, from the segment before the turn.
@@ -1104,16 +1103,21 @@ impl Mesher<'_> {
                     // Rounding a short step's endpoints to f32 can change its
                     // direction noticeably when the coordinates are large.
                     let at = line[next].position;
-                    let rounding = f64::from(f32::EPSILON) * at.x.abs().max(at.y.abs());
+                    let rounding = (f64::from(f32::EPSILON) * at.x.abs().max(at.y.abs()))
+                        .min(WIDEST_COVERED_GAP.into());
                     let sideways_squared = cross(step, along).powi(2);
                     let length_squared = dot(step, step);
                     let straight = sideways_squared <= STRAIGHT_SINE.powi(2) * length_squared;
                     let rounded = sideways_squared <= rounding.powi(2)
                         && sideways_squared <= MAX_ROUNDED_SINE.powi(2) * length_squared;
-                    cross(at - from, along).abs() > STRAIGHT_DISTANCE || !(straight || rounded)
+                    cross(at - from, along).abs() > STRAIGHT_DISTANCE.max(rounding)
+                        || !(straight || rounded)
                 })
                 .unwrap_or(line.len())
                 - 1;
+            if last < index {
+                continue;
+            }
             if let Some(kept) = self.far_ends(&line[first..=last], place) {
                 let kept_count = kept.len();
                 line.splice(first..=last, kept);

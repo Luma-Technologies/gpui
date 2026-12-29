@@ -1142,6 +1142,29 @@ fn two_short_legs_cover_the_inside_of_the_turn() -> Result<()> {
 }
 
 #[test]
+fn two_short_legs_cover_the_flat_edge_only_once() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut points = [(20.5, 20.), (24.5, 20.), (24.5, 24.)];
+        for _ in 0..2 {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 40., 40., gpui::white()));
+            scene.insert_primitive(stroke_through(
+                PathBuilder::stroke(px(12.)),
+                &points,
+                gpui::black(),
+            )?);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(40, 40))?;
+            let value = rgba_pixel(&image, 20, 19)[0];
+            assert!(value.abs_diff(128) < 15, "half-covered cap was {value}");
+            points.reverse();
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn a_flat_reversal_next_to_a_tight_turn_stops_at_the_turn() -> Result<()> {
     for_each_stroke_route(|| {
         let mut renderer = headless_renderer()?;
@@ -1195,32 +1218,35 @@ fn round_reversal_shows_past_a_nearby_butt_cap() -> Result<()> {
 fn retracing_at_large_coordinates_covers_the_same_line() -> Result<()> {
     for_each_stroke_route(|| {
         let mut renderer = headless_renderer()?;
-        let mut draw = |distances: &[f32]| -> Result<_> {
-            let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
-                line_width: 8.,
-                line_join: LineJoin::Bevel,
-                ..Default::default()
-            }));
-            path.move_to(point(px(2100.71), px(12.7)));
-            for &d in distances {
-                path.line_to(point(px(2100.71 + 0.8 * d), px(12.7 + 0.6 * d)));
-            }
-            let mask = ContentMask {
-                bounds: Bounds::new(Point::default(), gpui::size(px(2140.), px(40.))),
+        for (origin, dx, dy) in [(2100.71, 0.8, 0.6), (4100.71, 0.8, 0.6), (4200.2, 0.6, 0.8)] {
+            let mut draw = |distances: &[f32]| -> Result<_> {
+                let mut path =
+                    PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                        line_width: 8.,
+                        line_join: LineJoin::Bevel,
+                        ..Default::default()
+                    }));
+                path.move_to(point(px(origin), px(12.7)));
+                for &d in distances {
+                    path.line_to(point(px(origin + dx * d), px(12.7 + dy * d)));
+                }
+                let mask = ContentMask {
+                    bounds: Bounds::new(Point::default(), gpui::size(px(4240.), px(44.))),
+                };
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 4240., 44., gpui::white()));
+                scene.insert_primitive(painted(path.build()?, 1., mask, gpui::black().into()));
+                scene.finish();
+                renderer.render_scene_to_image(&scene, device_size(4240, 44))
             };
-            let mut scene = Scene::default();
-            scene.insert_primitive(solid_quad(0., 0., 2140., 40., gpui::white()));
-            scene.insert_primitive(painted(path.build()?, 1., mask, gpui::black().into()));
-            scene.finish();
-            renderer.render_scene_to_image(&scene, device_size(2140, 40))
-        };
-        let straight = draw(&[30.])?;
-        let retraced = draw(&[30., 10., 25., 24.6, 24.9, 5.])?;
-        for y in 8..36 {
-            for x in 2096..2130 {
-                let a = rgba_pixel(&straight, x, y)[0];
-                let b = rgba_pixel(&retraced, x, y)[0];
-                assert!(a.abs_diff(b) < 25, "({x}, {y}): {a} vs {b}");
+            let straight = draw(&[30.])?;
+            let retraced = draw(&[30., 10., 25., 24.6, 24.9, 5.])?;
+            for y in 8..42 {
+                for x in origin as usize - 5..origin as usize + 31 {
+                    let a = rgba_pixel(&straight, x, y)[0];
+                    let b = rgba_pixel(&retraced, x, y)[0];
+                    assert!(a.abs_diff(b) < 25, "({x}, {y}): {a} vs {b}");
+                }
             }
         }
         Ok(())
@@ -1266,22 +1292,29 @@ fn fractional_butt_caps_are_antialiased_next_to_a_turn() -> Result<()> {
     for_each_stroke_route(|| {
         let mut renderer = headless_renderer()?;
         for alpha in [1., 0.75] {
-            let mut points = [(20.4, 20.), (20.5, 20.), (24.946, 32.216)];
-            for _ in 0..2 {
-                let mut scene = Scene::default();
-                scene.insert_primitive(solid_quad(0., 0., 48., 48., gpui::white()));
-                scene.insert_primitive(stroke_through(
-                    PathBuilder::stroke(px(12.)),
-                    &points,
-                    gpui::black().opacity(alpha),
-                )?);
-                scene.finish();
-                let image = renderer.render_scene_to_image(&scene, device_size(48, 48))?;
-                for y in 15..20 {
-                    let share = (1. - f32::from(rgba_pixel(&image, 20, y)[0]) / 255.) / alpha;
-                    assert!((share - 0.6).abs() < 0.06, "row {y}: {share} at {alpha}");
+            for (mut points, expected) in [
+                ([(20.4, 20.), (20.5, 20.), (24.946, 32.216)], 0.6),
+                ([(20.14, 20.), (20.86, 20.), (40., 30.)], 0.86),
+            ] {
+                for _ in 0..2 {
+                    let mut scene = Scene::default();
+                    scene.insert_primitive(solid_quad(0., 0., 48., 48., gpui::white()));
+                    scene.insert_primitive(stroke_through(
+                        PathBuilder::stroke(px(12.)),
+                        &points,
+                        gpui::black().opacity(alpha),
+                    )?);
+                    scene.finish();
+                    let image = renderer.render_scene_to_image(&scene, device_size(48, 48))?;
+                    for y in 15..20 {
+                        let share = (1. - f32::from(rgba_pixel(&image, 20, y)[0]) / 255.) / alpha;
+                        assert!(
+                            (share - expected).abs() < 0.06,
+                            "row {y}: {share} at {alpha}"
+                        );
+                    }
+                    points.reverse();
                 }
-                points.reverse();
             }
         }
         Ok(())

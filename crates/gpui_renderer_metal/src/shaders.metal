@@ -1668,10 +1668,11 @@ float stroke_depth(uint stroke_id, constant StrokePaint *paints, bool is_middle,
 }
 
 // How far past the point of a flat cap its fan starts: where pixels are covered entirely before
-// the line that cuts the stroke off, but no further back than the middle of the segment.
-float stroke_flat_cap_start(uint end, float radius, float segment_length) {
+// the line that cuts the stroke off. At a tight turn the segment reaches the point of the
+// turn. Otherwise leave at least half the segment for the triangles at the other end.
+float stroke_flat_cap_start(uint end, float radius, float segment_length, bool tight_turn) {
   float cut_at = end == STROKE_END_SQUARE ? radius : 0.0;
-  return max(cut_at - STROKE_PIXEL_REACH, -0.5 * segment_length);
+  return max(cut_at - STROKE_PIXEL_REACH, -(tight_turn ? 1.0 : 0.5) * segment_length);
 }
 
 // How the segment that ends or starts at a point of the given kind is cut off straight there:
@@ -2017,11 +2018,12 @@ StrokeInput stroke_segment(uint vertex_id, constant StrokePoint *points,
   // vertices on the outside of the turn must meet on the same line as the outer ones.
   bool is_on_line = !is_tight_end ||
                     (!is_inside && !is_capped && (is_outer || (!is_cut_back && !is_cut_short)));
+  bool opposite_tight = is_end ? is_tight.x : is_tight.y;
   if (is_fanned && (!is_shared_end || !is_inside)) {
     // The line across the segment at the point. Before a flat cap, it is where pixels are
     // covered entirely.
     if (end == STROKE_END_BUTT || end == STROKE_END_SQUARE) {
-      offset += away * stroke_flat_cap_start(end, radius, segment_length);
+      offset += away * stroke_flat_cap_start(end, radius, segment_length, opposite_tight);
     }
   } else if (is_shared_end && is_on_line) {
     // On the line through the middle of the turn. The outer vertices are where the edges of both
@@ -2052,7 +2054,8 @@ StrokeInput stroke_segment(uint vertex_id, constant StrokePoint *points,
     // gets there.
     float back = is_shared_end && !is_cut_short
                      ? 0.0
-                     : max(cut_at - STROKE_PIXEL_REACH, -0.5 * segment_length);
+                     : stroke_flat_cap_start(end, radius, segment_length,
+                                             end == STROKE_END_BUTT && opposite_tight);
     offset += away * (is_outer ? cut_at + margin : back);
   }
   if (is_cut_back) {
@@ -2254,8 +2257,10 @@ StrokeInput stroke_fan(uint vertex_id, uint fan, constant StrokePoint *points,
     float side = ring < 2u ? -1.0 : 1.0;
     is_inner = !is_outer && (ring == 1u || ring == 2u);
     offset = normal * (side * across);
+    bool opposite_tight = (points[is_last ? before_id : point_id + 1u].kind & STROKE_POINT_TIGHT) != 0u;
     offset += away * (is_outer ? cut_at + STROKE_PIXEL_REACH + STROKE_PADDING
-                               : stroke_flat_cap_start(end, radius, points[segment_id].length));
+                               : stroke_flat_cap_start(end, radius, points[segment_id].length,
+                                                       opposite_tight));
   } else {
     return stroke_nothing();
   }
@@ -2709,8 +2714,11 @@ StrokeOwned stroke_owned(StrokeInput input, float4 turns, float2 local, float2 c
                           (input.ends & STROKE_ENDS_SQUARE_END) != 0u);
   bool2 is_other_stub = !is_alone && is_tight && caps == float2(0.0) && input.others < radius;
   // If both segments are short, neither can yield to the other unconditionally.
-  bool2 is_stub = !is_other_stub && !is_alone && is_tight && !is_round.yx && !is_joint.yx &&
-                  !is_square.yx && input.length < radius;
+  bool2 is_stub = !is_alone && is_tight && !is_round.yx && !is_joint.yx && !is_square.yx &&
+                  input.length < radius;
+  bool2 both_short = is_stub && is_other_stub;
+  is_stub = is_stub && !both_short;
+  is_other_stub = is_other_stub && !both_short;
   // Only beside the short one: past the point of the turn, there is the corner.
   float2 beside_others = float2(local.y * turns.x - local.x * turns.z,
                                 local_end.x * turns.w + local_end.y * turns.y);
