@@ -792,7 +792,7 @@ impl Scene {
                     (StrokeGroupKind::Blended, depth, depth)
                 };
                 let radius = mesh.radius();
-                // The shaders have no room to tell more of them apart.
+                // Match the paint limit used by stroke_point_count.
                 if paints.len() >= 1 << StrokePoint::STROKE_BITS {
                     continue;
                 }

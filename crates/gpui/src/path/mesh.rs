@@ -7,8 +7,9 @@
 //! fills the gap between them on the outside of the turn. The ends of a line get such a fan for
 //! their cap. [`StrokeMesh::fans`] lists the points with a fan.
 //!
-//! A pixel shader only runs along the edges, and all it needs comes with the triangle: how far
-//! the pixel is from the segment, and from the lines that cut it off at a flat end or a corner.
+//! Each edge triangle carries the index of the segment's first point. The pixel shader reads
+//! that point and its neighbors to measure the distance to the segment and to the lines that
+//! cut it off at a flat end or a corner. Middle triangles only need the paint index.
 //!
 //! Parts of a stroke overlap on the inside of tight turns and where it crosses itself. The depth
 //! buffer keeps them from blending with each other where that would show. The middle strips are

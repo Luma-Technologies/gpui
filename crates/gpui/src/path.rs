@@ -517,8 +517,7 @@ impl StrokePoint {
     pub const FAN_PART_SHIFT: u32 = 24;
     pub const FAN_COUNT_SHIFT: u32 = 28;
     pub const MAX_FAN_PARTS: u32 = 16;
-    /// How many bits [`StrokePoint::stroke`] can take. The shaders pass more along with it in
-    /// the bits above.
+    /// Number of bits the scene reserves for [`StrokePoint::stroke`] in the paint table.
     pub const STROKE_BITS: u32 = 24;
 }
 
