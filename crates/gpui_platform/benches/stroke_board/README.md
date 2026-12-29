@@ -65,3 +65,17 @@ First is frame 0, transition is frames 1–2 and warm starts at frame 3.
 Ratio CSVs divide candidate medians by baseline medians for every case.
 Recompute summaries from saved data with e.g.
 `script/stroke-board grid --summary-only`.
+
+## Additional windows
+
+Set `BOARD_SECOND_RENDERER=shared` or `BOARD_SECOND_RENDERER=reopened` when
+running a built binary directly. After all timed frames, the benchmark creates
+another renderer on the same device. The first renderer stays alive in shared
+mode and is dropped first in reopened mode. Construction time goes to stderr
+as `second_renderer_ns`. A submission of the last scene checks the new
+renderer outside that timer.
+
+```sh
+STROKE_BOARD=default,curve,191,1.25,12,grid,1 BOARD_SECOND_RENDERER=shared \
+    timeout 60 target/strokes/candidate.bin
+```

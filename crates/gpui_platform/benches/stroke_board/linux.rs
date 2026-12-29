@@ -283,5 +283,25 @@ pub(super) fn run() -> Result<()> {
             "{frame},{construction},{build},{wall},{thread},{gpu},{sync},{vertices},{fragments},{meshes},{total},{interval}"
         );
     }
+    // Measure another renderer after all of this one's timed submissions.
+    // The headless context keeps the device alive in both cases.
+    if let Ok(mode) = std::env::var("BOARD_SECOND_RENDERER") {
+        let first = match mode.as_str() {
+            "shared" => Some(renderer),
+            "reopened" => {
+                drop(renderer);
+                None
+            }
+            _ => anyhow::bail!("invalid BOARD_SECOND_RENDERER"),
+        };
+        let start = Instant::now();
+        let mut second = WgpuHeadlessRenderer::new()?;
+        let elapsed = start.elapsed().as_nanos();
+        second.render_scene(&scene, size)?;
+        let check = second.take_gpu_stats()?;
+        ensure!(check.frame_times.len() == 1 && check.frame_times[0].as_nanos() > 0);
+        eprintln!("second_renderer_ns={elapsed}");
+        drop(first);
+    }
     Ok(())
 }
