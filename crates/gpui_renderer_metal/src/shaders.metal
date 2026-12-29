@@ -1916,6 +1916,13 @@ float2 stroke_before_cut(float2 offset, float2 away, float2 before, float2 after
   return offset - away * clamp(over / max(half_sine, 1e-3), 0.0, 0.5 * segment_length);
 }
 
+// Matches the fourth part of a butt cap in StrokeMesh::fans. The segment and
+// the fan at the turn must agree on where the exposed edge starts.
+bool stroke_exposed(bool tight, uint far_kind, float other_length, float radius) {
+  return tight && (far_kind & STROKE_POINT_FANNED) != 0u &&
+         stroke_cap_kind(far_kind) == STROKE_CUT_BUTT && other_length < radius;
+}
+
 // The cosine of the widest turn at a corner whose tip is cut off that the segments are drawn up
 // to the tip of. `mesh.rs` has them overlap at wider ones: see `WIDEST_ROUND_SHARED_TURN`.
 constant float STROKE_WIDEST_POINTED_CLIP = -0.98;
@@ -1999,12 +2006,13 @@ StrokeInput stroke_segment(uint vertex_id, constant StrokePoint *points,
   // vertex, it doesn't, and the segment's edge shader tells what is covered there. A stroke
   // that shows what is below it needs what it covers entirely to tell its pieces apart.
   uint other_id = is_end ? point_id + 1u : max(point_id, 1u) - 1u;
-  uint far_cap = stroke_cap_kind(
-      stroke_point_kind(points[is_end ? point_id + 2u : other_id].kind, is_flat));
-  bool is_cut_short =
-      is_flat && end >= STROKE_END_JOIN_ROUND &&
-      (far_cap == STROKE_CUT_BUTT || far_cap == STROKE_CUT_SQUARE) &&
-      points[other_id].length + (far_cap == STROKE_CUT_SQUARE ? radius : 0.0) < across;
+  uint far_kind = stroke_point_kind(points[is_end ? point_id + 2u : other_id].kind, is_flat);
+  uint far_cap = stroke_cap_kind(far_kind);
+  bool is_cut_short = is_flat
+      ? end >= STROKE_END_JOIN_ROUND &&
+            (far_cap == STROKE_CUT_BUTT || far_cap == STROKE_CUT_SQUARE) &&
+            points[other_id].length + (far_cap == STROKE_CUT_SQUARE ? radius : 0.0) < across
+      : stroke_exposed(is_tight_end, far_kind, points[other_id].length, radius);
   bool is_on_line = !is_tight_end ||
                     (!is_inside && !is_capped && (is_outer || (!is_cut_join && !is_cut_short)));
   if (is_fanned && (!is_shared_end || !is_inside)) {
@@ -2144,7 +2152,9 @@ StrokeInput stroke_fan(uint vertex_id, uint fan, constant StrokePoint *points,
       first = float2(-before.y, before.x) * outside;
       last = float2(-after.y, after.x) * outside;
       onward = before;
-      turned = atan2(abs(turn), dot(before, after));
+      // A dot product of negative zero can give the wrong quadrant with fast atan2.
+      float cosine = dot(before, after);
+      turned = cosine == 0.0 ? 0.5 * M_PI_F : atan2(abs(turn), cosine);
       into_stroke = stroke_fan_center(kind, before, after, outside, inset);
     }
     // The outer vertices are far enough away for the side between them to be outside of the
@@ -2207,7 +2217,11 @@ StrokeInput stroke_fan(uint vertex_id, uint fan, constant StrokePoint *points,
     } else if (is_apart) {
       // And these are the ones on the inside. The triangles from there to the outside are what
       // is left of the segments between the cut and the lines across them.
-      offset = stroke_before_cut(-beside, away, before, after, limit, segment_length);
+      uint far_kind = points[is_first ? point_id + 1u : before_id].kind;
+      bool exposed = stroke_exposed((kind & STROKE_POINT_TIGHT) != 0u, far_kind,
+                                    points[is_first ? point_id : before_id].length, radius);
+      float back = exposed ? min(STROKE_PIXEL_REACH, 0.5 * segment_length) : 0.0;
+      offset = stroke_before_cut(-beside - away * back, away, before, after, limit, segment_length);
     } else {
       offset = into_stroke;
     }
@@ -2220,6 +2234,14 @@ StrokeInput stroke_fan(uint vertex_id, uint fan, constant StrokePoint *points,
     }
     // The line ends here if no segment starts here.
     bool is_last = (kind & STROKE_POINT_SKIPPED) != 0u;
+    if (part == 3u) {
+      // The extra strip across the adjacent segment's exposed end, using its own
+      // vertices so the edges meet exactly. Fan indices are 1,2,4 and 1,4,3.
+      uint other = is_last ? before_id - 1u : point_id + 1u;
+      uint column = uint4(1u, 2u, 0u, 3u)[vertex_id - 1u];
+      return stroke_segment(8u * other + (is_last ? 4u : 0u) + column, points, paints,
+                            viewport_size, false);
+    }
     segment_id = is_last ? before_id : point_id;
     float2 away = is_last ? before : -after;
     float2 normal = is_last ? float2(-before.y, before.x) : float2(-after.y, after.x);
@@ -3052,7 +3074,19 @@ float4 stroke_edge_color(StrokeInput input, constant StrokePaint *paints, bool i
                           from_turn.y * cosine - from_turn.x * sine);
     float along = is_after ? other.x : -other.x;
     float other_length = is_after ? input.others.y : input.others.x;
-    if (along > STROKE_PIXEL_REACH && along < other_length - STROKE_PIXEL_REACH) {
+    // A pixel cut by both the butt cap and the start of the next segment
+    // also contains the part beyond the cap that lies in that segment.
+    float cap = is_after ? cuts.x : cuts.y;
+    bool butt = !((is_after ? is_round.x : is_round.y) ||
+                  (input.ends & (is_after ? STROKE_ENDS_SQUARE_START : STROKE_ENDS_SQUARE_END)) != 0u);
+    if (is_alone && butt && input.length < piece.radius && cap < STROKE_PIXEL_REACH &&
+        abs(along) <= STROKE_PIXEL_REACH && along < other_length - STROKE_PIXEL_REACH &&
+        abs(local.y) < piece.radius - STROKE_PIXEL_REACH &&
+        abs(other.y) < piece.radius - STROKE_PIXEL_REACH) {
+      float2 into_other = (piece.along * cosine + piece.across * sine) * (is_after ? 1.0 : -1.0);
+      float2 past_cap = piece.along * (is_after ? -1.0 : 1.0);
+      share += stroke_inside(into_other, along, past_cap, -cap, piece.across, STROKE_UNCUT);
+    } else if (along > STROKE_PIXEL_REACH && along < other_length - STROKE_PIXEL_REACH) {
       float2 normal = (piece.across * cosine - piece.along * sine) * (other.y < 0.0 ? -1.0 : 1.0);
       float covered = stroke_strip(other.y, piece.radius, normal);
       // This segment's own edge in the pixel: around the point that it ends at, or else beside

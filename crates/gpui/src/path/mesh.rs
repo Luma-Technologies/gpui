@@ -92,6 +92,18 @@ impl StrokeMesh {
                         let cosine = before.x * after.x + before.y * after.y;
                         (sine.abs().atan2(cosine) / widest_part).ceil()
                     }
+                    // A short butt-capped segment can leave the next segment's end
+                    // exposed on the inside of a turn. Add the strip across that end.
+                    StrokePoint::END_BUTT => {
+                        let last = point.kind & StrokePoint::SKIPPED != 0;
+                        let joint = &self.points[if last { index - 1 } else { index + 1 }];
+                        let length = if last { joint.length } else { point.length };
+                        if joint.kind & StrokePoint::TIGHT != 0 && length < self.radius {
+                            4.
+                        } else {
+                            3.
+                        }
+                    }
                     _ => 3.,
                 };
                 let parts = (parts as u32).clamp(1, StrokePoint::MAX_FAN_PARTS);

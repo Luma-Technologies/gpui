@@ -1116,7 +1116,7 @@ fn corners_before_short_flat_ends_cover_as_much_of_each_pixel_as_they_should() -
 
 /// A line that starts or ends with a segment that is much shorter than the stroke is wide, at a
 /// flat cap: on the inside of the turn, the end of the longer segment shows past the short one,
-/// which opaque strokes used to fill as if the short one went on.
+/// which strokes used to fill as if the short one went on.
 #[test]
 fn ends_of_segments_show_past_short_flat_ends() -> Result<()> {
     for_each_stroke_route(|| {
@@ -1148,20 +1148,26 @@ fn ends_of_segments_show_past_short_flat_ends() -> Result<()> {
                 ..Default::default()
             };
             let parts = stroke_parts(&points, &options);
-            let path = PathBuilder::default().with_style(PathStyle::Stroke(options));
-            let mut scene = Scene::default();
-            scene.insert_primitive(solid_quad(0., 0., 48., 48., gpui::white()));
-            scene.insert_primitive(stroke_through(path, &points, gpui::black())?);
-            scene.finish();
-            let image = renderer.render_scene_to_image(&scene, device_size(48, 48))?;
-            for (x, y) in (0..48 * 48).map(|index| (index % 48, index / 48)) {
-                let expected = parts_share(&parts, x, y);
-                let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
-                assert!(
-                    (actual - expected).abs() < max_error,
-                    "({x}, {y}) is {actual} covered instead of {expected}: {length} long, \
-                     turns by {degrees}, {width} wide, last: {is_last}"
-                );
+            for alpha in [1., 0.75] {
+                let path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 48., 48., gpui::white()));
+                scene.insert_primitive(stroke_through(
+                    path,
+                    &points,
+                    gpui::black().opacity(alpha),
+                )?);
+                scene.finish();
+                let image = renderer.render_scene_to_image(&scene, device_size(48, 48))?;
+                for (x, y) in (0..48 * 48).map(|index| (index % 48, index / 48)) {
+                    let expected = parts_share(&parts, x, y);
+                    let actual = (1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.) / alpha;
+                    assert!(
+                        (actual - expected).abs() < max_error,
+                        "({x}, {y}) is {actual} covered instead of {expected}: {length} long, \
+                         turns by {degrees}, {width} wide, last: {is_last}, opacity: {alpha}"
+                    );
+                }
             }
         }
         Ok(())
@@ -1272,6 +1278,25 @@ fn short_sides_of_a_sharp_corner_cover_no_more_than_they_reach() -> Result<()> {
                     "({x}, {y}) is {actual} covered instead of {expected}: {width} wide"
                 );
             }
+        }
+        Ok(())
+    })
+}
+
+/// Both directions have a negative component, so their dot product can be negative zero.
+#[test]
+fn translucent_round_joins_cover_the_outside_of_right_angles() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        for length in [0.8, 10.] {
+            let points = [(20., 33.), (20., 20.), (20. - length, 20.)];
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 40., 40., gpui::white()));
+            scene.insert_primitive(round_stroke(12., &points, gpui::black().opacity(0.5))?);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(40, 40))?;
+            assert_pixel(&image, 24, 18, [128, 128, 128, 255]);
+            assert_pixel(&image, 25, 15, WHITE);
         }
         Ok(())
     })
