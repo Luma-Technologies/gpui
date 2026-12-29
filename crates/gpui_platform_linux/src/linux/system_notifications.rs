@@ -6,7 +6,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use futures::StreamExt as _;
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot}; // GAIA PATCH
+use futures::future::{Either, select}; // GAIA PATCH
 use gpui::{
     BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
     SystemNotificationResponse, Task,
@@ -18,7 +19,11 @@ const DEFAULT_ACTION: &str = "default";
 
 type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
 
+// GAIA PATCH: each outstanding post owns its own close request and acknowledgement.
+type Dismissal = oneshot::Sender<()>;
+
 pub(crate) struct SystemNotificationState {
+    pending: Vec<(SharedString, oneshot::Sender<Dismissal>)>, // GAIA PATCH
     response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
     response_receiver: Option<mpsc::UnboundedReceiver<SystemNotificationResponse>>,
     callback: ResponseCallback,
@@ -29,6 +34,7 @@ impl SystemNotificationState {
     pub(crate) fn new() -> Self {
         let (response_sender, response_receiver) = mpsc::unbounded();
         Self {
+            pending: Vec::new(), // GAIA PATCH
             response_sender,
             response_receiver: Some(response_receiver),
             callback: Rc::new(RefCell::new(None)),
@@ -37,7 +43,7 @@ impl SystemNotificationState {
     }
 
     pub(crate) fn show(
-        &self,
+        &mut self, // GAIA PATCH
         executor: &BackgroundExecutor,
         app_id: Option<&str>,
         app_name: Option<&str>,
@@ -47,43 +53,77 @@ impl SystemNotificationState {
 
         let sender = self.response_sender.clone();
         let tag = notification.tag;
-        // `show` connects to the session bus and `wait_for_action` blocks
-        // until the notification closes, so both run off the UI thread.
+        // GAIA PATCH: register before delivery so dismissal also covers an in-flight Notify.
+        let mut dismiss = self.track(tag.clone());
         executor
-            .dedicated()
-            .name("system-notification")
-            .spawn(move |_| async move {
-                match built.show() {
-                Ok(handle) => handle.wait_for_action(|action| {
-                    let action_id = match action {
-                        // Sent by `notify-rust` when the notification closes
-                        // without being activated.
-                        "__closed" => return,
-                        transport_id => {
-                            let Some(action_id) = response_action_id(transport_id, &action_ids)
-                            else {
-                                log::warn!(
-                                    "system notification returned unknown action {transport_id:?}"
-                                );
-                                return;
+            .spawn(async move {
+                if !matches!(dismiss.try_recv(), Ok(None)) {
+                    return;
+                }
+                let handle = match built.show_async().await {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        log::warn!("failed to show system notification: {error}");
+                        return;
+                    }
+                };
+                // Both futures borrow the same handle, keeping the original D-Bus connection.
+                let action = async {
+                    use notify_rust::NotificationResponse;
+                    let mut response = None;
+                    handle
+                        .wait_for_action_async(|event| {
+                            response = match event {
+                                NotificationResponse::Default => Some(None),
+                                NotificationResponse::Action(key) => {
+                                    response_action_id(key, &action_ids)
+                                }
+                                NotificationResponse::Closed(_)
+                                | NotificationResponse::Reply(_) => None,
                             };
-                            action_id
-                        }
-                    };
-                    sender
-                        .unbounded_send(SystemNotificationResponse { tag, action_id })
-                        .ok();
-                }),
-                Err(error) => log::warn!("failed to show system notification: {error}"),
+                        })
+                        .await;
+                    response
+                };
+                match select(dismiss, std::pin::pin!(action)).await {
+                    Either::Left((Ok(done), _)) => {
+                        handle.close_async().await;
+                        done.send(()).ok();
+                    }
+                    Either::Right((Some(action_id), _request)) => {
+                        sender
+                            .unbounded_send(SystemNotificationResponse { tag, action_id })
+                            .ok();
+                        // Some daemons leave the alert visible after ActionInvoked.
+                        handle.close_async().await;
+                    }
+                    Either::Left((Err(_), _)) | Either::Right((None, _)) => {}
                 }
             })
             .detach();
     }
 
-    pub(crate) fn dismiss(&self, _tag: &str) {
-        // The XDG notifications protocol only allows closing via the
-        // server-assigned id on a live handle, which `wait_for_action`
-        // consumes; stale notifications simply age out of the shade.
+    fn track(&mut self, tag: SharedString) -> oneshot::Receiver<Dismissal> {
+        self.pending.retain(|(_, request)| !request.is_canceled());
+        let (request, dismiss) = oneshot::channel();
+        self.pending.push((tag, request));
+        dismiss
+    }
+
+    pub(crate) fn dismiss(&mut self, executor: &BackgroundExecutor, tag: &str) -> Task<()> {
+        // Send synchronously. Dropping the returned task only stops waiting for completion.
+        let mut replies = Vec::new();
+        for (_, request) in self.pending.extract_if(.., |(key, _)| key.as_ref() == tag) {
+            let (done, reply) = oneshot::channel();
+            if request.send(done).is_ok() {
+                replies.push(reply);
+            }
+        }
+        executor.spawn(async move {
+            for reply in replies {
+                reply.await.ok();
+            }
+        })
     }
 
     pub(crate) fn on_response(
@@ -93,8 +133,7 @@ impl SystemNotificationState {
     ) {
         *self.callback.borrow_mut() = Some(callback);
 
-        // Responses arrive from per-notification threads; this task hands
-        // them to the registered callback on the main thread.
+        // GAIA PATCH: forward background responses to the callback on the main thread.
         if let Some(mut receiver) = self.response_receiver.take() {
             let callback = self.callback.clone();
             self._response_task = Some(executor.spawn(async move {
@@ -151,6 +190,24 @@ fn response_action_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // GAIA PATCH: a later post may reuse a tag while the first close is in flight.
+    #[gpui::test]
+    async fn dismissal_targets_only_existing_posts_with_the_tag(executor: BackgroundExecutor) {
+        let mut state = SystemNotificationState::new();
+        let first = state.track("thread".into());
+        let mut other = state.track("other".into());
+        let mut completion = state.dismiss(&executor, "thread");
+        let mut next = state.track("thread".into());
+        let done = first.await.unwrap();
+        assert!(futures::poll!(&mut completion).is_pending());
+        done.send(()).unwrap();
+        completion.await;
+        assert!(other.try_recv().unwrap().is_none());
+        drop(state.dismiss(&executor, "thread"));
+        assert!(next.try_recv().unwrap().is_some());
+        assert!(other.try_recv().unwrap().is_none());
+    }
 
     #[test]
     fn caller_action_ids_do_not_collide_with_transport_action_ids() {

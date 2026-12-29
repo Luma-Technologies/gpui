@@ -1009,8 +1009,12 @@ impl Platform for LinuxPlatform {
     }
 
     fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
-        self.with_common(|common| common.system_notifications.dismiss(tag));
-        Task::ready(())
+        // GAIA PATCH: wait for the desktop's CloseNotification call.
+        self.with_common(|common| {
+            common
+                .system_notifications
+                .dismiss(&common.foreground_executor.background_executor(), tag)
+        })
     }
 
     fn on_system_notification_response(
