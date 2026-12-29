@@ -52,10 +52,10 @@ sum_tree = { path = "crates/sum_tree", package = "gpui_sum_tree", version = "=0.
 font-kit = { git = "https://github.com/zed-industries/font-kit", rev = "94b0f28166665e8fd2f53ff6d268a14955c82269", package = "zed-font-kit", version = "0.14.1-zed", default-features = false }
 scap = { git = "https://github.com/zed-industries/scap", rev = "b5c86ec58dd4b6b7732bf6ac8be03d6b1f190a82", default-features = false, package = "zed-scap", version = "0.0.8-zed" }
 
-accesskit = { version = "0.24.0", features = ["enumn"] }
-accesskit_macos = "0.26.0"
-accesskit_unix = "0.22"
-accesskit_windows = "0.34"
+accesskit = { version = "0.25.2", features = ["enumn"] } # GAIA PATCH: backport the matching AccessKit crates from 61206332
+accesskit_macos = "0.27.3" # GAIA PATCH: backport the matching AccessKit crates from 61206332
+accesskit_unix = "0.24.2" # GAIA PATCH: backport the matching AccessKit crates from 61206332
+accesskit_windows = "0.35" # GAIA PATCH: backport the matching AccessKit crates from 61206332
 anyhow = "1.0.86"
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "inhibit", "open_uri", "file_chooser", "settings"] }
 async-channel = { version = "2.5", default-features = false }
