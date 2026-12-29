@@ -637,6 +637,7 @@ impl Scene {
         joints: &mut Vec<u32>,
         resets: &mut Vec<Bounds<ScaledPixels>>,
     ) -> Vec<StrokeGroup> {
+        points.reserve(self.stroke_point_count());
         self.write_stroke_points(paints, points.len(), |p| points.push(p), joints, resets)
     }
 
@@ -2155,6 +2156,57 @@ mod tests {
         assert_eq!(batches.len(), 2, "{batches:?}");
         assert_eq!(scene.paths.len(), 3);
         assert_eq!(scene.strokes.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn appending_strokes_preserves_point_indices_and_normalizes_every_segment() -> anyhow::Result<()>
+    {
+        use crate::{PathBuilder, black, px};
+
+        let mut paints = Vec::new();
+        let mut points = Vec::new();
+        let mut joints = Vec::new();
+        let mut resets = Vec::new();
+        // Exercise every tail length with zero, one and two groups of four.
+        for count in 2..=10 {
+            let mut scene = Scene::default();
+            let mut path = PathBuilder::stroke(px(2.));
+            path.move_to(point(px(10.), px(10.)));
+            for i in 1..count {
+                path.line_to(point(
+                    px(10. + 3. * i as f32),
+                    px(if i % 2 == 0 { 10. } else { 14. }),
+                ));
+            }
+            scene.insert_primitive(PaintedPath::with_stroke_segments(
+                path.build()?,
+                1.,
+                ContentMask {
+                    bounds: Bounds::new(Point::default(), size(px(64.), px(32.))),
+                },
+                black().opacity(0.5).into(),
+            ));
+            scene.finish();
+
+            let stroke = paints.len() as u32;
+            let start = points.len();
+            let end = start + count;
+            let groups = scene.stroke_points(&mut paints, &mut points, &mut joints, &mut resets);
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].points, start..end);
+            assert_eq!(groups[0].middles, start..end);
+            assert_eq!(points.len(), end + 1);
+            assert_eq!(points[end], StrokePoint::default());
+            for (i, segment) in points[start..end - 1].iter().enumerate() {
+                assert_eq!(segment.stroke, stroke);
+                assert_eq!(segment.length, 5.);
+                assert_eq!(
+                    segment.direction,
+                    point(0.6, if i % 2 == 0 { 0.8 } else { -0.8 })
+                );
+            }
+        }
         Ok(())
     }
 
