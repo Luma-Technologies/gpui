@@ -1367,6 +1367,64 @@ fn strokes_keep_their_order_among_other_primitives() -> Result<()> {
     })
 }
 
+/// However many quads a frame has, and so however little room there is between the depths of
+/// two of them, strokes that overlap are drawn one over the other, each only once where it
+/// crosses itself, and below the quads that follow.
+#[test]
+fn strokes_are_drawn_the_same_among_many_quads() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut images = Vec::new();
+        for quad_count in [0, 6000] {
+            let mut scene = Scene::default();
+            for _ in 0..quad_count {
+                scene.insert_primitive(solid_quad(0., 0., 1., 1., gpui::black()));
+            }
+            scene.insert_primitive(solid_quad(0., 0., 128., 128., gpui::white()));
+            for index in 0..24 {
+                // Crosses itself.
+                let (x, y) = (index as f32 * 0.7, index as f32 * 0.4);
+                let points = [
+                    (20. + x, 40. + y),
+                    (100. + x, 40. + y),
+                    (100. + x, 94. + y),
+                    (40. + x, 94. + y),
+                    (40. + x, 16. + y),
+                ];
+                let color = [gpui::red(), gpui::blue()][index % 2].opacity(0.3);
+                let path = if index % 3 == 0 {
+                    PathBuilder::stroke(px(10.))
+                } else {
+                    round_stroke_path(10.)
+                };
+                scene.insert_primitive(stroke_through(path, &points, color)?);
+            }
+            for index in 0..200 {
+                let x = 10. + (index % 50) as f32 * 2.;
+                let points = [(x, 110.), (x + 4., 122.), (x + 8., 106.)];
+                let color = [gpui::black(), gpui::green()][index % 2];
+                scene.insert_primitive(round_stroke(3., &points, color)?);
+            }
+            scene.insert_primitive(solid_quad(60., 30., 20., 90., gpui::yellow()));
+            scene.finish();
+            images.push(renderer.render_scene_to_image(&scene, device_size(128, 128))?);
+        }
+        for (x, y) in (0..128 * 128).map(|index| (index % 128, index / 128)) {
+            let [few, many] = [0, 1].map(|index| rgba_pixel(&images[index], x, y));
+            // Which of two pieces of an edge that are as deep in the stroke is drawn can depend
+            // on the depths, and they differ by less than a level.
+            assert!(
+                colors_match(few, many),
+                "({x}, {y}) is {many:?} among many quads instead of {few:?}"
+            );
+        }
+        assert_ne!(rgba_pixel(&images[1], 45, 45), WHITE);
+        assert_pixel(&images[1], 70, 45, rgba_pixel(&images[1], 70, 60));
+        assert_ne!(rgba_pixel(&images[1], 70, 45), WHITE);
+        Ok(())
+    })
+}
+
 /// A closed line that is only partly in sight keeps the corner that it starts and ends at,
 /// whether its far end is left out or not.
 #[test]

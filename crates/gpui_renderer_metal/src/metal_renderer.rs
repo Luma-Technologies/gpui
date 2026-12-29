@@ -142,6 +142,8 @@ pub struct MetalRenderer {
     stroke_edge_depths_pipeline_states: StrokePipelineStates,
     stroke_edges_pipeline_states: StrokePipelineStates,
     stroke_alone_edges_pipeline_states: StrokePipelineStates,
+    /// Sets depths back: see [`StrokeGroup::resets`].
+    stroke_resets_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// The corners of the middles of [`STROKE_SEGMENTS_PER_DRAW`] segments as two triangles each,
     /// and those of their edges as four each.
     stroke_middle_indices: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -165,6 +167,10 @@ pub struct MetalRenderer {
     stroke_edge_depths_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     /// Draws only at the depth that is there, where the stencil is clear, and sets it.
     stroke_edges_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    /// Writes greater depths, and marks the stencil where it does.
+    stroke_middles_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    /// Writes its depth wherever the stencil is marked, and clears it.
+    stroke_resets_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     composite_targets: CompositeTargets<CompositeTarget>,
@@ -374,6 +380,14 @@ impl MetalRenderer {
         // Without a pixel shader, so that the GPU only has the triangles to go through.
         let stroke_edge_depths_pipeline_states =
             build_stroke_pipeline_states("edge_depths", "depth_", "", Some(Blending::DEPTH_ONLY))?;
+        let stroke_resets_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "stroke_resets",
+            "stroke_reset_vertex",
+            "",
+            Some(Blending::DEPTH_ONLY),
+        )?;
         let stroke_alone_edges_pipeline_states = build_stroke_pipeline_states(
             "alone_edges",
             "",
@@ -501,19 +515,40 @@ impl MetalRenderer {
 
         let depth_write_state =
             build_depth_stencil_state(&device, MTLCompareFunction::Greater, true)?;
-        let stroke_edge_depths_state = build_stroke_edge_state(
+        // Each leaves `STROKE_DEPTH_MARK` where it writes a depth. The edges' also clears
+        // `STROKE_EDGE_MARK`, which is the bit below it.
+        let stroke_middles_state = build_stroke_state(
             &device,
             MTLCompareFunction::Greater,
             true,
             MTLCompareFunction::Always,
-            MTLStencilOperation::Zero,
+            u32::MAX,
+            MTLStencilOperation::Replace,
         )?;
-        let stroke_edges_state = build_stroke_edge_state(
+        let stroke_edge_depths_state = build_stroke_state(
+            &device,
+            MTLCompareFunction::Greater,
+            true,
+            MTLCompareFunction::Always,
+            u32::MAX,
+            MTLStencilOperation::Replace,
+        )?;
+        // `STROKE_DEPTH_MARK` has no `STROKE_EDGE_MARK`, and adding one sets it.
+        let stroke_edges_state = build_stroke_state(
             &device,
             MTLCompareFunction::Equal,
             false,
             MTLCompareFunction::Equal,
+            STROKE_EDGE_MARK,
             MTLStencilOperation::IncrementClamp,
+        )?;
+        let stroke_resets_state = build_stroke_state(
+            &device,
+            MTLCompareFunction::Always,
+            true,
+            MTLCompareFunction::Equal,
+            STROKE_DEPTH_MARK,
+            MTLStencilOperation::Zero,
         )?;
         let depth_test_state =
             build_depth_stencil_state(&device, MTLCompareFunction::Greater, false)?;
@@ -550,6 +585,7 @@ impl MetalRenderer {
             stroke_edge_depths_pipeline_states,
             stroke_edges_pipeline_states,
             stroke_alone_edges_pipeline_states,
+            stroke_resets_pipeline_state,
             stroke_middle_indices,
             stroke_edge_indices,
             stroke_side_indices,
@@ -568,6 +604,8 @@ impl MetalRenderer {
             depth_write_state,
             stroke_edge_depths_state,
             stroke_edges_state,
+            stroke_middles_state,
+            stroke_resets_state,
             depth_test_state,
             depth_texture: None,
             composite_targets: CompositeTargets::default(),
@@ -979,6 +1017,8 @@ impl MetalRenderer {
 
         self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+        // Only strokes look at the stencil.
+        command_encoder.setStencilReferenceValue(STROKE_DEPTH_MARK);
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
@@ -1288,6 +1328,27 @@ impl MetalRenderer {
         let Some([x, y, width, height]) = group.scissor(viewport_size) else {
             return;
         };
+        if !group.resets.is_empty() {
+            command_encoder.setRenderPipelineState(&self.stroke_resets_pipeline_state);
+            command_encoder.setDepthStencilState(Some(&self.stroke_resets_state));
+            // SAFETY: The uploaded bounds hold the group's range of them, and match the shader
+            // layout and slot. Metal retains the buffer, and writer.finish publishes its writes.
+            unsafe {
+                command_encoder.setVertexBuffer_offset_atIndex(
+                    Some(&instance_bindings.stroke_resets.buffer),
+                    instance_bindings.stroke_resets.offset,
+                    StrokeInputIndex::Resets as usize,
+                );
+                command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                    group.resets.len(),
+                    group.resets.start,
+                );
+            }
+            command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+        }
         if group.points.is_empty() {
             return;
         }
@@ -1322,7 +1383,7 @@ impl MetalRenderer {
             height: height as usize,
         });
         // See `StrokeGroupKind` for what these do.
-        let (test, write) = (&self.depth_test_state, &self.depth_write_state);
+        let (test, write) = (&self.depth_test_state, &self.stroke_middles_state);
         let middles = (&group.middles, &group.middle_joints);
         let edges = (&group.points, &group.joints);
         let steps = match group.kind {
@@ -1996,18 +2057,28 @@ enum StrokePart {
     Sides,
 }
 
-/// For the edges of strokes: tests and writes depth like [`build_depth_stencil_state`], and only
-/// draws where the stencil compares to zero as given. `operation` is what happens to the stencil
-/// where something is drawn.
-fn build_stroke_edge_state(
+/// The bit of the stencil that tells in which pixels an edge of a stroke was drawn already: see
+/// [`StrokeGroupKind::Translucent`].
+const STROKE_EDGE_MARK: u32 = 1;
+
+/// The bit of the stencil that tells in which pixels a stroke wrote a depth, and the reference
+/// value that every stroke is drawn with: see [`StrokeGroup::resets`].
+const STROKE_DEPTH_MARK: u32 = 2;
+
+/// For strokes: tests and writes depth like [`build_depth_stencil_state`], and only draws where
+/// the bits of the stencil that are in `stencil_bits` compare to those of [`STROKE_DEPTH_MARK`]
+/// as given. `operation` is what happens to the stencil where something is drawn.
+fn build_stroke_state(
     device: &ProtocolObject<dyn MTLDevice>,
     compare: MTLCompareFunction,
     write_depth: bool,
     stencil_compare: MTLCompareFunction,
+    stencil_bits: u32,
     operation: MTLStencilOperation,
 ) -> Result<Retained<ProtocolObject<dyn MTLDepthStencilState>>> {
     let stencil = MTLStencilDescriptor::new();
     stencil.setStencilCompareFunction(stencil_compare);
+    stencil.setReadMask(stencil_bits);
     stencil.setDepthStencilPassOperation(operation);
     let descriptor = MTLDepthStencilDescriptor::new();
     descriptor.setDepthCompareFunction(compare);
@@ -2046,6 +2117,7 @@ struct InstanceBindings {
     stroke_points: InstanceBinding,
     stroke_paints: InstanceBinding,
     stroke_joints: InstanceBinding,
+    stroke_resets: InstanceBinding,
     stroke_groups: Vec<StrokeGroup>,
     shadows: InstanceBinding,
     underlines: InstanceBinding,
@@ -2066,12 +2138,18 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
     let mut stroke_points = Vec::new();
     let mut stroke_paints = Vec::new();
     let mut stroke_joints = Vec::new();
-    let stroke_groups =
-        scene.stroke_points(&mut stroke_paints, &mut stroke_points, &mut stroke_joints);
+    let mut stroke_resets = Vec::new();
+    let stroke_groups = scene.stroke_points(
+        &mut stroke_paints,
+        &mut stroke_points,
+        &mut stroke_joints,
+        &mut stroke_resets,
+    );
     Ok(InstanceBindings {
         stroke_points: writer.write(&stroke_points)?,
         stroke_paints: writer.write(&stroke_paints)?,
         stroke_joints: writer.write(&stroke_joints)?,
+        stroke_resets: writer.write(&stroke_resets)?,
         stroke_groups,
         quads: writer.write(&scene.quads)?,
         path_tiles: writer.write(&path_tiles)?,
@@ -2294,6 +2372,7 @@ enum StrokeInputIndex {
     Points = 2,
     Paints = 3,
     Joints = 4,
+    Resets = 5,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

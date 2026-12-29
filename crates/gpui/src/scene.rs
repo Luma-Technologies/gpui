@@ -584,6 +584,10 @@ impl Scene {
     /// from it: each stroke has its own depths, between that of the quad before it and that of
     /// the next one. See [`StrokeGroupKind`] for what to draw with them.
     ///
+    /// Once the strokes between two quads took all the depths between them, the next ones start
+    /// over with the first. `resets` gets the bounds of the strokes before them, whose depths
+    /// have to be set back first: see [`StrokeGroup::resets`].
+    ///
     /// `joints` gets the parts of the fans of triangles for caps and joins, as
     /// [`StrokePoint::FAN_PART_SHIFT`] tells. See [`mesh`](crate::path::mesh).
     pub fn stroke_points(
@@ -591,6 +595,7 @@ impl Scene {
         paints: &mut Vec<StrokePaint>,
         points: &mut Vec<StrokePoint>,
         joints: &mut Vec<u32>,
+        resets: &mut Vec<Bounds<ScaledPixels>>,
     ) -> Vec<StrokeGroup> {
         let mut groups: Vec<StrokeGroup> = Vec::new();
         if self.strokes.is_empty() {
@@ -608,12 +613,19 @@ impl Scene {
         // The draw order of the strokes that share the last of those steps, and whether there is
         // room below them for edges that fall off.
         let mut span: Option<(DrawOrder, bool)> = None;
+        // The bounds of the strokes since the last quad whose depths weren't set back yet, and
+        // those in `resets` that the next group has to set back.
+        let mut drawn: Vec<Bounds<ScaledPixels>> = Vec::new();
+        let mut reset = resets.len()..resets.len();
         for batch in self.batches() {
             let strokes = match batch {
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
                     steps_taken = 0;
                     span = None;
+                    // All that follows is above the depths of these.
+                    drawn.clear();
+                    reset = resets.len()..resets.len();
                     continue;
                 }
                 PrimitiveBatch::Strokes(range) => range,
@@ -628,7 +640,7 @@ impl Scene {
                 | PrimitiveBatch::Composites(_) => continue,
             };
             // What is between two batches is drawn between their strokes, so a group is of one.
-            let first_group = groups.len();
+            let mut first_group = groups.len();
             // The draw order of the last stroke of this batch.
             let mut group_order = None;
             for index in strokes {
@@ -646,10 +658,18 @@ impl Scene {
                     } else {
                         STROKE_DEPTH_SPAN
                     };
-                    // Once they ran out, all that follows has to be above what is drawn without.
                     steps_taken = if steps_taken.saturating_add(taken) <= steps {
                         steps_taken + taken
+                    } else if taken <= steps {
+                        // They ran out, so this stroke starts over, in a group that first sets
+                        // back the depths of all that was drawn with them.
+                        resets.append(&mut drawn);
+                        reset.end = resets.len();
+                        first_group = groups.len();
+                        taken
                     } else {
+                        // There is no room for even one. What follows is above what is drawn
+                        // without, until a stroke that takes fewer starts over.
                         u32::MAX
                     };
                 }
@@ -663,7 +683,7 @@ impl Scene {
                     (kind, depth, depth - STROKE_DEPTH_MARGIN as f32 * step)
                 } else {
                     // The stroke is still above the ones before it, but where it overlaps itself,
-                    // it is drawn twice.
+                    // it is drawn twice. It is as deep as the next quad, which hides it.
                     let depth = quad_depth(quad_cursor, depth_scale);
                     (StrokeGroupKind::Blended, depth, depth)
                 };
@@ -706,10 +726,21 @@ impl Scene {
                     stroke: paint,
                 }));
                 let first_joint = joints.len();
-                if kind == StrokeGroupKind::Translucent {
-                    mesh.fans(first as u32, joints);
+                match kind {
+                    StrokeGroupKind::Translucent => mesh.fans(first as u32, joints),
+                    StrokeGroupKind::Opaque | StrokeGroupKind::Blended => {}
                 }
                 let mask = stroke.paint.content_mask.bounds;
+                match kind {
+                    StrokeGroupKind::Opaque | StrokeGroupKind::Translucent => {
+                        // All that the points reach, wherever the stroke was moved to since.
+                        let mut bounds = mesh.painted_bounds();
+                        bounds.origin += offset.map(ScaledPixels);
+                        drawn.push(bounds.intersect(&mask));
+                    }
+                    // Leaves the depths as they are.
+                    StrokeGroupKind::Blended => {}
+                }
                 // Where edges are drawn once for all of the group, those of strokes that may
                 // overlap are drawn one after the other.
                 let joins_group = groups[first_group..].last().is_some_and(|group| {
@@ -729,6 +760,7 @@ impl Scene {
                         joints: first_joint..first_joint,
                         middles: first..first,
                         middle_joints: first_joint..first_joint,
+                        resets: std::mem::replace(&mut reset, resets.len()..resets.len()),
                         kind,
                         mask,
                     });
@@ -1705,6 +1737,11 @@ pub struct StrokeGroup {
     pub middles: Range<usize>,
     /// See [`StrokeGroup::middles`].
     pub middle_joints: Range<usize>,
+    /// Where the bounds of the strokes before this group are, in what [`Scene::stroke_points`]
+    /// collected, whose depths this group starts over with. Before drawing it, set the depth
+    /// back to zero in every pixel of them in which a stroke wrote one: nothing that is drawn
+    /// later is below the strokes that did. Empty for most groups.
+    pub resets: Range<usize>,
     /// What to draw for them.
     pub kind: StrokeGroupKind,
     /// What the strokes are clipped to.
@@ -1734,9 +1771,10 @@ pub enum StrokeGroupKind {
     /// stencil. Where edges of a stroke overlap, that draws the one that is deepest inside of
     /// the stroke, and only one of those that are equally deep.
     Translucent,
-    /// The depths ran out, so all of a stroke is at [`StrokePaint::depth`]. Draw the middles and
-    /// then the edges once, blended, without writing depth or looking at the stencil. Where a
-    /// stroke overlaps itself, it is drawn twice.
+    /// There are too few depths between two quads for a stroke, or it has more points than fans
+    /// can tell apart, so all of it is at [`StrokePaint::depth`]. Draw the middles and then the
+    /// edges once, blended, without writing depth or looking at the stencil. Where a stroke
+    /// overlaps itself, it is drawn twice.
     Blended,
 }
 

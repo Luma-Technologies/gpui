@@ -2270,6 +2270,25 @@ vertex StrokeDepthInput stroke_segment_depth_vertex(
   return stroke_depth_only(stroke_segment(vertex_id, points, paints, viewport_size, false));
 }
 
+struct StrokeResetInput {
+  float4 position [[position]];
+};
+
+// A rectangle at depth zero over what a stroke reaches, and a pixel more for what is rounded:
+// see `StrokeGroup::resets`.
+vertex StrokeResetInput stroke_reset_vertex(
+    uint vertex_id [[vertex_id]],
+    uint reset_id [[instance_id]],
+    constant Bounds_ScaledPixels *resets [[buffer(StrokeInputIndex_Resets)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  Bounds_ScaledPixels bounds = resets[reset_id];
+  float2 position = float2(bounds.origin.x, bounds.origin.y) - 1. +
+                    unit_vertex * (float2(bounds.size.width, bounds.size.height) + 2.);
+  return StrokeResetInput{to_device_position_impl(position, viewport_size)};
+}
+
 // The parts of fans are listed, with eight vertex indices for each.
 vertex StrokeInput stroke_fan_vertex(
     uint vertex_id [[vertex_id]],
