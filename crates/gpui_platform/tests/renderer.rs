@@ -1788,6 +1788,59 @@ fn strokes_start_over_after_one_that_is_out_of_sight() -> Result<()> {
     })
 }
 
+/// A large stroke can end a render pass. The next stroke must still see the
+/// colors below it and stay behind an opaque rectangle painted above it.
+#[test]
+fn dense_strokes_preserve_color_and_quad_order() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    if !renderer.draws_stroke_segments() {
+        return Ok(());
+    }
+    for overlay in [false, true] {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+        let mut path = round_stroke_path(10.);
+        // Repeating a contour within a stroke should leave its coverage unchanged.
+        for _ in 0..4096 {
+            path.move_to(point(px(8.), px(32.)));
+            path.line_to(point(px(56.), px(32.)));
+        }
+        let mask = ContentMask {
+            bounds: Bounds::new(Point::default(), gpui::size(px(64.), px(64.))),
+        };
+        scene.insert_primitive(PaintedPath::with_stroke_segments(
+            path.build()?,
+            1.,
+            mask,
+            gpui::red().opacity(0.5).into(),
+        ));
+        let mut across = round_stroke_path(10.);
+        across.move_to(point(px(32.), px(8.)));
+        across.line_to(point(px(32.), px(56.)));
+        scene.insert_primitive(PaintedPath::with_stroke_segments(
+            across.build()?,
+            1.,
+            mask,
+            gpui::blue().opacity(0.5).into(),
+        ));
+        if overlay {
+            scene.insert_primitive(solid_quad(26., 26., 12., 12., gpui::black()));
+        }
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        assert_pixel(&image, 1, 1, WHITE);
+        assert_pixel(&image, 16, 32, [255, 128, 128, 255]);
+        assert_pixel(&image, 32, 16, [128, 128, 255, 255]);
+        assert_pixel(
+            &image,
+            32,
+            32,
+            if overlay { BLACK } else { [128, 64, 192, 255] },
+        );
+    }
+    Ok(())
+}
+
 /// The strokes of a layer share its place in the drawing order. Where they cross, they are
 /// still drawn one over the other in the order they were painted in, as they are without the
 /// layer: the second one used to be left out there.

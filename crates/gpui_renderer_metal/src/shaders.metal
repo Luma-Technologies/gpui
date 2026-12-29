@@ -1571,14 +1571,7 @@ constant uint STROKE_LEVELS = 129u;
 constant float STROKE_DEPTH_STEP = 1.0 / 16777216.0;
 // A distance to a line that cuts nothing off.
 constant float STROKE_UNCUT = 1e9;
-// What a vertex tells the pixels of its piece besides which stroke they are of, in the bits of
-// `StrokeInput::stroke_id` above that. For the start and for the end of a segment: whether it is
-// round there, whether the segments that meet there are too short for both to end at the line
-// through the middle of the turn on its inside, whether the inside of the turn is on the side of
-// the segment that `StrokeInput::local` counts up to, and whether the turn is
-// `StrokePoint::SMOOTH`.
-constant uint STROKE_ID_BITS = 24u;
-constant uint STROKE_ID_MASK = (1u << STROKE_ID_BITS) - 1u;
+// Segment flags for the start and end, computed by the edge shader.
 constant uint STROKE_ROUND_START = 1u;
 constant uint STROKE_ROUND_END = 2u;
 constant uint STROKE_TIGHT_START = 4u;
@@ -1589,32 +1582,30 @@ constant uint STROKE_CORNER_END = 32u;
 constant uint STROKE_SMOOTH_START = 64u;
 constant uint STROKE_SMOOTH_END = 128u;
 
-struct StrokeInput {
+// Keep the per-vertex payload small. The edge shader can recover the entire segment
+// from one point index. Middles only need the paint index.
+struct StrokeVertex {
   float4 position [[position, invariant]];
-  uint stroke_id [[flat]];
-  // How long the segment is.
-  float length [[flat]];
-  // Its direction.
-  float2 along [[flat]];
-  // The tangents of half of the angles that the line turns to the left at its start and at its
-  // end, or nothing where it doesn't go on: see `stroke_turns`.
-  float2 bends [[flat]];
-  // How long the segments before and after it are.
-  float2 others [[flat]];
-  // What cuts off the corners at its start and at its end, and the far ends of the segments
-  // before and after it: see `stroke_limits` and `stroke_caps`. Every number that the pixel
-  // shader is handed takes time for each pixel, so these are packed, and worked out there.
-  uint ends [[flat]];
-  // The point at its start. A pixel's center is exactly known, and so is where it is from this,
-  // which what is interpolated between vertices is not: see `stroke_local`.
-  float2 from [[flat]];
+  uint index [[flat]];
 };
 
-// What the pixel shader of the middle of a stroke needs, which is all covered: far less than
-// that of its edges, and the GPU keeps all of it for every triangle.
-struct StrokeMiddleInput {
-  float4 position [[position, invariant]];
-  uint stroke_id [[flat]];
+struct StrokeInput {
+  float4 position;
+  uint flags;
+  // How long the segment is.
+  float length;
+  // Its direction.
+  float2 along;
+  // The tangents of half of the angles that the line turns to the left at its start and at its
+  // end, or nothing where it doesn't go on: see `stroke_turns`.
+  float2 bends;
+  // How long the segments before and after it are.
+  float2 others;
+  // What cuts off the corners at its start and at its end, and the far ends of the segments
+  // before and after it. See `stroke_limits` and `stroke_caps`.
+  uint ends;
+  // The point at its start. See `stroke_local`.
+  float2 from;
 };
 
 // Without a pixel shader, only the place counts.
@@ -1622,14 +1613,7 @@ struct StrokeDepthInput {
   float4 position [[position, invariant]];
 };
 
-StrokeMiddleInput stroke_middle(StrokeInput input) {
-  StrokeMiddleInput output;
-  output.position = input.position;
-  output.stroke_id = input.stroke_id & STROKE_ID_MASK;
-  return output;
-}
-
-StrokeDepthInput stroke_depth_only(StrokeInput input) {
+StrokeDepthInput stroke_depth_only(StrokeVertex input) {
   StrokeDepthInput output;
   output.position = input.position;
   return output;
@@ -1641,17 +1625,8 @@ float2 stroke_local(StrokeInput input, float2 point) {
   return float2(dot(offset, input.along), dot(offset, float2(-input.along.y, input.along.x)));
 }
 
-StrokeInput stroke_nothing() {
-  StrokeInput output;
-  output.position = CULLED_POSITION;
-  output.stroke_id = 0u;
-  output.length = 0.0;
-  output.along = float2(1.0, 0.0);
-  output.bends = float2(0.0);
-  output.others = float2(0.0);
-  output.ends = 0u;
-  output.from = float2(0.0);
-  return output;
+StrokeVertex stroke_nothing() {
+  return StrokeVertex{CULLED_POSITION, 0u};
 }
 
 // The depth of a vertex of a stroke. Middles are at one depth. Edges are below it, and fall off
@@ -1806,7 +1781,6 @@ StrokeInput stroke_piece(uint point_id, constant StrokePoint *points, float mite
                          bool is_flat) {
   uint start_kind = stroke_point_kind(points[point_id].kind, is_flat);
   uint end_kind = stroke_point_kind(points[point_id + 1u].kind, is_flat);
-  uint stroke_id = points[point_id].stroke;
   uint2 ends = uint2(start_kind, end_kind) & STROKE_END_KIND_MASK;
   bool2 is_shared = bool2((start_kind & STROKE_POINT_SHARED) != 0u,
                           (end_kind & STROKE_POINT_SHARED) != 0u);
@@ -1863,7 +1837,7 @@ StrokeInput stroke_piece(uint point_id, constant StrokePoint *points, float mite
                (is_shared.y && ends.y > STROKE_END_JOIN_ROUND ? STROKE_CORNER_END : 0u) |
                ((start_kind & STROKE_POINT_SMOOTH) != 0u ? STROKE_SMOOTH_START : 0u) |
                ((end_kind & STROKE_POINT_SMOOTH) != 0u ? STROKE_SMOOTH_END : 0u);
-  output.stroke_id = stroke_id | flags << STROKE_ID_BITS;
+  output.flags = flags;
   return output;
 }
 
@@ -1928,9 +1902,9 @@ bool stroke_exposed(bool tight, uint far_kind, float other_length, float radius)
 // to the tip of. `mesh.rs` has them overlap at wider ones: see `WIDEST_ROUND_SHARED_TURN`.
 constant float STROKE_WIDEST_POINTED_CLIP = -0.98;
 
-StrokeInput stroke_segment(uint vertex_id, constant StrokePoint *points,
-                           constant StrokePaint *paints,
-                           constant Size_DevicePixels *viewport_size, bool is_middle) {
+StrokeVertex stroke_segment(uint vertex_id, constant StrokePoint *points,
+                            constant StrokePaint *paints,
+                            constant Size_DevicePixels *viewport_size, bool is_middle) {
   uint point_id = vertex_id >> 3u;
   bool is_end = (vertex_id & 4u) != 0u;
   uint column = vertex_id & 3u;
@@ -2063,7 +2037,8 @@ StrokeInput stroke_segment(uint vertex_id, constant StrokePoint *points,
   }
   float2 position = joint + offset;
 
-  StrokeInput output = stroke_piece(point_id, points, paints[stroke_id].miter_limit, is_flat);
+  StrokeVertex output;
+  output.index = is_middle ? stroke_id : point_id;
   output.position = to_device_position_impl(position, viewport_size);
   // A stroke that is narrower than a pixel covers none entirely.
   float level = is_outer ? -1.0 / 16.0 : min(radius / STROKE_PIXEL_REACH, 1.0);
@@ -2103,9 +2078,9 @@ float2 stroke_fan_center(uint kind, float2 before, float2 after, float outside, 
 // many parts the fan has from bit 28 on. Round ones have as many as it takes for their straight
 // sides to be near the circle, so that the depths of their edges fall off as the stroke does
 // around the point.
-StrokeInput stroke_fan(uint vertex_id, uint fan, constant StrokePoint *points,
-                       constant StrokePaint *paints,
-                       constant Size_DevicePixels *viewport_size, bool is_middle) {
+StrokeVertex stroke_fan(uint vertex_id, uint fan, constant StrokePoint *points,
+                        constant StrokePaint *paints,
+                        constant Size_DevicePixels *viewport_size, bool is_middle) {
   uint point_id = fan & 0xffffffu;
   uint part = (fan >> 24u) & 15u;
   uint part_count = ((fan >> 28u) & 15u) + 1u;
@@ -2264,8 +2239,8 @@ StrokeInput stroke_fan(uint vertex_id, uint fan, constant StrokePoint *points,
   } else {
     return stroke_nothing();
   }
-  StrokeInput output =
-      stroke_piece(segment_id, points, paints[stroke_id].miter_limit, false);
+  StrokeVertex output;
+  output.index = is_middle ? stroke_id : segment_id;
   // What is covered entirely has no vertex of a segment at the point. No pixel is drawn twice
   // for it.
   float2 position = joint + (is_middle && is_center ? into_stroke : offset);
@@ -2284,7 +2259,7 @@ float4 stroke_color(uint stroke_id, float2 position, constant StrokePaint *paint
   return background_color(prepare_background(paint.color), paint.color, paint.bounds, position);
 }
 
-vertex StrokeInput stroke_segment_vertex(
+vertex StrokeVertex stroke_segment_vertex(
     uint vertex_id [[vertex_id]],
     constant StrokePoint *points [[buffer(StrokeInputIndex_Points)]],
     constant StrokePaint *paints [[buffer(StrokeInputIndex_Paints)]],
@@ -2293,13 +2268,13 @@ vertex StrokeInput stroke_segment_vertex(
   return stroke_segment(vertex_id, points, paints, viewport_size, false);
 }
 
-vertex StrokeMiddleInput stroke_segment_middle_vertex(
+vertex StrokeVertex stroke_segment_middle_vertex(
     uint vertex_id [[vertex_id]],
     constant StrokePoint *points [[buffer(StrokeInputIndex_Points)]],
     constant StrokePaint *paints [[buffer(StrokeInputIndex_Paints)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]]) {
-  return stroke_middle(stroke_segment(vertex_id, points, paints, viewport_size, true));
+  return stroke_segment(vertex_id, points, paints, viewport_size, true);
 }
 
 // The edges, for where only their depths are drawn: see `StrokeGroupKind::Translucent`.
@@ -2332,7 +2307,7 @@ vertex StrokeResetInput stroke_reset_vertex(
 }
 
 // The parts of fans are listed, with eight vertex indices for each.
-vertex StrokeInput stroke_fan_vertex(
+vertex StrokeVertex stroke_fan_vertex(
     uint vertex_id [[vertex_id]],
     constant StrokePoint *points [[buffer(StrokeInputIndex_Points)]],
     constant StrokePaint *paints [[buffer(StrokeInputIndex_Paints)]],
@@ -2342,15 +2317,14 @@ vertex StrokeInput stroke_fan_vertex(
   return stroke_fan(vertex_id & 7u, joints[vertex_id >> 3u], points, paints, viewport_size, false);
 }
 
-vertex StrokeMiddleInput stroke_fan_middle_vertex(
+vertex StrokeVertex stroke_fan_middle_vertex(
     uint vertex_id [[vertex_id]],
     constant StrokePoint *points [[buffer(StrokeInputIndex_Points)]],
     constant StrokePaint *paints [[buffer(StrokeInputIndex_Paints)]],
     constant uint *joints [[buffer(StrokeInputIndex_Joints)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]]) {
-  return stroke_middle(
-      stroke_fan(vertex_id & 7u, joints[vertex_id >> 3u], points, paints, viewport_size, true));
+  return stroke_fan(vertex_id & 7u, joints[vertex_id >> 3u], points, paints, viewport_size, true);
 }
 
 vertex StrokeDepthInput stroke_fan_depth_vertex(
@@ -2390,9 +2364,9 @@ float stroke_strip(float across, float radius, float2 normal) {
 
 // What a stroke covers entirely.
 fragment float4 stroke_middle_fragment(
-    StrokeMiddleInput input [[stage_in]],
+    StrokeVertex input [[stage_in]],
     constant StrokePaint *paints [[buffer(StrokeInputIndex_Paints)]]) {
-  return stroke_color(input.stroke_id, input.position.xy, paints);
+  return stroke_color(input.index, input.position.xy, paints);
 }
 
 // A segment of a stroke as a pixel sees it, relative to the pixel's center: where the center is
@@ -2542,7 +2516,7 @@ float4 stroke_turns(float2 bends) {
 // where the center is from the start. Worked out from the center's exact place, the segments
 // to both sides of a turn get the same but for the sign.
 float2 stroke_cuts(StrokeInput input, float4 turns, float2 local, float radius) {
-  uint flags = input.stroke_id >> STROKE_ID_BITS;
+  uint flags = input.flags;
   bool2 is_round = bool2((flags & STROKE_ROUND_START) != 0u, (flags & STROKE_ROUND_END) != 0u);
   bool2 is_joint = bool2((flags & (STROKE_SMOOTH_START | STROKE_TIGHT_START)) != 0u,
                          (flags & (STROKE_SMOOTH_END | STROKE_TIGHT_END)) != 0u);
@@ -2684,7 +2658,7 @@ struct StrokeOwned {
 // one is nearer to.
 StrokeOwned stroke_owned(StrokeInput input, float4 turns, float2 local, float2 cuts,
                          float radius, bool is_alone) {
-  uint flags = input.stroke_id >> STROKE_ID_BITS;
+  uint flags = input.flags;
   bool2 is_round = bool2((flags & STROKE_ROUND_START) != 0u, (flags & STROKE_ROUND_END) != 0u);
   bool2 is_smooth = bool2((flags & STROKE_SMOOTH_START) != 0u, (flags & STROKE_SMOOTH_END) != 0u);
   bool2 is_tight = bool2((flags & STROKE_TIGHT_START) != 0u, (flags & STROKE_TIGHT_END) != 0u);
@@ -2929,9 +2903,12 @@ float stroke_ended(StrokePiece piece, StrokeEnd end, float straight, bool is_alo
 // Only parts of a stroke that are not next to each other can be drawn for the same pixel: where
 // it crosses itself, and where it turns so tightly that it meets itself again. Each of them
 // then covers its share of what the others left.
-float4 stroke_edge_color(StrokeInput input, constant StrokePaint *paints, bool is_alone) {
-  uint stroke_id = input.stroke_id & STROKE_ID_MASK;
-  uint flags = input.stroke_id >> STROKE_ID_BITS;
+float4 stroke_edge_color(StrokeVertex edge, constant StrokePoint *points,
+                         constant StrokePaint *paints, bool is_alone) {
+  uint stroke_id = points[edge.index].stroke;
+  StrokeInput input = stroke_piece(edge.index, points, paints[stroke_id].miter_limit, !is_alone);
+  input.position = edge.position;
+  uint flags = input.flags;
   bool2 is_round = bool2((flags & STROKE_ROUND_START) != 0u, (flags & STROKE_ROUND_END) != 0u);
   bool2 is_smooth = bool2((flags & STROKE_SMOOTH_START) != 0u, (flags & STROKE_SMOOTH_END) != 0u);
   bool2 is_tight = bool2((flags & STROKE_TIGHT_START) != 0u, (flags & STROKE_TIGHT_END) != 0u);
@@ -3125,18 +3102,20 @@ float4 stroke_edge_color(StrokeInput input, constant StrokePaint *paints, bool i
 }
 
 fragment float4 stroke_edge_fragment(
-    StrokeInput input [[stage_in]],
+    StrokeVertex edge [[stage_in]],
+    constant StrokePoint *points [[buffer(StrokeInputIndex_Points)]],
     constant StrokePaint *paints [[buffer(StrokeInputIndex_Paints)]]) {
-  return stroke_edge_color(input, paints, false);
+  return stroke_edge_color(edge, points, paints, false);
 }
 
 // The same, for strokes that show what is below them: see `StrokeGroupKind::Translucent`. The
 // depth buffer has left one piece of the stroke in each pixel, which is the one that reaches
 // the furthest into the stroke there, so it draws the pixel whether or not it is the nearest.
 fragment float4 stroke_alone_edge_fragment(
-    StrokeInput input [[stage_in]],
+    StrokeVertex edge [[stage_in]],
+    constant StrokePoint *points [[buffer(StrokeInputIndex_Points)]],
     constant StrokePaint *paints [[buffer(StrokeInputIndex_Paints)]]) {
-  return stroke_edge_color(input, paints, true);
+  return stroke_edge_color(edge, points, paints, true);
 }
 
 struct SurfaceVertexOutput {

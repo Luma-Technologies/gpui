@@ -987,39 +987,24 @@ impl MetalRenderer {
                     scene.composites().len(),
                 )
             })?;
-        let command_encoder = new_command_encoder_for_texture(
-            &frame.command_buffer,
-            texture,
-            depth_texture,
-            viewport_size,
-            MTLClearColor {
-                red: 0.,
-                green: 0.,
-                blue: 0.,
-                alpha: clear_alpha,
-            },
-        )?;
         let depth_scale = quad_depth_scale(scene.quads.len());
-        // SAFETY: Metal copies both values, which match every vertex shader's
-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
-        unsafe {
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&viewport_size).cast(),
-                mem::size_of_val(&viewport_size),
-                GlobalInputIndex::ViewportSize as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&depth_scale).cast(),
-                mem::size_of_val(&depth_scale),
-                GlobalInputIndex::DepthScale as usize,
-            );
-        }
-
+        let start_pass = |clear_alpha| {
+            let encoder = new_command_encoder_for_texture(
+                &frame.command_buffer,
+                texture,
+                depth_texture,
+                viewport_size,
+                depth_scale,
+                clear_alpha,
+            )?;
+            encoder.setStencilReferenceValue(STROKE_DEPTH_MARK);
+            Ok::<_, anyhow::Error>(encoder)
+        };
+        let mut command_encoder = start_pass(Some(clear_alpha))?;
         self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
-        // Only strokes look at the stencil.
-        command_encoder.setStencilReferenceValue(STROKE_DEPTH_MARK);
 
+        let mut stroke_pieces = 0;
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
         let mut stroke_groups = instance_bindings.stroke_groups.iter().peekable();
@@ -1072,6 +1057,22 @@ impl MetalRenderer {
                     while let Some(group) =
                         stroke_groups.next_if(|group| group.strokes.start < range.end)
                     {
+                        // Large stroke meshes can exhaust the space an Apple GPU has for
+                        // binned triangles on its first frame. Bound the work in each pass,
+                        // keeping all depth and stencil operations of a group together.
+                        // After the last quad, later groups only need the previous color.
+                        // Until then the opaque prepass can still hide them with depth.
+                        const PIECES_PER_PASS: usize = 24 * 1024;
+                        if self.is_apple_gpu
+                            && quad_cursor as usize == scene.quads.len()
+                            && stroke_pieces >= PIECES_PER_PASS
+                        {
+                            command_encoder.endEncoding();
+                            command_encoder = start_pass(None)?;
+                            command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                            stroke_pieces = 0;
+                        }
+                        stroke_pieces += group.points.len() + group.joints.len();
                         self.draw_strokes(
                             group,
                             instance_bindings,
@@ -1370,6 +1371,11 @@ impl MetalRenderer {
                 Some(&instance_bindings.stroke_joints.buffer),
                 instance_bindings.stroke_joints.offset,
                 StrokeInputIndex::Joints as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.stroke_points.buffer),
+                instance_bindings.stroke_points.offset,
+                StrokeInputIndex::Points as usize,
             );
             command_encoder.setFragmentBuffer_offset_atIndex(
                 Some(&instance_bindings.stroke_paints.buffer),
@@ -1873,7 +1879,8 @@ fn new_command_encoder_for_texture(
     texture: &ProtocolObject<dyn MTLTexture>,
     depth_texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
-    clear_color: MTLClearColor,
+    depth_scale: f32,
+    clear_alpha: Option<f64>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
@@ -1884,8 +1891,17 @@ fn new_command_encoder_for_texture(
     };
     color_attachment.setTexture(Some(texture));
     color_attachment.setStoreAction(MTLStoreAction::Store);
-    color_attachment.setLoadAction(MTLLoadAction::Clear);
-    color_attachment.setClearColor(clear_color);
+    if let Some(alpha) = clear_alpha {
+        color_attachment.setLoadAction(MTLLoadAction::Clear);
+        color_attachment.setClearColor(MTLClearColor {
+            red: 0.,
+            green: 0.,
+            blue: 0.,
+            alpha,
+        });
+    } else {
+        color_attachment.setLoadAction(MTLLoadAction::Load);
+    }
 
     let depth_attachment = render_pass_descriptor.depthAttachment();
     depth_attachment.setTexture(Some(depth_texture));
@@ -1910,6 +1926,20 @@ fn new_command_encoder_for_texture(
         znear: 0.0,
         zfar: 1.0,
     });
+    // SAFETY: Metal copies both values, which match every vertex shader's
+    // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+    unsafe {
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(&viewport_size).cast(),
+            mem::size_of_val(&viewport_size),
+            GlobalInputIndex::ViewportSize as usize,
+        );
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(&depth_scale).cast(),
+            mem::size_of_val(&depth_scale),
+            GlobalInputIndex::DepthScale as usize,
+        );
+    }
     Ok(command_encoder)
 }
 
