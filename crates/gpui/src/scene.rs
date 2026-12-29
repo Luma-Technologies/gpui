@@ -307,6 +307,31 @@ impl Scene {
             self.push_primitive(primitive, order);
         }
         if self.strokes.len() - first_stroke > 1 {
+            // A layer gives all its strokes the same order. In a long run of
+            // translucent strokes, even a single overlap ends a draw group.
+            // Use the same overlap ordering as outside layers to bring
+            // independent strokes together. Keep tiles and opaque runs in
+            // place, and leave the recorded layer primitives untouched.
+            let strokes = &mut self.strokes[first_stroke..];
+            for run in strokes.chunk_by_mut(|a, b| {
+                a.path_group == b.path_group && !a.is_opaque() && !b.is_opaque()
+            }) {
+                // Amortize the spatial index and sort over a substantial run.
+                if run.len() < 64 {
+                    continue;
+                }
+                let mut tree = BoundsTree::default();
+                let kind = PrimitiveKind::Stroke;
+                for stroke in run.iter_mut() {
+                    stroke.order = tree.insert(stroke.bounds, kind, kind.max_shared_kind());
+                }
+                if !run.is_sorted_by_key(|stroke| stroke.order) {
+                    run.sort_by_cached_key(|stroke| stroke.order);
+                }
+                for stroke in run {
+                    stroke.order = order;
+                }
+            }
             self.layered_stroke_orders.push(order);
         }
     }
@@ -2445,6 +2470,48 @@ mod tests {
             assert_eq!(groups[0].strokes, 0..2);
             assert!(!groups[0].wide_uncut, "{join:?}");
             assert!(groups[1].wide_uncut, "{join:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_stack_pairs_in_a_layer_take_two_groups() -> anyhow::Result<()> {
+        use crate::{PathBuilder, black, px};
+        let mut scene = Scene::default();
+        scene.push_layer();
+        for col in 0..64 {
+            for alpha in [0.25, 0.75] {
+                let x = px(10. + col as f32 * 20.);
+                let mut path = PathBuilder::stroke(px(2.));
+                path.move_to(point(x, px(10.)));
+                path.line_to(point(x, px(40.)));
+                scene.insert_primitive(PaintedPath::with_stroke_segments(
+                    path.build()?,
+                    1.,
+                    ContentMask {
+                        bounds: Bounds::new(Point::default(), size(px(1280.), px(50.))),
+                    },
+                    black().opacity(alpha).into(),
+                ));
+            }
+        }
+        scene.pop_layer();
+        scene.finish();
+        let groups = scene.stroke_points(
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert_eq!(groups.len(), 2);
+        for (group, alpha) in groups.iter().zip([0.25, 0.75]) {
+            let strokes = &scene.strokes[group.strokes.clone()];
+            assert_eq!(strokes.len(), 64);
+            assert!(
+                strokes
+                    .iter()
+                    .all(|stroke| stroke.paint.color.solid.a == alpha)
+            );
         }
         Ok(())
     }
