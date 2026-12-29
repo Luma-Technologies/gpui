@@ -1796,6 +1796,10 @@ uint stroke_far_reach(uint point_id, constant StrokePoint *points, float miter_l
 // The tangent of half of the angle that a line turns by, for its sine and cosine: endless
 // where it turns right back, which `f32` can still tell the sine and cosine of.
 constant float STROKE_BEND_BACK = 1e9;
+// How far apart two segments are at most where the shorter one ends, in device pixels, for the
+// turn between them to count as one right back. The cosine of a turn that is nearly one tells
+// nothing of its angle, but the sine does, and long segments are apart by more than this.
+constant float STROKE_BACK_GAP = 1.0 / 64.0;
 
 StrokeInput stroke_piece(uint point_id, constant StrokePoint *points, float miter_limit,
                          bool is_flat) {
@@ -1841,8 +1845,12 @@ StrokeInput stroke_piece(uint point_id, constant StrokePoint *points, float mite
   float2 sines = float2(previous.x * along.y - previous.y * along.x,
                         along.x * next.y - along.y * next.x);
   float2 cosines = float2(dot(previous, along), dot(along, next));
+  bool2 is_back = abs(sines) * min(output.others, float2(segment_length)) <= STROKE_BACK_GAP;
   float2 bends = select(sines / max(1.0 + cosines, 1e-6),
-                        select(float2(-STROKE_BEND_BACK), float2(STROKE_BEND_BACK), sines >= 0.0),
+                        select((1.0 - cosines) / select(sines, float2(1.0), is_back),
+                               select(float2(-STROKE_BEND_BACK), float2(STROKE_BEND_BACK),
+                                      sines >= 0.0),
+                               is_back),
                         1.0 + cosines <= 1e-6);
   output.bends = select(float2(0.0), bends, is_shared);
   bool2 is_rounded = bool2(is_shared.x && (start_kind & STROKE_POINT_ROUNDED) != 0u,

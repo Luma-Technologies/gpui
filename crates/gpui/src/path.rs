@@ -500,9 +500,11 @@ impl StrokePoint {
     /// point or towards a line across it.
     pub const FANNED: u32 = 1 << 8;
     /// At a round turn or one that is cut off straight: the line turns right back, as far as
-    /// `f32` can tell, so the segments before and after it lie on top of each other. For a
-    /// stroke with [`StrokePaint::FLAT`], it counts as a [`StrokePoint::TIGHT`] turn of half a
-    /// circle, so that each pixel beside both is drawn for one of them. Any other stroke leaves
+    /// the cosine of the turn can tell in `f32`, so the segments before and after it lie on top
+    /// of each other. For a stroke with [`StrokePaint::FLAT`], it counts as a
+    /// [`StrokePoint::TIGHT`] turn, so that each pixel beside both is drawn for one of them: of
+    /// half a circle where the two are next to no distance apart, and else of the angle that
+    /// the sine tells, as long segments are apart by some of a pixel. Any other stroke leaves
     /// one piece in each pixel anyway, and has each of the two end at the point.
     pub const REVERSED: u32 = 1 << 9;
     /// At a [`StrokePoint::REVERSED`] point: the line turns right back again at the next point,

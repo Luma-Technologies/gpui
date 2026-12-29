@@ -96,6 +96,9 @@ pub struct Scene {
     /// First-seen `(NativeViewId, HitboxId)` pairs in exact paint order, used by
     /// `keep_first_painted_native_views` when a native view is painted more than once.
     native_view_paint_order: SmallVec<[(NativeViewId, HitboxId); 4]>,
+    /// The draw orders that more than one stroke of a layer has. Unlike other strokes that share
+    /// a draw order, those may overlap. Sorted once the scene is finished.
+    layered_stroke_orders: Vec<DrawOrder>,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
     pub paths: Vec<PaintedPath>,
@@ -128,6 +131,7 @@ impl Scene {
         self.open_composite = None;
         self.layer_primitives.clear();
         self.native_view_paint_order.clear();
+        self.layered_stroke_orders.clear();
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.layers.clear();
@@ -229,11 +233,8 @@ impl Scene {
         let order =
             self.primitive_bounds
                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
-        for range in layer.primitives {
-            for primitive in &layer_primitives[range] {
-                self.push_primitive(primitive, order);
-            }
-        }
+        let primitives = layer.primitives.into_iter();
+        self.push_layer_primitives(primitives.flat_map(|range| &layer_primitives[range]), order);
     }
 
     fn record_native_view_paint(&mut self, id: NativeViewId, hitbox_id: HitboxId) {
@@ -281,8 +282,21 @@ impl Scene {
         let order = self
             .primitive_bounds
             .insert(bounds, max_kind, max_shared_kind);
+        self.push_layer_primitives(primitives.iter().copied(), order);
+    }
+
+    /// Pushes primitives of a layer, which share its place in the drawing order.
+    fn push_layer_primitives<'a>(
+        &mut self,
+        primitives: impl Iterator<Item = &'a Primitive>,
+        order: DrawOrder,
+    ) {
+        let first_stroke = self.strokes.len();
         for primitive in primitives {
             self.push_primitive(primitive, order);
+        }
+        if self.strokes.len() - first_stroke > 1 {
+            self.layered_stroke_orders.push(order);
         }
     }
 
@@ -391,11 +405,20 @@ impl Scene {
                                 header.max_kind,
                                 header.max_shared_kind,
                             );
-                            for op in &rest[..body_len] {
-                                if let PaintOperation::Primitive(primitive) = op {
-                                    self.push_primitive(primitive, order);
-                                }
-                            }
+                            let body = rest[..body_len].iter();
+                            self.push_layer_primitives(
+                                body.filter_map(|operation| match operation {
+                                    PaintOperation::Primitive(primitive) => Some(primitive),
+                                    PaintOperation::AnimatedSprite(..)
+                                    | PaintOperation::FlatLayer(_)
+                                    | PaintOperation::StartLayer
+                                    | PaintOperation::EndLayer
+                                    | PaintOperation::StartComposite(_)
+                                    | PaintOperation::EndComposite
+                                    | PaintOperation::Child(_) => None,
+                                }),
+                                order,
+                            );
                         }
                         // Skip the layer body and its matching trailing EndLayer.
                         operations = &rest[body_len + 1..];
@@ -456,6 +479,8 @@ impl Scene {
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
         self.paths.sort_by_key(|path| path.order);
         self.strokes.sort_by_key(|stroke| stroke.order);
+        self.layered_stroke_orders.sort_unstable();
+        self.layered_stroke_orders.dedup();
         sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
         sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
@@ -610,9 +635,9 @@ impl Scene {
         let mut quad_cursor = 0;
         // The steps that the strokes since the last quad took.
         let mut steps_taken = 0_u32;
-        // The draw order of the strokes that share the last of those steps, and whether there is
-        // room below them for edges that fall off.
-        let mut span: Option<(DrawOrder, bool)> = None;
+        // The draw order of the strokes that share the last of those steps, whether there is room
+        // below them for edges that fall off, and the bounds of all of them.
+        let mut span: Option<(DrawOrder, bool, Bounds<ScaledPixels>)> = None;
         // The bounds of the strokes since the last quad whose depths weren't set back yet, and
         // those in `resets` that the next group has to set back.
         let mut drawn: Vec<Bounds<ScaledPixels>> = Vec::new();
@@ -649,10 +674,32 @@ impl Scene {
                     continue;
                 };
                 let is_opaque = stroke.is_opaque();
-                // Strokes with the same draw order don't overlap, so they share their depths.
-                if span.is_none_or(|(order, falls)| order != stroke.order || (!is_opaque && !falls))
-                {
-                    span = Some((stroke.order, !is_opaque));
+                let offset = stroke.offset;
+                let mask = stroke.paint.content_mask.bounds;
+                // All that the points reach, wherever the stroke was moved to since.
+                let mut bounds = mesh.painted_bounds();
+                bounds.origin += offset.map(ScaledPixels);
+                let bounds = bounds.intersect(&mask);
+                // Strokes with the same draw order share their depths, as they don't overlap:
+                // except for those of a layer, which may. One that does is above the others.
+                let (shares, overlaps) = match &mut span {
+                    Some((order, falls, covered)) if *order == stroke.order => {
+                        let overlaps = covered.intersects(&bounds)
+                            && self
+                                .layered_stroke_orders
+                                .binary_search(&stroke.order)
+                                .is_ok();
+                        *covered = covered.join(&bounds);
+                        (!overlaps && (is_opaque || *falls), overlaps)
+                    }
+                    Some(_) | None => (false, false),
+                };
+                if overlaps {
+                    // It isn't drawn together with them either.
+                    group_order = None;
+                }
+                if !shares {
+                    span = Some((stroke.order, !is_opaque, bounds));
                     let taken = if is_opaque {
                         STROKE_FLAT_DEPTH_SPAN
                     } else {
@@ -717,7 +764,6 @@ impl Scene {
                         },
                 });
                 let first = points.len();
-                let offset = stroke.offset;
                 points.extend(mesh.points().iter().map(|point| StrokePoint {
                     position: point.position + offset,
                     direction: point.direction,
@@ -730,14 +776,8 @@ impl Scene {
                     StrokeGroupKind::Translucent => mesh.fans(first as u32, joints),
                     StrokeGroupKind::Opaque | StrokeGroupKind::Blended => {}
                 }
-                let mask = stroke.paint.content_mask.bounds;
                 match kind {
-                    StrokeGroupKind::Opaque | StrokeGroupKind::Translucent => {
-                        // All that the points reach, wherever the stroke was moved to since.
-                        let mut bounds = mesh.painted_bounds();
-                        bounds.origin += offset.map(ScaledPixels);
-                        drawn.push(bounds.intersect(&mask));
-                    }
+                    StrokeGroupKind::Opaque | StrokeGroupKind::Translucent => drawn.push(bounds),
                     // Leaves the depths as they are.
                     StrokeGroupKind::Blended => {}
                 }

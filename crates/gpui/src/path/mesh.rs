@@ -296,6 +296,10 @@ const SHORTEST_SMOOTH_SIDE: f32 = 0.25;
 /// in reaches.
 const SHORTEST_PASS: f32 = 1.5;
 
+/// How far beside such a turn that segment passes at most, in device pixels. The stroke shows
+/// past its edge by as much where it goes around the point of the turn.
+const WIDEST_COVERED_GAP: f32 = 1. / 64.;
+
 /// How far the straight sides of the fans for round caps and joins may be from the circle, in
 /// device pixels. Where two parts of a stroke overlap, the GPU is off by as much in telling which
 /// of them covers more of a pixel.
@@ -467,9 +471,14 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
         let is_back = |point: &StrokePoint| {
             point.kind & (StrokePoint::REVERSED | StrokePoint::SKIPPED) == StrokePoint::REVERSED
         };
-        if is_back(&points[index])
-            && is_back(&points[index + 1])
-            && points[index + 1].length >= points[index].length + SHORTEST_PASS
+        let (way_back, pass) = (&points[index], &points[index + 1]);
+        // How far the turn is from the line that the last of the three segments is on.
+        let gap = way_back.length
+            * (way_back.direction.x * pass.direction.y - way_back.direction.y * pass.direction.x);
+        if is_back(way_back)
+            && is_back(pass)
+            && pass.length >= way_back.length + SHORTEST_PASS
+            && gap.abs() <= WIDEST_COVERED_GAP
         {
             points[index].kind |= StrokePoint::COVERED;
         }
@@ -1037,8 +1046,15 @@ impl Mesher<'_> {
             let length = dot(along, along).sqrt();
             let along = point(along.x / length, along.y / length);
             let place = |vertex: &Vertex| dot(vertex.position - from, along);
+            // A segment that is short enough stays as near to the line in any direction, which
+            // the cap or the join at its end is turned to.
             let last = (index..line.len())
-                .find(|&next| cross(line[next].position - from, along).abs() > STRAIGHT_DISTANCE)
+                .find(|&next| {
+                    let step = line[next].position - line[next - 1].position;
+                    cross(line[next].position - from, along).abs() > STRAIGHT_DISTANCE
+                        || cross(step, along).powi(2)
+                            > STRAIGHT_SINE * STRAIGHT_SINE * dot(step, step)
+                })
                 .unwrap_or(line.len())
                 - 1;
             if let Some(kept) = self.far_ends(&line[first..=last], place) {

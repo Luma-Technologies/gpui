@@ -1479,6 +1479,198 @@ fn strokes_are_drawn_the_same_among_many_quads() -> Result<()> {
     })
 }
 
+/// A stroke that takes the last of the depths between two quads makes the next one start over,
+/// which first sets back the depths of the ones before it. It does so as well if it is out of
+/// sight itself: the stroke after it used to be hidden by the ones before then.
+#[test]
+fn strokes_start_over_after_one_that_is_out_of_sight() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        // Whichever of these it is that takes the last of the depths.
+        for stroke_count in 5..=9 {
+            let mut images = Vec::new();
+            for quad_count in [0, 6000] {
+                let mut scene = Scene::default();
+                for _ in 0..quad_count {
+                    scene.insert_primitive(solid_quad(0., 0., 1., 1., gpui::black()));
+                }
+                scene.insert_primitive(solid_quad(0., 0., 128., 64., gpui::white()));
+                let across = [(20., 40.), (100., 40.)];
+                for _ in 0..stroke_count {
+                    let path = PathBuilder::stroke(px(10.));
+                    let color = gpui::red().opacity(0.4);
+                    scene.insert_primitive(stroke_through(path, &across, color)?);
+                }
+                // Between two rows of pixels.
+                let mask = ContentMask {
+                    bounds: Bounds::new(point(px(0.), px(40.1)), gpui::size(px(128.), px(0.2))),
+                };
+                let mut path = PathBuilder::stroke(px(10.));
+                path.move_to(point(px(20.), px(40.)));
+                path.line_to(point(px(100.), px(40.)));
+                let color = gpui::red().opacity(0.4);
+                scene.insert_primitive(painted(path.build()?, 1., mask, color.into()));
+                let path = PathBuilder::stroke(px(10.));
+                let color = gpui::blue().opacity(0.4);
+                scene.insert_primitive(stroke_through(path, &across, color)?);
+                scene.finish();
+                images.push(renderer.render_scene_to_image(&scene, device_size(128, 64))?);
+            }
+            for (x, y) in (0..128 * 64).map(|index| (index % 128, index / 128)) {
+                let [few, many] = [0, 1].map(|index| rgba_pixel(&images[index], x, y));
+                assert!(
+                    colors_match(few, many),
+                    "({x}, {y}) is {many:?} among many quads instead of {few:?}, after \
+                     {stroke_count} strokes"
+                );
+            }
+            assert_ne!(rgba_pixel(&images[1], 60, 40)[2], 0);
+        }
+        Ok(())
+    })
+}
+
+/// The strokes of a layer share its place in the drawing order. Where they cross, they are
+/// still drawn one over the other in the order they were painted in, as they are without the
+/// layer: the second one used to be left out there.
+#[test]
+fn strokes_that_cross_in_a_layer_keep_their_order() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        for opacity in [1., 0.5] {
+            let mut images = Vec::new();
+            for is_layer in [false, true] {
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 80., 64., gpui::white()));
+                if is_layer {
+                    scene.push_layer();
+                }
+                let lines: [(&[(f32, f32)], Hsla); 4] = [
+                    (&[(20., 30.), (60., 30.)], gpui::red()),
+                    (&[(40., 20.), (40., 40.)], gpui::blue()),
+                    // Apart from those, and from each other.
+                    (&[(8., 50.), (30., 56.)], gpui::green()),
+                    (&[(50., 56.), (72., 50.)], gpui::red()),
+                ];
+                for (line, color) in lines {
+                    let path = PathBuilder::stroke(px(10.));
+                    scene.insert_primitive(stroke_through(path, line, color.opacity(opacity))?);
+                }
+                if is_layer {
+                    scene.pop_layer();
+                }
+                scene.finish();
+                images.push(renderer.render_scene_to_image(&scene, device_size(80, 64))?);
+            }
+            for (x, y) in (0..80 * 64).map(|index| (index % 80, index / 80)) {
+                let [alone, layered] = [0, 1].map(|index| rgba_pixel(&images[index], x, y));
+                assert!(
+                    colors_match(alone, layered),
+                    "({x}, {y}) is {layered:?} in a layer instead of {alone:?}, {opacity} opaque"
+                );
+            }
+            if opacity == 1. {
+                assert_pixel(&images[1], 40, 30, BLUE);
+                assert_pixel(&images[1], 28, 30, RED);
+            } else {
+                assert_ne!(
+                    rgba_pixel(&images[1], 40, 30),
+                    rgba_pixel(&images[1], 28, 30)
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A line that goes back and forth along itself and then ends with a short segment in another
+/// direction keeps the cap of that segment, which is turned as it is. The line used to end
+/// without it, at the turn before.
+#[test]
+fn ends_that_turn_away_after_going_back_and_forth_keep_their_caps() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let points = [
+            (20., 20.),
+            (40., 20.),
+            (28., 20.),
+            (33.95, 20.),
+            (33.95006, 20.00006),
+        ];
+        for line_cap in [LineCap::Square, LineCap::Butt] {
+            let options = StrokeOptions {
+                line_width: 12.,
+                line_cap,
+                line_join: LineJoin::Bevel,
+                ..Default::default()
+            };
+            let parts = stroke_parts(&points, &options);
+            let path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 64., 40., gpui::white()));
+            scene.insert_primitive(stroke_through(path, &points, gpui::black())?);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(64, 40))?;
+            let (max_error, _) = coverage_bounds(Overlap::None);
+            for (x, y) in (0..64 * 40).map(|index| (index % 64, index / 64)) {
+                let expected = parts_share(&parts, x, y);
+                let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
+                assert!(
+                    (actual - expected).abs() < max_error,
+                    "({x}, {y}) is {actual} covered instead of {expected}: {options:?}"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Where a line turns right back twice, the last of the three segments hides the first turn
+/// only if it passes right over it. Beside it, the round join of that turn shows, which used to
+/// be left out.
+#[test]
+fn round_turns_beside_the_way_back_stay_in_sight() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let points = [(20., 12.), (400., 12.), (30., 12.45), (600., 12.45)];
+        let options = StrokeOptions {
+            line_width: 12.,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        let segments = segments_through(&points);
+        let mut path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+        path.move_to(point(px(points[0].0), px(points[0].1)));
+        for &(x, y) in &points[1..] {
+            path.line_to(point(px(x), px(y)));
+        }
+        let mask = ContentMask {
+            bounds: Bounds::new(Point::default(), gpui::size(px(620.), px(24.))),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 620., 24., gpui::white()));
+        scene.insert_primitive(painted(path.build()?, 1., mask, gpui::black().into()));
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(620, 24))?;
+        // The edge of the turn and that of the segment that passes it share pixels.
+        let (max_error, _) = coverage_bounds(Overlap::Some);
+        // All but the flat ends, which a stroke with round ones is the same as elsewhere.
+        for (x, y) in (0..620 * 24)
+            .map(|index| (index % 620, index / 620))
+            .filter(|&(x, _)| (22..598).contains(&x))
+        {
+            let expected = stroke_share(&segments, 6., x, y);
+            let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
+            assert!(
+                (actual - expected).abs() < max_error,
+                "({x}, {y}) is {actual} covered instead of {expected}"
+            );
+        }
+        Ok(())
+    })
+}
+
 /// A closed line that is only partly in sight keeps the corner that it starts and ends at,
 /// whether its far end is left out or not.
 #[test]

@@ -279,6 +279,7 @@ impl Scene {
             layer_stack: _,
             layers: _,
             native_view_paint_order: _,
+            layered_stroke_orders: _,
             hidden_scenes: _,
             spare_scenes: _,
             open_composite: _,
@@ -350,6 +351,8 @@ impl Scene {
             animations,
             // These have their own coordinates.
             composited_scenes: _,
+            // Draw orders stay as they are.
+            layered_stroke_orders: _,
             // These are only used until the scene is painted.
             layer_primitives: _,
             primitive_bounds: _,

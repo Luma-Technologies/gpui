@@ -1325,9 +1325,7 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
-        let Some([x, y, width, height]) = group.scissor(viewport_size) else {
-            return;
-        };
+        // The depths are set back for all that follows, even if none of this group is in sight.
         if !group.resets.is_empty() {
             command_encoder.setRenderPipelineState(&self.stroke_resets_pipeline_state);
             command_encoder.setDepthStencilState(Some(&self.stroke_resets_state));
@@ -1349,6 +1347,9 @@ impl MetalRenderer {
             }
             command_encoder.setDepthStencilState(Some(&self.depth_test_state));
         }
+        let Some([x, y, width, height]) = group.scissor(viewport_size) else {
+            return;
+        };
         if group.points.is_empty() {
             return;
         }
