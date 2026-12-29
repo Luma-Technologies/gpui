@@ -2642,6 +2642,14 @@ StrokeOwned stroke_owned(StrokeInput input, float4 turns, float2 local, float2 c
       (is_covered.y && local_end.x > STROKE_UNSURE)) {
     return owned;
   }
+  // A pixel that is all between the segment's edges and its ends is all in the stroke, whatever
+  // else is near: another segment may be nearer and cover less of it, where the stroke ends at
+  // a flat cap a little farther along.
+  float pixel_reach = 0.5 * (abs(input.along.x) + abs(input.along.y));
+  if (!is_alone && min(min(local.x, -local_end.x), radius - abs(local.y)) >= pixel_reach) {
+    owned.is_drawn = true;
+    return owned;
+  }
   // This segment is the nearest one for sure where the center is beside it, and on its side of
   // the lines through the middles of its turns.
   bool is_beside = local.x >= 0.0 && local_end.x <= 0.0;

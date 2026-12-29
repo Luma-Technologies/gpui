@@ -1068,6 +1068,52 @@ fn lines_that_go_back_and_forth_over_themselves_cover_as_much_as_one_does() -> R
     })
 }
 
+/// A corner covers what it does because both of its segments go on past it. Where the second one
+/// ends at a flat cap right away, opaque strokes used to fill what would be beside it all the
+/// same.
+#[test]
+fn corners_before_short_flat_ends_cover_as_much_of_each_pixel_as_they_should() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let (max_error, max_mean) = coverage_bounds(Overlap::None);
+        for (end, width) in [(20.4_f32, 4_f32), (20.4, 8.), (20.4, 12.), (20.9, 8.)] {
+            let points = [(12., 20.), (20., 20.), (20., end)];
+            let options = StrokeOptions {
+                line_width: width,
+                ..Default::default()
+            };
+            let parts = stroke_parts(&points, &options);
+            let path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 40., 40., gpui::white()));
+            scene.insert_primitive(stroke_through(path, &points, gpui::black())?);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(40, 40))?;
+            let (mut sum, mut edges) = (0., 0);
+            for (x, y) in (0..40 * 40).map(|index| (index % 40, index / 40)) {
+                let expected = parts_share(&parts, x, y);
+                let actual = 1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.;
+                let error = (actual - expected).abs();
+                assert!(
+                    error < max_error,
+                    "({x}, {y}) is {actual} covered instead of {expected}: ends at {end}, \
+                     {width} wide"
+                );
+                if expected > 0. && expected < 1. {
+                    sum += error;
+                    edges += 1;
+                }
+            }
+            let mean = sum / edges as f32;
+            assert!(
+                mean < max_mean,
+                "{mean} off on average: ends at {end}, {width} wide"
+            );
+        }
+        Ok(())
+    })
+}
+
 /// Every fifth corner of these lines has its point between two pixels of a column, and is as
 /// steep to both sides. The centers of the pixels above it are then as near to both segments, and
 /// right where what is drawn for one of them ends and what is drawn for the other one starts.
