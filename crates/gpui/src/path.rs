@@ -681,7 +681,7 @@ impl Path {
 
     /// The points of a stroke in device pixels, for painting at the given display scale. Parts
     /// outside of `visible` are left out. Nothing for a fill, and for a stroke that can't be drawn
-    /// as segments: one with a pointed corner where its line all but turns right back.
+    /// as segments, such as a sharp reversal with a pointed join or a butt cap too close to a turn.
     pub(crate) fn mesh(&self, scale: f32, visible: Bounds<ScaledPixels>) -> Option<StrokeMesh> {
         match &self.shape {
             PathShape::Fill { .. } => None,

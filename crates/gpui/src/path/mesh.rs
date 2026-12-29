@@ -118,10 +118,13 @@ impl StrokeMesh {
     }
 }
 
+/// Half the diagonal of a device pixel, rounded up as in the Metal shaders.
+const PIXEL_REACH: f32 = 0.7072;
+
 /// How far the triangles of a stroke with the given radius reach from its line, in device
 /// pixels: past its edge by what a pixel reaches from its center, and a little more.
 fn stroke_reach(radius: f32) -> f32 {
-    radius + 0.7072 + 1. / 16.
+    radius + PIXEL_REACH + 1. / 16.
 }
 
 /// How far around a part of a round fan can go for its sides to be within [`FAN_FLATNESS`] of
@@ -139,6 +142,9 @@ const FLATNESS: f64 = 0.08;
 /// that counts as turning right back.
 const STRAIGHT_DISTANCE: f64 = 1e-4;
 const STRAIGHT_SINE: f64 = 1e-4;
+/// Even within rounding error, keep turns of about a degree or more. A very
+/// short step can still set the direction of a wide cap or corner.
+const MAX_ROUNDED_SINE: f64 = 1. / 64.;
 
 /// How far a point may be from a segment that replaces the ones it was between, in device pixels.
 /// Lines that are zoomed out have many more points than pixels.
@@ -323,7 +329,7 @@ const FAN_FLATNESS: f32 = 0.1;
 ///
 /// Returns nothing if segments can't draw the stroke: where its line turns back by more than
 /// [`WIDEST_SHARED_TURN`] at a corner with a tip, neither of the two segments there could tell
-/// what the tip covers.
+/// what the tip covers. A butt cap too close to a turn also needs tiles to antialias its edge.
 fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> Option<()> {
     // Four at a time, which the compiler turns into as many instructions as for one.
     const LANES: usize = 4;
@@ -452,6 +458,22 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
         // A cap is at a point where a line starts, or at the one after its last segment. The
         // points that only tell where a closed line goes on repeat others.
         let is_cap = end < StrokePoint::END_JOIN_ROUND;
+        // At a butt cap the solid middle must start a pixel's reach inside the
+        // stroke. If the next turn is closer, its own middle can cover that
+        // pixel too. Let tiles integrate the cap and the turn together.
+        if end == StrokePoint::END_BUTT && has_fan {
+            let cap_length = if is_skipped { length_before } else { length };
+            if cap_length < PIXEL_REACH {
+                let joins = if is_skipped {
+                    points[index - 1].kind & StrokePoint::END_MASK >= StrokePoint::END_JOIN_ROUND
+                } else {
+                    matches!(points[index + 1].kind & KIND_MASK, JOIN | SMOOTH)
+                };
+                if joins {
+                    return None;
+                }
+            }
+        }
         let has_fan =
             has_fan && (is_cap || !is_skipped) && index < 1 << StrokePoint::FAN_PART_SHIFT;
         points[index].kind = end
@@ -487,9 +509,15 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
         // How far the turn is from the line that the last of the three segments is on.
         let gap = way_back.length
             * (way_back.direction.x * pass.direction.y - way_back.direction.y * pass.direction.x);
+        // A round join can extend a full radius beyond the turn.
+        let past = if way_back.kind & StrokePoint::END_MASK == StrokePoint::END_JOIN_ROUND {
+            SHORTEST_PASS.max(radius + PIXEL_REACH)
+        } else {
+            SHORTEST_PASS
+        };
         if is_back(way_back)
             && is_back(pass)
-            && pass.length >= way_back.length + SHORTEST_PASS
+            && pass.length >= way_back.length + past
             && gap.abs() <= WIDEST_COVERED_GAP
         {
             points[index].kind |= StrokePoint::COVERED;
@@ -1063,9 +1091,16 @@ impl Mesher<'_> {
             let last = (index..line.len())
                 .find(|&next| {
                     let step = line[next].position - line[next - 1].position;
-                    cross(line[next].position - from, along).abs() > STRAIGHT_DISTANCE
-                        || cross(step, along).powi(2)
-                            > STRAIGHT_SINE * STRAIGHT_SINE * dot(step, step)
+                    // Rounding a short step's endpoints to f32 can change its
+                    // direction noticeably when the coordinates are large.
+                    let at = line[next].position;
+                    let rounding = f64::from(f32::EPSILON) * at.x.abs().max(at.y.abs());
+                    let sideways_squared = cross(step, along).powi(2);
+                    let length_squared = dot(step, step);
+                    let straight = sideways_squared <= STRAIGHT_SINE.powi(2) * length_squared;
+                    let rounded = sideways_squared <= rounding.powi(2)
+                        && sideways_squared <= MAX_ROUNDED_SINE.powi(2) * length_squared;
+                    cross(at - from, along).abs() > STRAIGHT_DISTANCE || !(straight || rounded)
                 })
                 .unwrap_or(line.len())
                 - 1;

@@ -1114,6 +1114,154 @@ fn corners_before_short_flat_ends_cover_as_much_of_each_pixel_as_they_should() -
     })
 }
 
+#[test]
+fn two_short_legs_cover_the_inside_of_the_turn() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        for line_join in [LineJoin::Miter, LineJoin::Bevel, LineJoin::Round] {
+            let options = StrokeOptions {
+                line_width: 12.,
+                line_join,
+                ..Default::default()
+            };
+            let points = [(20., 20.), (24., 20.), (24., 24.)];
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 40., 40., gpui::white()));
+            let path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+            scene.insert_primitive(stroke_through(path, &points, gpui::black())?);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(40, 40))?;
+            for y in 20..24 {
+                for x in 18..24 {
+                    assert_pixel(&image, x, y, BLACK);
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn round_reversal_shows_past_a_nearby_butt_cap() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let options = StrokeOptions {
+            line_width: 12.,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        let points = [(20., 20.), (60., 20.), (40., 20.), (62., 20.)];
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 80., 40., gpui::white()));
+        let path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+        scene.insert_primitive(stroke_through(path, &points, gpui::black())?);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(80, 40))?;
+        for x in 62..65 {
+            assert_pixel(&image, x, 20, BLACK);
+        }
+        assert_pixel(&image, 66, 20, WHITE);
+        Ok(())
+    })
+}
+
+#[test]
+fn retracing_at_large_coordinates_covers_the_same_line() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut draw = |distances: &[f32]| -> Result<_> {
+            let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: 8.,
+                line_join: LineJoin::Bevel,
+                ..Default::default()
+            }));
+            path.move_to(point(px(2100.71), px(12.7)));
+            for &d in distances {
+                path.line_to(point(px(2100.71 + 0.8 * d), px(12.7 + 0.6 * d)));
+            }
+            let mask = ContentMask {
+                bounds: Bounds::new(Point::default(), gpui::size(px(2140.), px(40.))),
+            };
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 2140., 40., gpui::white()));
+            scene.insert_primitive(painted(path.build()?, 1., mask, gpui::black().into()));
+            scene.finish();
+            renderer.render_scene_to_image(&scene, device_size(2140, 40))
+        };
+        let straight = draw(&[30.])?;
+        let retraced = draw(&[30., 10., 25., 24.6, 24.9, 5.])?;
+        for y in 8..36 {
+            for x in 2096..2130 {
+                let a = rgba_pixel(&straight, x, y)[0];
+                let b = rgba_pixel(&retraced, x, y)[0];
+                assert!(a.abs_diff(b) < 25, "({x}, {y}): {a} vs {b}");
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn flat_ends_of_cubics_keep_their_fractional_coverage() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        for width in [12., 20.] {
+            for alpha in [1., 0.75] {
+                for offset in [0.3, 0.5, 0.7] {
+                    let y = px(30. + offset);
+                    let mut path = PathBuilder::stroke(px(width));
+                    path.move_to(point(px(30.), y));
+                    path.cubic_bezier_to(
+                        point(px(50.), y),
+                        point(px(30.), y + px(15.)),
+                        point(px(50.), y + px(15.)),
+                    );
+                    let mut scene = Scene::default();
+                    scene.insert_primitive(solid_quad(0., 0., 80., 60., gpui::white()));
+                    scene.insert_primitive(painted_path(path, gpui::black().opacity(alpha))?);
+                    scene.finish();
+                    let image = renderer.render_scene_to_image(&scene, device_size(80, 60))?;
+                    for x in [29, 30, 49, 50] {
+                        let share = (1. - f32::from(rgba_pixel(&image, x, 30)[0]) / 255.) / alpha;
+                        assert!(
+                            (share - (1. - offset)).abs() < 0.08,
+                            "column {x}, width {width}, offset {offset}, alpha {alpha}: {share}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn fractional_butt_caps_are_antialiased_next_to_a_turn() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        for alpha in [1., 0.75] {
+            let mut points = [(20.4, 20.), (20.5, 20.), (24.946, 32.216)];
+            for _ in 0..2 {
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 48., 48., gpui::white()));
+                scene.insert_primitive(stroke_through(
+                    PathBuilder::stroke(px(12.)),
+                    &points,
+                    gpui::black().opacity(alpha),
+                )?);
+                scene.finish();
+                let image = renderer.render_scene_to_image(&scene, device_size(48, 48))?;
+                for y in 15..20 {
+                    let share = (1. - f32::from(rgba_pixel(&image, 20, y)[0]) / 255.) / alpha;
+                    assert!((share - 0.6).abs() < 0.06, "row {y}: {share} at {alpha}");
+                }
+                points.reverse();
+            }
+        }
+        Ok(())
+    })
+}
+
 /// A line that starts or ends with a segment that is much shorter than the stroke is wide, at a
 /// flat cap: on the inside of the turn, the end of the longer segment shows past the short one,
 /// which strokes used to fill as if the short one went on.

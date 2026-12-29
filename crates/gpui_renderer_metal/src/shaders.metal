@@ -2707,9 +2707,10 @@ StrokeOwned stroke_owned(StrokeInput input, float4 turns, float2 local, float2 c
   float reach = radius + STROKE_PIXEL_REACH;
   bool2 is_square = bool2((input.ends & STROKE_ENDS_SQUARE_START) != 0u,
                           (input.ends & STROKE_ENDS_SQUARE_END) != 0u);
-  bool2 is_stub = !is_alone && is_tight && !is_round.yx && !is_joint.yx && !is_square.yx &&
-                  input.length < radius;
   bool2 is_other_stub = !is_alone && is_tight && caps == float2(0.0) && input.others < radius;
+  // If both segments are short, neither can yield to the other unconditionally.
+  bool2 is_stub = !is_other_stub && !is_alone && is_tight && !is_round.yx && !is_joint.yx &&
+                  !is_square.yx && input.length < radius;
   // Only beside the short one: past the point of the turn, there is the corner.
   float2 beside_others = float2(local.y * turns.x - local.x * turns.z,
                                 local_end.x * turns.w + local_end.y * turns.y);
