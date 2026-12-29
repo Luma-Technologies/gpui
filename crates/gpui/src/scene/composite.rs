@@ -280,6 +280,7 @@ impl Scene {
             layers: _,
             native_view_paint_order: _,
             layered_stroke_orders: _,
+            path_group: _,
             hidden_scenes: _,
             spare_scenes: _,
             open_composite: _,
@@ -353,6 +354,7 @@ impl Scene {
             composited_scenes: _,
             // Draw orders stay as they are.
             layered_stroke_orders: _,
+            path_group: _,
             // These are only used until the scene is painted.
             layer_primitives: _,
             primitive_bounds: _,

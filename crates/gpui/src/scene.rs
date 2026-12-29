@@ -99,6 +99,8 @@ pub struct Scene {
     /// The draw orders that more than one stroke of a layer has. Unlike other strokes that share
     /// a draw order, those may overlap. Sorted once the scene is finished.
     layered_stroke_orders: Vec<DrawOrder>,
+    /// Number of meshes already painted at the last switch from meshes to tiles in a layer.
+    path_group: u32,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
     pub paths: Vec<PaintedPath>,
@@ -132,6 +134,7 @@ impl Scene {
         self.layer_primitives.clear();
         self.native_view_paint_order.clear();
         self.layered_stroke_orders.clear();
+        self.path_group = 0;
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.layers.clear();
@@ -293,6 +296,14 @@ impl Scene {
     ) {
         let first_stroke = self.strokes.len();
         for primitive in primitives {
+            // Within a group, tiles batch before meshes. Only a tile painted
+            // after a mesh in the same layer needs to start another group.
+            if self.strokes.len() > first_stroke
+                && let Primitive::Path(path) = primitive
+                && !path.is_mesh()
+            {
+                self.path_group = self.strokes.len() as u32;
+            }
             self.push_primitive(primitive, order);
         }
         if self.strokes.len() - first_stroke > 1 {
@@ -344,7 +355,7 @@ impl Scene {
             Primitive::Path(path) => {
                 let mut path = path.clone();
                 path.order = order;
-                path.paint_index = (self.paths.len() + self.strokes.len()) as u32;
+                path.path_group = self.path_group;
                 if path.is_mesh() {
                     self.strokes.push(path);
                 } else {
@@ -1149,7 +1160,7 @@ impl<'a> Iterator for BatchIterator<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         // A stroke may need tiles instead of a mesh. Merge both streams in
         // paint order within a layer, stopping a batch at each change of renderer.
-        let path_key = |path: &PaintedPath| (path.order, path.paint_index);
+        let path_key = |path: &PaintedPath| (path.order, path.path_group);
         let next_tile = self.paths_iter.peek().copied().map(path_key);
         let next_mesh = self.strokes_iter.peek().copied().map(path_key);
         let next_path = match (next_tile, next_mesh) {
@@ -1242,7 +1253,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                     .paths_iter
                     .next_if(|path| {
                         (path.order, batch_kind) < max_order_and_kind
-                            && next_mesh.is_none_or(|mesh| path_key(path) < mesh)
+                            && next_mesh.is_none_or(|mesh| path_key(path) <= mesh)
                     })
                     .is_some()
                 {
@@ -1764,8 +1775,8 @@ pub struct PathPaint {
 #[expect(missing_docs)]
 pub struct PaintedPath {
     order: DrawOrder,
-    /// Insertion order across tiled paths and stroke meshes that share a draw order.
-    paint_index: u32,
+    /// Within a draw order, each group draws its tiles before its meshes.
+    path_group: u32,
     pub(crate) bounds: Bounds<ScaledPixels>,
     geometry: PathGeometry,
     /// How far the path has moved since `geometry` was computed.
@@ -1919,7 +1930,7 @@ impl PaintedPath {
             };
             return Self {
                 order: 0,
-                paint_index: 0,
+                path_group: 0,
                 bounds: mesh.painted_bounds().intersect(&target),
                 offset: Point::default(),
                 paint: PathPaint {
@@ -1943,7 +1954,7 @@ impl PaintedPath {
         };
         Self {
             order: 0,
-            paint_index: 0,
+            path_group: 0,
             bounds: tiles.painted_bounds(target),
             geometry: PathGeometry::Tiles(Rc::new(tiles)),
             offset: Point::default(),
@@ -1976,7 +1987,7 @@ impl PaintedPath {
             offset: total_offset,
             paint,
             order: _,
-            paint_index: _,
+            path_group: _,
             geometry: _,
         } = self;
         bounds.origin += offset;
@@ -2019,14 +2030,14 @@ impl PaintedPath {
         let PathGeometry::Tiles(own_tiles) = &self.geometry else {
             return;
         };
-        let paint_index = paints.len() as u32;
+        let path_group = paints.len() as u32;
         let curve_start = curves.len() as u32;
         paints.push(self.paint);
         curves.extend_from_slice(own_tiles.curves());
         let added_curves = &mut curves[curve_start as usize..];
         let first_tile = tiles.len();
         tiles.extend(own_tiles.tiles().iter().map(|tile| PathTile {
-            paint: paint_index,
+            paint: path_group,
             curve_start: curve_start + tile.curve_start,
             ..*tile
         }));
@@ -2083,6 +2094,35 @@ mod tests {
             thickness: ScaledPixels(1.),
             wavy: false.into(),
         }
+    }
+
+    #[test]
+    fn separate_fills_and_outlines_take_two_batches() -> anyhow::Result<()> {
+        use crate::{PathBuilder, black, px};
+
+        let mut scene = Scene::default();
+        for x in [10., 50., 90.] {
+            for mut path in [PathBuilder::fill(), PathBuilder::stroke(px(2.))] {
+                path.move_to(point(px(x), px(10.)));
+                path.line_to(point(px(x + 10.), px(20.)));
+                path.line_to(point(px(x), px(30.)));
+                path.close();
+                scene.insert_primitive(PaintedPath::with_stroke_segments(
+                    path.build()?,
+                    1.,
+                    ContentMask {
+                        bounds: Bounds::new(Point::default(), size(px(120.), px(50.))),
+                    },
+                    black().opacity(0.5).into(),
+                ));
+            }
+        }
+        scene.finish();
+        let batches = scene.batches().collect::<Vec<_>>();
+        assert_eq!(batches.len(), 2, "{batches:?}");
+        assert_eq!(scene.paths.len(), 3);
+        assert_eq!(scene.strokes.len(), 3);
+        Ok(())
     }
 
     #[test]
