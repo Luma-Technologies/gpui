@@ -986,6 +986,88 @@ fn corners_of_lines_that_turn_back_cover_as_much_of_each_pixel_as_they_should() 
     })
 }
 
+/// A line that goes back and forth along itself covers what one stroke along all of it does.
+/// Segments used to be drawn one over the other there, which made every pixel at its edges up to
+/// a quarter too dark.
+#[test]
+fn lines_that_go_back_and_forth_over_themselves_cover_as_much_as_one_does() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let lines: [&[f32]; 4] = [
+            &[10.3, 60.3, 30.3, 80.3],
+            &[10.3, 60.3, 30.3, 50.3, 20.3, 70.3],
+            &[40.3, 60.3, 30.3, 50.3, 20.3, 70.3, 5.3, 45.3],
+            &[40.3, 60.3, 59.3, 61.3, 59.9, 62.3, 58.3],
+        ];
+        let styles = [
+            (LineCap::Butt, LineJoin::Bevel),
+            (LineCap::Square, LineJoin::Miter),
+            (LineCap::Round, LineJoin::Round),
+        ];
+        for (line, (line_cap, line_join)) in lines
+            .into_iter()
+            .flat_map(|line| styles.map(|style| (line, style)))
+        {
+            let points: Vec<_> = line.iter().map(|&x| (x, 20.4)).collect();
+            for (width, alpha) in [(1.2, 1.), (4., 1.), (12., 1.), (4., 0.5)] {
+                // The pieces of a stroke that shows what is below it are drawn one for each
+                // pixel, which can be one that covers less of it than another.
+                let overlap = if alpha < 1. {
+                    Overlap::Some
+                } else {
+                    Overlap::None
+                };
+                let (max_error, max_mean) = coverage_bounds(overlap);
+                let options = StrokeOptions {
+                    line_width: width,
+                    line_cap,
+                    line_join,
+                    ..Default::default()
+                };
+                let is_round = line_join == LineJoin::Round;
+                let parts = if is_round {
+                    Vec::new()
+                } else {
+                    stroke_parts(&points, &options)
+                };
+                let segments = segments_through(&points);
+                let path = PathBuilder::default().with_style(PathStyle::Stroke(options));
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 96., 40., gpui::white()));
+                let color = gpui::black().opacity(alpha);
+                scene.insert_primitive(stroke_through(path, &points, color)?);
+                scene.finish();
+                let image = renderer.render_scene_to_image(&scene, device_size(96, 40))?;
+                let (mut sum, mut edges) = (0., 0);
+                for (x, y) in (0..96 * 40).map(|index| (index % 96, index / 96)) {
+                    let expected = if is_round {
+                        stroke_share(&segments, width / 2., x, y)
+                    } else {
+                        parts_share(&parts, x, y)
+                    };
+                    let actual = (1. - f32::from(rgba_pixel(&image, x, y)[0]) / 255.) / alpha;
+                    let error = (actual - expected).abs();
+                    assert!(
+                        error < max_error,
+                        "({x}, {y}) is {actual} covered instead of {expected}: {line:?}, \
+                         {alpha} opaque, {options:?}"
+                    );
+                    if expected > 0. && expected < 1. {
+                        sum += error;
+                        edges += 1;
+                    }
+                }
+                let mean = sum / edges as f32;
+                assert!(
+                    mean < max_mean,
+                    "{mean} off on average: {line:?}, {alpha} opaque, {options:?}"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Every fifth corner of these lines has its point between two pixels of a column, and is as
 /// steep to both sides. The centers of the pixels above it are then as near to both segments, and
 /// right where what is drawn for one of them ends and what is drawn for the other one starts.

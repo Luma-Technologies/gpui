@@ -1540,6 +1540,7 @@ constant uint STROKE_POINT_SMOOTH = 64u;
 constant uint STROKE_POINT_ROUNDED = 128u;
 constant uint STROKE_POINT_FANNED = 256u;
 constant uint STROKE_POINT_REVERSED = 512u;
+constant uint STROKE_POINT_COVERED = 1024u;
 
 // What is at a point, for a stroke whose edges are all at one depth or not: see
 // `StrokePoint::REVERSED`.
@@ -1690,6 +1691,10 @@ constant uint STROKE_ENDS_LIMIT_SHIFT = 4u;
 // The segment itself has a square cap at its start or at its end.
 constant uint STROKE_ENDS_SQUARE_START = 256u;
 constant uint STROKE_ENDS_SQUARE_END = 512u;
+// The stroke turns right back at the start or at the end of the segment, and what comes back past
+// the point after the next turn covers how it ends there: see `StrokePoint::COVERED`.
+constant uint STROKE_ENDS_COVERED_START = 1024u;
+constant uint STROKE_ENDS_COVERED_END = 2048u;
 // Where `stroke_far_reach` of the segments before and after this one are in `StrokeInput::ends`:
 // eight bits each. Their square times `STROKE_ENDS_FAR_SCALE` is the share of half of the
 // stroke's width, which is in finer steps for a short reach, and up to sixteen times.
@@ -1824,6 +1829,10 @@ StrokeInput stroke_piece(uint point_id, constant StrokePoint *points, float mite
                 stroke_limit_kind(end_kind) << (STROKE_ENDS_LIMIT_SHIFT + 2u) |
                 (!is_shared.x && ends.x == STROKE_END_SQUARE ? STROKE_ENDS_SQUARE_START : 0u) |
                 (!is_shared.y && ends.y == STROKE_END_SQUARE ? STROKE_ENDS_SQUARE_END : 0u) |
+                (is_flat && (start_kind & STROKE_POINT_COVERED) != 0u ? STROKE_ENDS_COVERED_START
+                                                                      : 0u) |
+                (is_flat && (end_kind & STROKE_POINT_COVERED) != 0u ? STROKE_ENDS_COVERED_END
+                                                                    : 0u) |
                 stroke_far_reach(max(point_id, 1u) - 1u, points, miter_limit)
                     << STROKE_ENDS_FAR_SHIFT |
                 stroke_far_reach(point_id + 2u, points, miter_limit)
@@ -2616,6 +2625,13 @@ StrokeOwned stroke_owned(StrokeInput input, float4 turns, float2 local, float2 c
   // own, and has it on both sides.
   bool2 is_reversed = is_tight && abs(input.bends) > 0.5 * STROKE_BEND_BACK;
   owned.is_past = is_tight && !is_reversed && cuts < -STROKE_OWN;
+  // Past a turn that is covered, the segment that comes back past it draws.
+  bool2 is_covered = bool2((input.ends & STROKE_ENDS_COVERED_START) != 0u,
+                           (input.ends & STROKE_ENDS_COVERED_END) != 0u);
+  if ((is_covered.x && local.x < -STROKE_UNSURE) ||
+      (is_covered.y && local_end.x > STROKE_UNSURE)) {
+    return owned;
+  }
   // This segment is the nearest one for sure where the center is beside it, and on its side of
   // the lines through the middles of its turns.
   bool is_beside = local.x >= 0.0 && local_end.x <= 0.0;
@@ -2826,8 +2842,11 @@ float4 stroke_edge_color(StrokeInput input, constant StrokePaint *paints, bool i
   // reach past the line through the middle of a wide turn, on its inside. Near the point of a
   // corner, the edges of both segments are in the pixel all the same.
   bool2 is_corner = bool2((flags & STROKE_CORNER_START) != 0u, (flags & STROKE_CORNER_END) != 0u);
-  bool2 is_turn = is_joint && (!owned.is_past || (is_alone && is_corner &&
-                                                  turns.zw < STROKE_SLIGHT_TURN));
+  // Nothing shows of a turn that is covered: the segment's edges go on straight there.
+  bool2 is_covered = bool2((input.ends & STROKE_ENDS_COVERED_START) != 0u,
+                           (input.ends & STROKE_ENDS_COVERED_END) != 0u);
+  bool2 is_turn = is_joint && !is_covered &&
+                  (!owned.is_past || (is_alone && is_corner && turns.zw < STROKE_SLIGHT_TURN));
   float2 limits = stroke_limits(input.ends, piece.radius, paints[stroke_id].miter_limit,
                                 turns.zw);
   bool2 has_limit = limits < STROKE_UNCUT;
@@ -2837,11 +2856,14 @@ float4 stroke_edge_color(StrokeInput input, constant StrokePaint *paints, bool i
   float2 sines = turns.xy;
   float2 cosines = turns.zw;
   float2 tips = piece.radius * (1.0 + 0.25 * (1.0 - cosines)) - limits;
-  bool2 is_wide = (is_near || is_cut_off) &&
-                  (cosines < STROKE_SLIGHT_TURN || (has_limit && tips > 0.05));
-  bool2 is_slight = is_near && !is_wide;
-  bool2 is_cap = !is_joint && is_round && to_ends < STROKE_PIXEL_REACH &&
+  // Where the line turns right back, a stroke that goes around the point ends as with a round
+  // cap there.
+  bool2 is_reversed = is_tight && !is_covered && abs(input.bends) > 0.5 * STROKE_BEND_BACK;
+  bool2 is_cap = (!is_joint || is_reversed) && is_round && to_ends < STROKE_PIXEL_REACH &&
                  piece.radius < STROKE_WIDEST_EXACT_CAP;
+  bool2 is_wide = (is_near || is_cut_off) && !is_cap &&
+                  (cosines < STROKE_SLIGHT_TURN || (has_limit && tips > 0.05));
+  bool2 is_slight = is_near && !is_wide && !is_cap;
   bool2 is_cut = !is_joint && !is_round && cuts < STROKE_PIXEL_REACH;
   bool2 is_exact = is_wide || is_cap || is_cut;
   // The stroke goes around the points of round caps and joins.

@@ -505,6 +505,10 @@ impl StrokePoint {
     /// circle, so that each pixel beside both is drawn for one of them. Any other stroke leaves
     /// one piece in each pixel anyway, and has each of the two end at the point.
     pub const REVERSED: u32 = 1 << 9;
+    /// At a [`StrokePoint::REVERSED`] point: the line turns right back again at the next point,
+    /// and comes back past this one, so that nothing shows of how the stroke ends here. The
+    /// segment that comes back draws what is past the point.
+    pub const COVERED: u32 = 1 << 10;
     /// The parts of the fan of triangles for a cap or a join are listed as the index of the
     /// point, the index of the part shifted by this, and one less than how many parts the fan has
     /// shifted by [`StrokePoint::FAN_COUNT_SHIFT`].

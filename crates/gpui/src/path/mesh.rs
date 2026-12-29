@@ -122,6 +122,12 @@ fn widest_fan_part(radius: f32) -> f32 {
 /// by up to this share.
 const FLATNESS: f64 = 0.08;
 
+/// How far the points of a line that goes back and forth may be from the line through its first
+/// segment for it to count as straight, in device pixels, and the sine of the angle of a turn
+/// that counts as turning right back.
+const STRAIGHT_DISTANCE: f64 = 1e-4;
+const STRAIGHT_SINE: f64 = 1e-4;
+
 /// How far a point may be from a segment that replaces the ones it was between, in device pixels.
 /// Lines that are zoomed out have many more points than pixels.
 const MERGE_DISTANCE: f64 = 0.04;
@@ -158,6 +164,8 @@ const KIND_MASK: u32 = 3;
 const SKIPPED: u32 = 4;
 /// The cap here is round, whatever that of the stroke is.
 const ROUND: u32 = 8;
+/// The cap here is flat, and at the point, whatever that of the stroke is.
+const FLAT: u32 = 16;
 
 thread_local! {
     /// The contour that is being split. Reusing it saves growing a new one for every stroke.
@@ -193,6 +201,7 @@ pub(super) fn mesh_stroke(
         cap: options.line_cap,
         shows_caps: options.line_cap != LineCap::Round,
         shows_joins: options.line_join != LineJoin::Round,
+        straightens: options.line_join != LineJoin::MiterClip,
         shown,
         nearby: [
             shown[0] - point(NEARBY, NEARBY),
@@ -282,6 +291,11 @@ const LARGEST_POINTED_TIP: f32 = 0.02;
 /// stroke turns at its ends, but not at the points after those.
 const SHORTEST_SMOOTH_SIDE: f32 = 0.25;
 
+/// How far past a turn a segment that comes back along the one after it goes at least for the
+/// turn to be [`StrokePoint::COVERED`], in device pixels: farther than any pixel that the turn is
+/// in reaches.
+const SHORTEST_PASS: f32 = 1.5;
+
 /// How far the straight sides of the fans for round caps and joins may be from the circle, in
 /// device pixels. Where two parts of a stroke overlap, the GPU is off by as much in telling which
 /// of them covers more of a pixel.
@@ -368,6 +382,7 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
         let (end, is_shared, has_fan) = match kind & KIND_MASK {
             HIDDEN => (StrokePoint::END_BUTT, false, false),
             CAP if kind & ROUND != 0 => (StrokePoint::END_ROUND, false, true),
+            CAP if kind & FLAT != 0 => (StrokePoint::END_BUTT, false, true),
             CAP => (cap, false, true),
             // Along a curve, segments are too short for another join to show.
             SMOOTH | JOIN if kind & KIND_MASK == SMOOTH || options.line_join == LineJoin::Round => {
@@ -449,6 +464,18 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
         before = after;
         length_before = length;
     }
+    // Where the line turns right back twice, and comes back past the first of the two turns.
+    for index in 1..points.len().saturating_sub(1) {
+        let is_back = |point: &StrokePoint| {
+            point.kind & (StrokePoint::REVERSED | StrokePoint::SKIPPED) == StrokePoint::REVERSED
+        };
+        if is_back(&points[index])
+            && is_back(&points[index + 1])
+            && points[index + 1].length >= points[index].length + SHORTEST_PASS
+        {
+            points[index].kind |= StrokePoint::COVERED;
+        }
+    }
     Some(())
 }
 
@@ -475,6 +502,9 @@ struct Mesher<'a> {
     /// Whether the direction of the line shows at its ends and corners, because they aren't round.
     shows_caps: bool,
     shows_joins: bool,
+    /// Whether a line that goes back and forth over itself covers what one that only goes to
+    /// its far ends does: its corners have no tips.
+    straightens: bool,
     /// The corners of the box that segments have to reach into to cover a pixel.
     shown: [Point<f64>; 2],
     /// Segments end in this box if they would go on for much longer.
@@ -960,6 +990,9 @@ impl Mesher<'_> {
             first.kind = last.kind;
             line.pop();
         }
+        if !closed && self.straightens {
+            self.straighten(&mut line);
+        }
         match line[..] {
             [] => {}
             // A contour without a length is a dot, unless its ends are cut off.
@@ -979,6 +1012,162 @@ impl Mesher<'_> {
             _ => self.add_line(&line, closed),
         }
         self.line = line;
+    }
+
+    /// Where a line goes back and forth along itself, leaves out the turns that are between
+    /// places it has already been to: what is left goes to its far ends, each time farther than
+    /// before, and covers the same.
+    ///
+    /// The GPU draws each pixel for one of the two segments at a turn, and those know nothing of
+    /// the ones after their neighbors. With every turn farther out than the ones before it, a
+    /// segment only overlaps the one before it, which draws what both cover.
+    fn straighten(&self, line: &mut Vec<Vertex>) {
+        let mut index = 1;
+        while index + 2 < line.len() {
+            let (from, at) = (line[index - 1].position, line[index].position);
+            let along = at - from;
+            let back = line[index + 1].position - at;
+            let is_back = dot(along, back) < 0.
+                && cross(along, back).powi(2)
+                    <= STRAIGHT_SINE * STRAIGHT_SINE * dot(along, along) * dot(back, back);
+            index += 1;
+            if !is_back {
+                continue;
+            }
+            // All that follows along the same line, from the segment before the turn.
+            let first = index - 2;
+            let length = dot(along, along).sqrt();
+            let along = point(along.x / length, along.y / length);
+            let place = |vertex: &Vertex| dot(vertex.position - from, along);
+            let last = (index..line.len())
+                .find(|&next| {
+                    cross(line[next].position - from, along).abs() > STRAIGHT_DISTANCE
+                })
+                .unwrap_or(line.len())
+                - 1;
+            if let Some(kept) = self.far_ends(&line[first..=last], place) {
+                let kept_count = kept.len();
+                line.splice(first..=last, kept);
+                index = first + kept_count;
+            } else {
+                index = last + 1;
+            }
+        }
+    }
+
+    /// The points of a straight part of a line that goes back and forth, without the turns
+    /// that add nothing: see [`Self::straighten`]. `place` is where a point is along it, from
+    /// the first one, which the line leaves forwards. Nothing if all of them are needed, or if
+    /// leaving some out would show.
+    fn far_ends(&self, run: &[Vertex], place: impl Fn(&Vertex) -> f64) -> Option<Vec<Vertex>> {
+        let count = run.len();
+        if count < 4 || run[2..count - 1].iter().any(|vertex| vertex.kind != run[1].kind) {
+            return None;
+        }
+        let places: Vec<f64> = run.iter().map(place).collect();
+        if places.windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
+        }
+        // Each point that is farther out than all before it, to either side. Of those that
+        // follow each other on one side, the line only turns at the last.
+        let last = count - 1;
+        let (mut low, mut high) = (0, 0);
+        let mut kept = vec![0];
+        let mut was_high = None;
+        for offset in 1..count {
+            let is_high = if places[offset] > places[high] {
+                high = offset;
+                true
+            } else if places[offset] < places[low] {
+                low = offset;
+                false
+            } else {
+                continue;
+            };
+            if was_high == Some(is_high) {
+                kept.pop();
+            }
+            kept.push(offset);
+            was_high = Some(is_high);
+        }
+        // The line arrives at its last point from the side that it did before, so that what
+        // is at that point stays as it was: from the turn that it last came from, if need be.
+        let last_kept = kept[kept.len() - 1];
+        let is_round = run[1].kind & KIND_MASK == SMOOTH || !self.shows_joins;
+        // Where the line ends between its far ends, with a cap that doesn't reach past them,
+        // nothing shows of the way there from the last turn: the line ends at that turn then.
+        let mut ends_at_turn = false;
+        if last_kept != last {
+            let arrives_forwards = places[last] > places[last - 1];
+            let end_kind = run[last].kind;
+            let reach = if self.cap == LineCap::Butt && end_kind & ROUND == 0 {
+                0.
+            } else {
+                self.radius
+            };
+            let room = if arrives_forwards {
+                places[high] - places[last]
+            } else {
+                places[last] - places[low]
+            };
+            if end_kind & KIND_MASK == CAP && room >= reach {
+                ends_at_turn = true;
+            } else if places[last] == places[last_kept]
+                || (places[last] > places[last_kept]) != arrives_forwards
+            {
+                let turn = (1..last).rev().find(|&offset| {
+                    (places[offset] > places[offset - 1]) != arrives_forwards
+                })?;
+                if turn <= last_kept {
+                    return None;
+                }
+                kept.push(turn);
+                kept.push(last);
+            } else {
+                kept.push(last);
+            }
+        }
+        if kept.len() == count {
+            return None;
+        }
+        // The stroke goes around the point of a round turn, by half of its width. That shows
+        // past the far end of the line on that side unless the line turns there as well, or
+        // ends there with a cap that reaches as far.
+        if is_round {
+            let is_turn = |offset: usize| {
+                let kind = run[offset].kind;
+                (offset != 0 && offset != last)
+                    || (kind & KIND_MASK == CAP
+                        && (self.cap != LineCap::Butt || kind & ROUND != 0))
+            };
+            let mut rest = &kept[..];
+            for offset in 1..last {
+                while rest.first().is_some_and(|&next| next < offset) {
+                    rest = &rest[1..];
+                }
+                if rest.first() == Some(&offset) {
+                    continue;
+                }
+                let (before, at, after) =
+                    (places[offset - 1], places[offset], places[offset + 1]);
+                let sticks_out = if at > before && at > after {
+                    places[high] - at < self.radius && !is_turn(high)
+                } else if at < before && at < after {
+                    at - places[low] < self.radius && !is_turn(low)
+                } else {
+                    false
+                };
+                if sticks_out {
+                    return None;
+                }
+            }
+        }
+        let mut kept: Vec<_> = kept.into_iter().map(|offset| run[offset]).collect();
+        // A turn right back that the line ends at is a flat end at the point, or a round one.
+        if ends_at_turn && let Some(end) = kept.last_mut() {
+            end.kind = CAP | if is_round { ROUND } else { FLAT };
+        }
+        Some(kept)
     }
 
     fn add_line(&mut self, line: &[Vertex], closed: bool) {
