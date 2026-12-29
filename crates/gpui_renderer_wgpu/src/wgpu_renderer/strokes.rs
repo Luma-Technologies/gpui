@@ -10,8 +10,7 @@ use std::ops::Range;
 use wgpu::util::DeviceExt as _;
 
 pub(super) const SHADERS: &str = concat!(
-    include_str!("../shaders.wgsl"),
-    include_str!("../shaders_storage.wgsl"),
+    include_str!("../shaders_common.wgsl"),
     include_str!("../strokes.wgsl"),
 );
 
@@ -103,7 +102,7 @@ impl WgpuRendererCore {
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("stroke_data"),
                 // Both paths use three read-only storage buffers.
-                layout: &self.resources.bind_group_layouts.path_tiles,
+                layout: &self.resources.pipeline_cache.layouts.path_tiles,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -240,9 +239,14 @@ impl Pipelines {
     pub(super) fn new(
         device: &wgpu::Device,
         layouts: &WgpuBindGroupLayouts,
-        module: &wgpu::ShaderModule,
         color: &wgpu::ColorTargetState,
     ) -> Self {
+        // Keep the segment entry points out of the other pipelines. On Vulkan
+        // the shader module is processed again for every pipeline stage.
+        let module = &device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("stroke_shaders"),
+            source: wgpu::ShaderSource::Wgsl(SHADERS.into()),
+        });
         let layout = |data| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("stroke_layout"),
