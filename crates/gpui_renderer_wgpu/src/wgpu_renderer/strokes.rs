@@ -354,9 +354,9 @@ impl Pipelines {
             blend: None,
             ..color.clone()
         };
-        // On integrated RADV, moving solid color conversion into the vertex
-        // stage pays off for wide strokes. Hairlines and mixed scenes on
-        // discrete RADV favor the smaller vertex output.
+        // On a Ryzen 7700 (RADV 25.0.7), moving solid color conversion
+        // to the vertex stage helps wide strokes. Hairlines and mixed
+        // scenes on an RX 7900 XTX favor the smaller fragment input.
         let adapter = device.adapter_info();
         let prefetch =
             adapter.device_type == wgpu::DeviceType::IntegratedGpu && adapter.driver == "radv";
@@ -465,7 +465,7 @@ impl Pipelines {
         // reusing EDGE_MARK. If the scene has any depth resets, mark every
         // depth from the start, including interiors drawn before a reset.
         let unique = !resets && index < u8::MAX as usize;
-        if !unique {
+        if !unique && group.resets.is_empty() {
             pass.set_stencil_reference(DEPTH_MARK);
         }
         let has_middle = !group.middles.is_empty() || !group.middle_joints.is_empty();

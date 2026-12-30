@@ -1930,10 +1930,42 @@ fn strokes_start_over_after_one_that_is_out_of_sight() -> Result<()> {
 /// A square cap on a separate stroke makes the whole group use the
 /// general shader. It must leave every pixel of the first stroke alone.
 #[test]
+fn a_clipped_stroke_does_not_clip_the_next_batch() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 96., 96., gpui::white()));
+        let mut path = round_stroke_path(10.);
+        path.move_to(point(px(10.), px(40.)));
+        path.line_to(point(px(84.), px(40.)));
+        let mask = ContentMask {
+            bounds: Bounds::new(Point::default(), Size::new(px(48.), px(96.))),
+        };
+        scene.insert_primitive(painted(path.build()?, 1., mask, gpui::red().into()));
+        // Translucent so this quad draws after the stroke in the color pass.
+        scene.insert_primitive(solid_quad(0., 0., 96., 96., gpui::blue().opacity(0.5)));
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(96, 96))?;
+        let overlay = rgba_pixel(&image, 20, 8);
+        assert_ne!(overlay, WHITE);
+        assert_pixel(&image, 78, 40, overlay);
+        assert_ne!(rgba_pixel(&image, 20, 40), overlay);
+        Ok(())
+    })
+}
+
+#[test]
 fn simple_stroke_edges_match_general_coverage() -> Result<()> {
     for_each_stroke_route(|| {
         let mut renderer = headless_renderer()?;
-        for (width, alpha) in [(1., 1.), (1.49, 1.), (1., 0.6), (12., 0.6)] {
+        for (width, alpha) in [
+            (1., 1.),
+            (1.49, 1.),
+            (1., 0.6),
+            (4.98, 0.6),
+            (5., 0.6),
+            (12., 0.6),
+        ] {
             for (cap, join) in [
                 (LineCap::Round, LineJoin::Round),
                 (LineCap::Butt, LineJoin::Miter),
@@ -1950,7 +1982,7 @@ fn simple_stroke_edges_match_general_coverage() -> Result<()> {
                             ..Default::default()
                         }))
                     };
-                    let color = gpui::red().opacity(alpha);
+                    let color = gpui::hsla(0.931, 0.67, 0.521, alpha);
                     scene.insert_primitive(stroke_through(
                         line(cap),
                         &[
@@ -1995,6 +2027,9 @@ fn simple_stroke_edges_match_general_coverage() -> Result<()> {
                             &mut Vec::new(),
                         );
                         assert_eq!(groups.len(), 1);
+                        if !extra {
+                            assert_eq!(groups[0].wide_uncut, width >= 5.);
+                        }
                         assert_eq!(groups[0].simple_edges, !extra, "{width} {alpha} {cap:?}");
                     }
                     images.push(renderer.render_scene_to_image(&scene, device_size(96, 96))?);

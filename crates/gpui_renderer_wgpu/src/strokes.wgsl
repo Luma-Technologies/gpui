@@ -88,9 +88,15 @@ const STROKE_CORNER_END: u32 = 32u;
 const STROKE_SMOOTH_START: u32 = 64u;
 const STROKE_SMOOTH_END: u32 = 128u;
 
-// For solid edges the vertex can supply both the radius and the
-// converted color, avoiding a dependent paint load in the fragment shader.
+// Edges carry a point index, interiors a paint index.
 struct StrokeVertex {
+    @builtin(position) @invariant position: vec4f,
+    @location(0) @interpolate(flat) index: u32,
+}
+
+// For wide solid edges the vertex can supply the radius and converted
+// color, avoiding a dependent paint load in the fragment shader.
+struct PaintedStrokeVertex {
     @builtin(position) @invariant position: vec4f,
     @location(0) @interpolate(flat) index: u32,
     @location(1) @interpolate(flat) rgba: vec4f,
@@ -123,7 +129,7 @@ fn stroke_local(input: StrokeInput, point: vec2f) -> vec2f {
 }
 
 fn stroke_nothing() -> StrokeVertex {
-    return StrokeVertex(CULLED_POSITION, 0u, vec4f(0.0), 0.0);
+    return StrokeVertex(CULLED_POSITION, 0u);
 }
 
 // The depth of a vertex of a stroke. Middles are at one depth. Edges are below it, and fall off
@@ -1323,7 +1329,7 @@ fn stroke_ended(piece: StrokePiece, ending: StrokeEnd, straight: f32, is_alone: 
 // Only parts of a stroke that are not next to each other can be drawn for the same pixel: where
 // it crosses itself, and where it turns so tightly that it meets itself again. Each of them
 // then covers its share of what the others left.
-fn stroke_edge_color(edge: StrokeVertex, is_alone: bool, simple: bool, wide_solid: bool) -> vec4f {
+fn stroke_edge_color(edge: PaintedStrokeVertex, is_alone: bool, simple: bool, wide_solid: bool) -> vec4f {
     let stroke_id: u32 = points[edge.index].stroke;
     var input: StrokeInput = stroke_piece(edge.index, paints[stroke_id].miter_limit,
                                      !is_alone && !simple, simple);
@@ -1573,8 +1579,9 @@ fn vs_stroke_mark(@builtin(vertex_index) vertex: u32, @builtin(instance_index) i
 // The edge depth and color passes must use the same vertex entry point.
 // Only the wide solid edge shader consumes the extra outputs.
 @vertex
-fn vs_stroke_painted_mark(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> StrokeVertex {
-    var out = stroke_mark(vertex, instance);
+fn vs_stroke_painted_mark(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> PaintedStrokeVertex {
+    let vertex_data = stroke_mark(vertex, instance);
+    var out = PaintedStrokeVertex(vertex_data.position, vertex_data.index, vec4f(0.0), 0.0);
     if instance >= 2u {
         let paint = points[out.index].stroke;
         out.radius = paints[paint].radius;
@@ -1622,28 +1629,33 @@ fn fs_stroke_middle(input: StrokeVertex) -> @location(0) vec4f {
     return blend_color(stroke_color(input.index, input.position.xy), 1.0);
 }
 
+fn stroke_unpainted_edge(input: StrokeVertex, is_alone: bool, simple: bool) -> vec4f {
+    let edge = PaintedStrokeVertex(input.position, input.index, vec4f(0.0), 0.0);
+    return stroke_edge_color(edge, is_alone, simple, false);
+}
+
 @fragment
 fn fs_stroke_edge(input: StrokeVertex) -> @location(0) vec4f {
-    return stroke_edge_color(input, false, false, false);
+    return stroke_unpainted_edge(input, false, false);
 }
 
 @fragment
 fn fs_stroke_alone(input: StrokeVertex) -> @location(0) vec4f {
-    return stroke_edge_color(input, true, false, false);
+    return stroke_unpainted_edge(input, true, false);
 }
 
 @fragment
 fn fs_stroke_narrow(input: StrokeVertex) -> @location(0) vec4f {
-    return stroke_edge_color(input, false, true, false);
+    return stroke_unpainted_edge(input, false, true);
 }
 
 @fragment
 fn fs_stroke_simple_alone(input: StrokeVertex) -> @location(0) vec4f {
-    return stroke_edge_color(input, true, true, false);
+    return stroke_unpainted_edge(input, true, true);
 }
 
 // StrokeGroup::wide_uncut excludes exact round caps (radius below 2.5).
 @fragment
-fn fs_stroke_painted_alone(input: StrokeVertex) -> @location(0) vec4f {
+fn fs_stroke_painted_alone(input: PaintedStrokeVertex) -> @location(0) vec4f {
     return stroke_edge_color(input, true, true, true);
 }
