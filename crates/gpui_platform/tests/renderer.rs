@@ -1270,7 +1270,7 @@ fn two_short_legs_cover_the_flat_edge_only_once() -> Result<()> {
 fn a_stroke_keeps_its_miter_beside_a_hairpin() -> Result<()> {
     for_each_stroke_route(|| {
         let mut renderer = headless_renderer()?;
-        let mut points = [
+        let points = [
             (8., 65.),
             (46.75, 52.312),
             (49.25, 51.525),
@@ -1280,27 +1280,33 @@ fn a_stroke_keeps_its_miter_beside_a_hairpin() -> Result<()> {
             (85., 70.),
         ];
         for alpha in [1., 0.75] {
-            for _ in 0..2 {
-                let mut scene = Scene::default();
-                scene.insert_primitive(solid_quad(0., 0., 100., 100., gpui::white()));
-                scene.insert_primitive(stroke_through(
-                    PathBuilder::stroke(px(30.)),
-                    &points,
-                    gpui::black().opacity(alpha),
-                )?);
-                scene.finish();
-                let image = renderer.render_scene_to_image(&scene, device_size(100, 100))?;
-                // The outer edges at (49.25, 51.525) meet at (63.16, 31.42).
-                // This pixel lies wholly inside their miter and outside the segment bodies.
-                let sample = rgba_pixel(&image, 62, 37)[0];
-                if STROKES.get() == Strokes::Segments {
-                    assert_eq!(scene.strokes.len(), 1);
+            // The tip meets at (63.16, 31.42). Sample just inside it,
+            // then just outside its right edge after a subpixel shift.
+            for (dx, dy, x, y, expected) in [
+                (0., 0., 62, 37, (255. * (1. - alpha)) as u8),
+                (0.25, 0.75, 64, 39, 255),
+            ] {
+                let mut shifted = points.map(|(x, y)| (x + dx, y + dy));
+                for _ in 0..2 {
+                    let mut scene = Scene::default();
+                    scene.insert_primitive(solid_quad(0., 0., 100., 100., gpui::white()));
+                    scene.insert_primitive(stroke_through(
+                        PathBuilder::stroke(px(30.)),
+                        &shifted,
+                        gpui::black().opacity(alpha),
+                    )?);
+                    scene.finish();
+                    if STROKES.get() == Strokes::Segments {
+                        assert_eq!(scene.strokes.len(), 1);
+                    }
+                    let image = renderer.render_scene_to_image(&scene, device_size(100, 100))?;
+                    let sample = rgba_pixel(&image, x, y)[0];
+                    assert!(
+                        sample.abs_diff(expected) < 3,
+                        "({x}, {y}) was {sample} at {alpha}"
+                    );
+                    shifted.reverse();
                 }
-                assert!(
-                    sample.abs_diff((255. * (1. - alpha)) as u8) < 3,
-                    "{sample} at {alpha}"
-                );
-                points.reverse();
             }
         }
         Ok(())

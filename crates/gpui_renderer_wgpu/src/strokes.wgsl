@@ -1067,6 +1067,7 @@ struct StrokeOwned {
     // Whether the pixel's center is past the line through the middle of the turn at the start
     // and at the end of the segment.
     is_past: vec2<bool>,
+    keep_tip: vec2<bool>,
 }
 
 fn stroke_in_range(input: StrokeInput, local: vec2f, cuts: vec2f, radius: f32, is_round: vec2<bool>, is_joint: vec2<bool>) -> bool {
@@ -1092,6 +1093,7 @@ fn stroke_owned(input: StrokeInput, turns: vec4f, local: vec2f, cuts: vec2f, rad
     let local_end: vec2f = vec2f(local.x - input.length, local.y);
     var owned: StrokeOwned;
     owned.is_drawn = false;
+    owned.keep_tip = vec2<bool>(false);
     // Where the line turns right back, the line through the middle of the turn is the segment's
     // own, and has it on both sides.
     let is_reversed: vec2<bool> = vec2<bool>(!simple) & is_tight & abs(input.bends) > vec2f(0.5 * STROKE_BEND_BACK);
@@ -1193,10 +1195,10 @@ fn stroke_owned(input: StrokeInput, turns: vec4f, local: vec2f, cuts: vec2f, rad
     let on_tip = corner & (limits == vec2u(STROKE_LIMIT_NONE)) &
                  (local.y * turns.xy < vec2f(0.0)) &
                  (vec2f(-local.x, local_end.x) > vec2f(STROKE_UNSURE));
-    let keep_tip = is_own_cut & on_tip.yx & (beside_others > input.others + vec2f(STROKE_UNSURE));
+    owned.keep_tip = is_own_cut & on_tip.yx & (beside_others > input.others + vec2f(STROKE_UNSURE));
     let within: f32 = STROKE_PIXEL_REACH + STROKE_UNSURE;
     let is_within: bool = local.x > within && local_end.x < -within;
-    if (is_unsure.x && !keep_tip.x) {
+    if (is_unsure.x && !owned.keep_tip.x) {
         let nearer: f32 = stroke_nearer(
             local, -turns.x, turns.z, vec2f(-input.others.x, 0.0), caps.x, length(vec2f(outside, local.y)),
             cuts.x, reach, is_within, is_ending.y, local_end.x, -local.x, select(0.0, -1.0, is_reversed.x),
@@ -1205,7 +1207,7 @@ fn stroke_owned(input: StrokeInput, turns: vec4f, local: vec2f, cuts: vec2f, rad
             return owned;
         }
     }
-    if (is_unsure.y && !keep_tip.y) {
+    if (is_unsure.y && !owned.keep_tip.y) {
         let nearer: f32 = stroke_nearer(
             local_end, turns.y, turns.w, vec2f(0.0, input.others.y), caps.y, length(vec2f(outside,
             local_end.y)), cuts.y, reach, is_within, is_ending.x, -local.x, local_end.x, select(0.0, 1.0,
@@ -1366,7 +1368,7 @@ fn stroke_edge_color(edge: PaintedStrokeVertex, is_alone: bool, simple: bool, wi
     // Nothing shows of a turn that is covered: the segment's edges go on straight there.
     let is_covered: vec2<bool> = vec2<bool>((input.ends & STROKE_ENDS_COVERED_START) != 0u,
                              (input.ends & STROKE_ENDS_COVERED_END) != 0u);
-    let is_turn: vec2<bool> = is_joint & !is_covered &
+    let is_turn: vec2<bool> = is_joint & !is_covered & !owned.keep_tip &
                     (!owned.is_past | (vec2<bool>(is_alone) & is_corner & turns.zw < vec2f(STROKE_SLIGHT_TURN)));
     let limits: vec2f = select(stroke_limits(input.ends, piece.radius, paints[stroke_id].miter_limit,
                                                turns.zw), vec2f(STROKE_UNCUT), simple);

@@ -2679,6 +2679,7 @@ struct StrokeOwned {
   // Whether the pixel's center is past the line through the middle of the turn at the start
   // and at the end of the segment.
   bool2 is_past;
+  bool2 keep_tip;
 };
 
 bool stroke_in_range(StrokeInput input, float2 local, float2 cuts, float radius,
@@ -2707,6 +2708,7 @@ StrokeOwned stroke_owned(StrokeInput input, float4 turns, float2 local, float2 c
   float2 local_end = float2(local.x - input.length, local.y);
   StrokeOwned owned;
   owned.is_drawn = false;
+  owned.keep_tip = bool2(false);
   // Where the line turns right back, the line through the middle of the turn is the segment's
   // own, and has it on both sides.
   bool2 is_reversed = !simple && is_tight && abs(input.bends) > 0.5 * STROKE_BEND_BACK;
@@ -2807,10 +2809,10 @@ StrokeOwned stroke_owned(StrokeInput input, float4 turns, float2 local, float2 c
   bool2 corner = bool2((flags & STROKE_CORNER_START) != 0u, (flags & STROKE_CORNER_END) != 0u);
   bool2 on_tip = corner && limits == uint2(STROKE_LIMIT_NONE) &&
                  local.y * turns.xy < 0.0 && float2(-local.x, local_end.x) > STROKE_UNSURE;
-  bool2 keep_tip = is_own_cut && on_tip.yx && beside_others > input.others + STROKE_UNSURE;
+  owned.keep_tip = is_own_cut && on_tip.yx && beside_others > input.others + STROKE_UNSURE;
   float within = STROKE_PIXEL_REACH + STROKE_UNSURE;
   bool is_within = local.x > within && local_end.x < -within;
-  if (is_unsure.x && !keep_tip.x) {
+  if (is_unsure.x && !owned.keep_tip.x) {
     float nearer = stroke_nearer(local, -turns.x, turns.z,
                                  float2(-input.others.x, 0.0), caps.x,
                                  length(float2(outside, local.y)), cuts.x, reach, is_within,
@@ -2820,7 +2822,7 @@ StrokeOwned stroke_owned(StrokeInput input, float4 turns, float2 local, float2 c
       return owned;
     }
   }
-  if (is_unsure.y && !keep_tip.y) {
+  if (is_unsure.y && !owned.keep_tip.y) {
     float nearer = stroke_nearer(local_end, turns.y, turns.w,
                                  float2(0.0, input.others.y), caps.y,
                                  length(float2(outside, local_end.y)), cuts.y, reach, is_within,
@@ -2984,7 +2986,7 @@ float4 stroke_edge_color(StrokeVertex edge, constant StrokePoint *points,
   // Nothing shows of a turn that is covered: the segment's edges go on straight there.
   bool2 is_covered = bool2((input.ends & STROKE_ENDS_COVERED_START) != 0u,
                            (input.ends & STROKE_ENDS_COVERED_END) != 0u);
-  bool2 is_turn = is_joint && !is_covered &&
+  bool2 is_turn = is_joint && !is_covered && !owned.keep_tip &&
                   (!owned.is_past || (is_alone && is_corner && turns.zw < STROKE_SLIGHT_TURN));
   float2 limits = (simple || wide_uncut) ? float2(STROKE_UNCUT)
                              : stroke_limits(input.ends, piece.radius, paints[stroke_id].miter_limit,
