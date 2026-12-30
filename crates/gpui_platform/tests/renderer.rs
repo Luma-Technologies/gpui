@@ -2061,14 +2061,19 @@ fn dense_strokes_preserve_color_and_quad_order() -> Result<()> {
     if !renderer.draws_stroke_segments() {
         return Ok(());
     }
-    // The second stroke starts just beyond a full u16 index page on WGPU.
-    // Exercise the partial page both front to back and in paint order.
-    for (alpha, overlay) in [(0.5, false), (0.5, true), (1., false), (1., true)] {
+    // Start the blue stroke on a u16 index page boundary. In the last
+    // case it also starts in a new staging view on discrete Vulkan GPUs.
+    for (alpha, overlay, contours) in [
+        (0.5, false, 4096),
+        (0.5, true, 4096),
+        (1., false, 4096),
+        (1., true, 49152),
+    ] {
         let mut scene = Scene::default();
         scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
         let mut path = round_stroke_path(10.);
         // Repeating a contour within a stroke should leave its coverage unchanged.
-        for _ in 0..4096 {
+        for _ in 0..contours {
             path.move_to(point(px(8.), px(32.)));
             path.line_to(point(px(56.), px(32.)));
         }
@@ -2094,6 +2099,7 @@ fn dense_strokes_preserve_color_and_quad_order() -> Result<()> {
             scene.insert_primitive(solid_quad(26., 26., 12., 12., gpui::black()));
         }
         scene.finish();
+        assert_eq!(scene.stroke_point_count(), 2 * contours + 3);
         let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
         assert_pixel(&image, 1, 1, WHITE);
         let (red, blue, intersection) = if alpha == 1. {

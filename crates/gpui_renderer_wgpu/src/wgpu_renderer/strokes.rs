@@ -52,14 +52,36 @@ impl WgpuRendererCore {
         let mut joints = Vec::new();
         let mut resets = Vec::new();
         let groups = {
-            let mut staging = self
-                .resources
-                .queue
-                .write_buffer_with(&buffer, start, bytes)
-                .context("allocating stroke point upload")?;
-            let (mut slots, _) = staging
-                .slice(..)
-                .into_chunks::<{ size_of::<StrokePoint>() }>();
+            // Reserve the views together, then fill them in order. On discrete
+            // RADV a large upload can otherwise stall on the first CPU write
+            // to a new allocation. Smaller views let the first writes use
+            // space left in the current allocation while the next is prepared.
+            // 96K points (2.625 MiB) fit alongside the index uploads in
+            // the initial 4 MiB allocation on the tested driver.
+            let points_per_write = if self.adapter_info.device_type == wgpu::DeviceType::DiscreteGpu
+            {
+                96 * 1024
+            } else {
+                count
+            };
+            let mut staging = smallvec::SmallVec::<[wgpu::QueueWriteBufferView; 4]>::new();
+            for first in (0..count).step_by(points_per_write) {
+                let len = (count - first).min(points_per_write);
+                let offset = start + (first * size_of::<StrokePoint>()) as u64;
+                let size = wgpu::BufferSize::new((len * size_of::<StrokePoint>()) as u64)
+                    .context("empty stroke point upload")?;
+                staging.push(
+                    self.resources
+                        .queue
+                        .write_buffer_with(&buffer, offset, size)
+                        .context("allocating stroke point upload")?,
+                );
+            }
+            let mut slots = staging.iter_mut().flat_map(|view| {
+                view.slice(..)
+                    .into_chunks::<{ size_of::<StrokePoint>() }>()
+                    .0
+            });
             let groups = scene.write_stroke_points(
                 &mut paints,
                 0,
@@ -80,15 +102,12 @@ impl WgpuRendererCore {
                         kind,
                         stroke,
                     ]);
-                    slots
-                        .split_off_first()
-                        .expect("stroke point count")
-                        .write(bytes);
+                    slots.next().expect("stroke point count").write(bytes);
                 },
                 &mut joints,
                 &mut resets,
             );
-            anyhow::ensure!(slots.is_empty(), "stroke point count mismatch");
+            anyhow::ensure!(slots.next().is_none(), "stroke point count mismatch");
             groups
         };
         let reserved =
