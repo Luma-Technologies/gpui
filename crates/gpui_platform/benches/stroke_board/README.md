@@ -28,7 +28,7 @@ Construction measures the headless renderer, including driver loading.
 Main loads both Vulkan and GL here. The Linux candidate can skip EGL when
 Vulkan provides the preferred GPU, including a matching device override.
 Ordinary windows without an override already tried Vulkan first on main.
-The construction difference therefore includes a headless startup saving
+The construction and startup differences include a headless saving
 that those windows already had. It does not isolate stroke pipeline cost.
 
 Each process starts with 5,000 independently built paths. It samples and

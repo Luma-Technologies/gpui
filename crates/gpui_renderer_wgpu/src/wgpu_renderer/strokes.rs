@@ -27,6 +27,7 @@ pub(super) struct Bindings {
 // (2.625 MiB) fit alongside the index uploads in the first 4 MiB block.
 // This is only a sizing heuristic. Keep the tail in one allocation so
 // very large scenes don't force a succession of larger staging blocks.
+// Keep the split in dense_strokes_preserve_color_and_quad_order in sync.
 const UPLOAD_PREFIX: usize = 96 * 1024;
 
 fn point_uploads(
