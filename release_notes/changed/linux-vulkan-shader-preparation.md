@@ -1,1 +1,1 @@
-gpui_renderer_wgpu: Linux release builds now prepare Vulkan shaders at build time to reduce renderer startup time. This adds a build step and increases binary size.
+gpui_renderer_wgpu: GPUI's Linux builds now prepare Vulkan shaders at build time. Builds without debug assertions use the prepared shaders to reduce renderer startup time, at the cost of a larger binary.
