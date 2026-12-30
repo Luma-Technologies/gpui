@@ -730,6 +730,14 @@ impl PlatformWindow for TestWindow {
         self.0.lock().appearance_change_callback = Some(callback);
     }
 
+    fn draws_stroke_segments(&self) -> bool {
+        self.0
+            .lock()
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.draws_stroke_segments())
+    }
+
     fn draw(&self, scene: &Scene) -> DrawOutcome {
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();

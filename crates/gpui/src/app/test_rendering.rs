@@ -48,6 +48,10 @@ mod tests {
     }
 
     impl PlatformHeadlessRenderer for TestRenderer {
+        fn draws_stroke_segments(&self) -> bool {
+            true
+        }
+
         fn render_scene_to_image(
             &mut self,
             _: &Scene,
@@ -99,6 +103,9 @@ mod tests {
             .open_headless_window(size(px(10.), px(20.)), |_, app| app.new(|_| Empty))
             .unwrap();
         assert_eq!(renderer_requests.get(), 1);
+        assert!(crate::PlatformWindow::draws_stroke_segments(
+            &cx.platform().window(window.into()).unwrap(),
+        ));
         assert!(cx.read(|app| app.active_window().is_none()));
         cx.platform()
             .window(window.into())
