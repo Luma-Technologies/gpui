@@ -22,6 +22,27 @@ pub(super) struct Bindings {
     pub(super) groups: Vec<StrokeGroup>,
 }
 
+// On an RX 7900 XTX (RADV 25.0.7), a single large mapped write can
+// stall on first access after runtime suspend. With wgpu 31, 96K points
+// (2.625 MiB) fit alongside the index uploads in the first 4 MiB block.
+// This is only a sizing heuristic. Keep the tail in one allocation so
+// very large scenes don't force a succession of larger staging blocks.
+const UPLOAD_PREFIX: usize = 96 * 1024;
+
+fn point_uploads(
+    count: usize,
+    device_type: wgpu::DeviceType,
+) -> impl Iterator<Item = Range<usize>> {
+    let split = if device_type == wgpu::DeviceType::DiscreteGpu {
+        count.min(UPLOAD_PREFIX)
+    } else {
+        count
+    };
+    [0..split, split..count]
+        .into_iter()
+        .filter(|range| !range.is_empty())
+}
+
 impl WgpuRendererCore {
     pub(super) fn write_strokes(
         &mut self,
@@ -52,22 +73,12 @@ impl WgpuRendererCore {
         let mut joints = Vec::new();
         let mut resets = Vec::new();
         let groups = {
-            // Reserve the views together, then fill them in order. On discrete
-            // RADV a large upload can otherwise stall on the first CPU write
-            // to a new allocation. Smaller views let the first writes use
-            // space left in the current allocation while the next is prepared.
-            // 96K points (2.625 MiB) fit alongside the index uploads in
-            // the initial 4 MiB allocation on the tested driver.
-            let points_per_write = if self.adapter_info.device_type == wgpu::DeviceType::DiscreteGpu
-            {
-                96 * 1024
-            } else {
-                count
-            };
-            let mut staging = smallvec::SmallVec::<[wgpu::QueueWriteBufferView; 4]>::new();
-            for first in (0..count).step_by(points_per_write) {
-                let len = (count - first).min(points_per_write);
-                let offset = start + (first * size_of::<StrokePoint>()) as u64;
+            // Reserve both views before touching mapped memory, so we can
+            // fill the prefix while the new allocation becomes writable.
+            let mut staging = smallvec::SmallVec::<[wgpu::QueueWriteBufferView; 2]>::new();
+            for range in point_uploads(count, self.adapter_info.device_type) {
+                let len = range.len();
+                let offset = start + (range.start * size_of::<StrokePoint>()) as u64;
                 let size = wgpu::BufferSize::new((len * size_of::<StrokePoint>()) as u64)
                     .context("empty stroke point upload")?;
                 staging.push(
@@ -500,5 +511,23 @@ impl Pipelines {
             }
         }
         pass.set_scissor_rect(0, 0, size.width.0 as u32, size.height.0 as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UPLOAD_PREFIX as N, point_uploads};
+    use wgpu::DeviceType;
+
+    #[test]
+    fn point_uploads_leave_a_single_contiguous_tail() {
+        let ranges = |n| point_uploads(n, DeviceType::DiscreteGpu).collect::<Vec<_>>();
+        assert!(ranges(0).is_empty());
+        assert_eq!(ranges(1), [0..1]);
+        assert_eq!(ranges(N), [0..N]);
+        assert_eq!(ranges(N + 1), [0..N, N..N + 1]);
+        let large = 3 * N + 1;
+        assert_eq!(ranges(large), [0..N, N..large]);
+        assert!(point_uploads(large, DeviceType::IntegratedGpu).eq(std::iter::once(0..large)));
     }
 }
