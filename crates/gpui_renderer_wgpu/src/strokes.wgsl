@@ -505,7 +505,13 @@ fn stroke_segment(vertex_id: u32, is_middle: bool, is_flat: bool) -> StrokeVerte
             covered = select(clamp(limit - STROKE_PIXEL_REACH, -inward, across), inward, is_inside);
         }
         is_cut_back = false;
-        offset = middle * (side * (select(covered / sqrt(2.0 + 2.0 * cosine), across / (1.0 + cosine), is_outer)));
+        // Where two pointed joins overlap, depth must prefer a fully covered
+        // miter over the other tip's fringe. On the outside of an uncut
+        // miter the two inset edges meet on the same bisector as the edges.
+        let inset_miter = !is_flat && !is_inside && ending == STROKE_END_JOIN_MITER &&
+                          cosine < 0.0 && radius >= 2.0 * STROKE_PIXEL_REACH;
+        offset = middle * (side * select(covered / sqrt(2.0 + 2.0 * cosine),
+                                        across / (1.0 + cosine), is_outer || inset_miter));
     } else if (((select(is_round.x, is_round.y, is_end)) || (is_capped && (is_outer || is_round_join))) &&
                (is_outer || !is_cut_short)) {
         // Around the point. What is within the inner vertices' distance of it is covered entirely,
@@ -1189,13 +1195,16 @@ fn stroke_owned(input: StrokeInput, turns: vec4f, local: vec2f, cuts: vec2f, rad
                              reaches < vec2f(f32(STROKE_ENDS_FAR_CUT)));
     let limits = (vec2u(input.ends, input.ends >> 2u) >> vec2u(STROKE_ENDS_LIMIT_SHIFT)) & vec2u(3u);
     let is_own_cut = (limits == vec2u(STROKE_LIMIT_BEVEL)) & (turns.zw < vec2f(STROKE_WIDEST_CUT_NEAR));
-    // Beyond both arms of a hairpin, the closer endpoint need not cover
-    // the other arm's outer miter. Keep that tip for its own join to shade.
+    // Beyond either the end or the side of the returning arm of a hairpin,
+    // keep the outer miter for its own join to shade.
     let corner = vec2<bool>((flags & STROKE_CORNER_START) != 0u, (flags & STROKE_CORNER_END) != 0u);
     let on_tip = corner & (limits == vec2u(STROKE_LIMIT_NONE)) &
                  (local.y * turns.xy < vec2f(0.0)) &
                  (vec2f(-local.x, local_end.x) > vec2f(STROKE_UNSURE));
-    owned.keep_tip = is_own_cut & on_tip.yx & (beside_others > input.others + vec2f(STROKE_UNSURE));
+    let across_others = abs(local.y * turns.zw + vec2f(local.x, -local_end.x) * turns.xy);
+    owned.keep_tip = is_own_cut & on_tip.yx &
+                     ((beside_others > input.others + vec2f(STROKE_UNSURE)) |
+                      (across_others > vec2f(reach + STROKE_UNSURE)));
     let within: f32 = STROKE_PIXEL_REACH + STROKE_UNSURE;
     let is_within: bool = local.x > within && local_end.x < -within;
     if (is_unsure.x && !owned.keep_tip.x) {

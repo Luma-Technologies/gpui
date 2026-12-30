@@ -1267,6 +1267,40 @@ fn two_short_legs_cover_the_flat_edge_only_once() -> Result<()> {
 }
 
 #[test]
+fn the_shorter_arm_of_a_hairpin_keeps_its_miter() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut points = [
+            (90.3, 104.4),
+            (60., 52.6),
+            (60., 80.),
+            (69.6, 31.3),
+            (106.2, 78.9),
+        ];
+        for alpha in [1., 0.75] {
+            for _ in 0..2 {
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 110., 110., gpui::white()));
+                scene.insert_primitive(stroke_through(
+                    PathBuilder::stroke(px(30.)),
+                    &points,
+                    gpui::black().opacity(alpha),
+                )?);
+                scene.finish();
+                let image = renderer.render_scene_to_image(&scene, device_size(110, 110))?;
+                let sample = rgba_pixel(&image, 52, 28)[0];
+                assert!(
+                    sample.abs_diff((255. * (1. - alpha)) as u8) < 3,
+                    "got {sample} at {alpha}"
+                );
+                points.reverse();
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn a_stroke_keeps_its_miter_beside_a_hairpin() -> Result<()> {
     for_each_stroke_route(|| {
         let mut renderer = headless_renderer()?;
@@ -1285,6 +1319,8 @@ fn a_stroke_keeps_its_miter_beside_a_hairpin() -> Result<()> {
             for (dx, dy, x, y, expected) in [
                 (0., 0., 62, 37, (255. * (1. - alpha)) as u8),
                 (0.25, 0.75, 64, 39, 255),
+                (0., 0., 49, 35, (255. * (1. - alpha)) as u8),
+                (0.5, 0.5, 51, 35, (255. * (1. - alpha)) as u8),
             ] {
                 let mut shifted = points.map(|(x, y)| (x + dx, y + dy));
                 for _ in 0..2 {

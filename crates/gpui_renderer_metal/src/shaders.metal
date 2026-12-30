@@ -2016,8 +2016,12 @@ StrokeVertex stroke_segment(uint vertex_id, constant StrokePoint *points,
       covered = is_inside ? inward : clamp(limit - STROKE_PIXEL_REACH, -inward, across);
     }
     is_cut_back = false;
-    offset = middle * (side * (is_outer ? across / (1.0 + cosine)
-                                        : covered / sqrt(2.0 + 2.0 * cosine)));
+    // The inset edges of an uncut miter meet on the same bisector. Give
+    // its solid tip priority over the fringe of an overlapping join.
+    bool inset_miter = !is_flat && !is_inside && ending == STROKE_END_JOIN_MITER &&
+                       cosine < 0.0 && radius >= 2.0 * STROKE_PIXEL_REACH;
+    offset = middle * (side * ((is_outer || inset_miter) ? across / (1.0 + cosine)
+                                                         : covered / sqrt(2.0 + 2.0 * cosine)));
   } else if (((is_end ? is_round.y : is_round.x) || (is_capped && (is_outer || is_round_join))) &&
              (is_outer || !is_cut_short)) {
     // Around the point. What is within the inner vertices' distance of it is covered entirely,
@@ -2804,12 +2808,15 @@ StrokeOwned stroke_owned(StrokeInput input, float4 turns, float2 local, float2 c
                            reaches < float(STROKE_ENDS_FAR_CUT));
   uint2 limits = (uint2(input.ends, input.ends >> 2u) >> STROKE_ENDS_LIMIT_SHIFT) & 3u;
   bool2 is_own_cut = limits == uint2(STROKE_LIMIT_BEVEL) && turns.zw < STROKE_WIDEST_CUT_NEAR;
-  // Beyond both arms of a hairpin, the closer endpoint need not cover
-  // the other arm's outer miter. Keep that tip for its own join to shade.
+  // Beyond either the end or the side of the returning arm of a hairpin,
+  // keep the outer miter for its own join to shade.
   bool2 corner = bool2((flags & STROKE_CORNER_START) != 0u, (flags & STROKE_CORNER_END) != 0u);
   bool2 on_tip = corner && limits == uint2(STROKE_LIMIT_NONE) &&
                  local.y * turns.xy < 0.0 && float2(-local.x, local_end.x) > STROKE_UNSURE;
-  owned.keep_tip = is_own_cut && on_tip.yx && beside_others > input.others + STROKE_UNSURE;
+  float2 across_others = abs(local.y * turns.zw + float2(local.x, -local_end.x) * turns.xy);
+  owned.keep_tip = is_own_cut && on_tip.yx &&
+                   (beside_others > input.others + STROKE_UNSURE ||
+                    across_others > reach + STROKE_UNSURE);
   float within = STROKE_PIXEL_REACH + STROKE_UNSURE;
   bool is_within = local.x > within && local_end.x < -within;
   if (is_unsure.x && !owned.keep_tip.x) {
