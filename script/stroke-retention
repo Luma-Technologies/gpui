@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Sample a live Linux stroke-board renderer after GPU readback and after idle."""
+import argparse
+import csv
+import fcntl
+import hashlib
+import itertools
+import json
+import os
+from pathlib import Path
+import runpy
+import select
+import subprocess
+import tempfile
+import time
+
+ROUNDS = runpy.run_path(str(Path(__file__).with_name("stroke-rounds")))
+IMAGE_BYTES = 2560 * 1600 * 4
+
+
+def sample(pid):
+    proc = Path("/proc") / str(pid)
+    fields = {}
+    for name in ("status", "smaps_rollup"):
+        for line in (proc / name).read_text().splitlines():
+            key, _, value = line.partition(":")
+            if key in ("Rss", "Anonymous", "VmHWM"):
+                fields[key] = int(value.split()[0])
+    workers = 0
+    for name in (proc / "task").glob("*/comm"):
+        try:
+            workers += name.read_text().startswith("blocking-")
+        except FileNotFoundError:
+            pass  # A pool thread just exited.
+    return fields["Rss"], fields["Anonymous"], fields["VmHWM"], workers
+
+
+def measure(binary, adapter, cache):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BOARD_")}
+    env.pop("MESA_SHADER_CACHE_DISABLE", None)
+    if cache == "disabled":
+        env["MESA_SHADER_CACHE_DISABLE"] = "true"
+    with tempfile.TemporaryDirectory() as temp:
+        pipe = Path(temp) / "image"
+        os.mkfifo(pipe)
+        env.update(BOARD_IMAGE=str(pipe), BOARD_TIMESTAMPS_ONLY="1",
+                   STROKE_BOARD="default,curve,191,1.25,12,grid,3")
+        # The optional image is written after timing and readback. Its size
+        # exceeds pipe capacity, keeping the renderer live until we drain it.
+        with pipe.open("rb+", buffering=0) as reader, subprocess.Popen(
+                [binary], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as child:
+            try:
+                if not select.select([reader], [], [], 15)[0]:
+                    raise TimeoutError(f"{binary} did not reach readback")
+                initial = sample(child.pid)
+                time.sleep(1.2)  # Measure retention beyond the blocking pool's idle timeout.
+                settled = sample(child.pid)
+                image = hashlib.sha256()
+                remaining = IMAGE_BYTES
+                while remaining:
+                    if not select.select([reader], [], [], 5)[0]:
+                        raise TimeoutError("incomplete readback")
+                    chunk = reader.read(min(65536, remaining))
+                    image.update(chunk)
+                    remaining -= len(chunk)
+                stdout, stderr = child.communicate(timeout=15)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+            if child.returncode or adapter not in stderr.decode().splitlines():
+                raise RuntimeError(stderr.decode())
+            rows = list(csv.reader(stdout.decode().splitlines()))
+            if len(rows) != 3 or any(int(r[0]) != i or int(r[5]) <= 0 or int(r[9]) != 5000
+                                     for i, r in enumerate(rows)):
+                raise ValueError(rows)
+            return (*initial, *settled, image.hexdigest())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--gpu", choices=("discrete", "integrated"), required=True)
+    parser.add_argument("arms", nargs=3, help="three segment builds, e.g. R6 R7 R8")
+    args = parser.parse_args()
+    root = args.output
+    prefix = "igpu-" if args.gpu == "integrated" else ""
+    for phase in ("smoke", "quick"):
+        if not (root / f"{prefix}{phase}.csv").exists():
+            parser.error(f"run {prefix}{phase} first")
+    adapter = (root / f"{args.gpu}.adapter").read_text().strip()
+    if 'driver: "radv"' not in adapter or "backend: Vulkan" not in adapter:
+        parser.error("this cache comparison requires RADV")
+    builds = {b["arm"]: b for b in json.loads((root / "build.json").read_text())}
+    if len(set(args.arms)) != 3 or len({builds[a]["fixture"] for a in args.arms}) != 1:
+        parser.error("use three distinct builds with the same fixture")
+    for arm in args.arms:
+        tree = root / f"{arm}.tree"
+        if (ROUNDS["digest"](root / f"{arm}.bin") != builds[arm]["binary"]
+                or ROUNDS["digest"](tree) != builds[arm]["tree"]
+                or 'feature "test-support"' in tree.read_text()):
+            raise ValueError(f"invalid artifacts for {arm}")
+
+    reference = None
+    with (root / f"{args.gpu}-retention.csv").open("x") as output:
+        writer = csv.writer(output)
+        metrics = ["rss_kib", "anonymous_kib", "peak_kib", "workers"]
+        writer.writerow(["run", "cache", "slot", "arm", *metrics,
+                         *("idle_" + m for m in metrics), "image"])
+        for run, order in enumerate(itertools.permutations(args.arms)):
+            caches = ("normal", "disabled")
+            for cache in (reversed(caches) if run % 2 else caches):
+                for slot, arm in enumerate(order):
+                    if ROUNDS["busy"]():
+                        raise RuntimeError("competing build before sample")
+                    result = measure(root / f"{arm}.bin", adapter, cache)
+                    if ROUNDS["busy"]() or (reference and result[-1] != reference):
+                        raise RuntimeError("competing build or unequal pixels")
+                    reference = result[-1]
+                    writer.writerow((run, cache, slot, arm, *result))
+                    output.flush()
+
+
+if __name__ == "__main__":
+    with (ROUNDS["ROOT"] / "target/stroke-rounds.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        main()

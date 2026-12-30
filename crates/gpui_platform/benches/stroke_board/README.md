@@ -171,3 +171,22 @@ metrics have no frame budget. `paired.csv` compares launch medians within
 the same case and repetition. The grid interval estimate resamples cases,
 not individual frames. A change in the set of revisions, workload, driver,
 device or metric needs a new campaign.
+
+### Resident memory on Linux
+
+After smoke and quick in a milestone campaign, keep the same RADV device
+selection and run the following command with three segment builds.
+
+```sh
+timeout 295 python3 script/stroke-retention --output target/rounds --gpu discrete R6 R7 R8
+```
+
+Use `--gpu integrated` with the integrated selection after its smoke and
+quick checks. Each build runs once in each of six launch orders with the
+Mesa cache enabled and disabled. The three-frame default translucent wide
+curve case blocks at the final image write. The script reads resident and
+anonymous memory from `smaps_rollup`, the process high-water mark from
+`status`, and the number of blocking pool threads then and 1.2 seconds
+later. All launches must produce identical image hashes. Compare the idle
+samples in the resulting retention CSV. They include the live renderer
+and its readback image. Use the regular campaign to compare timing.
