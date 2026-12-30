@@ -88,11 +88,13 @@ const STROKE_CORNER_END: u32 = 32u;
 const STROKE_SMOOTH_START: u32 = 64u;
 const STROKE_SMOOTH_END: u32 = 128u;
 
-// Keep the per-vertex payload small. The edge shader can recover the entire segment
-// from one point index. Middles only need the paint index.
+// For solid edges the vertex can supply both the radius and the
+// converted color, avoiding a dependent paint load in the fragment shader.
 struct StrokeVertex {
     @builtin(position) @invariant position: vec4f,
     @location(0) @interpolate(flat) index: u32,
+    @location(1) @interpolate(flat) rgba: vec4f,
+    @location(2) @interpolate(flat) radius: f32,
 }
 
 struct StrokeInput {
@@ -121,7 +123,7 @@ fn stroke_local(input: StrokeInput, point: vec2f) -> vec2f {
 }
 
 fn stroke_nothing() -> StrokeVertex {
-    return StrokeVertex(CULLED_POSITION, 0u);
+    return StrokeVertex(CULLED_POSITION, 0u, vec4f(0.0), 0.0);
 }
 
 // The depth of a vertex of a stroke. Middles are at one depth. Edges are below it, and fall off
@@ -1321,7 +1323,7 @@ fn stroke_ended(piece: StrokePiece, ending: StrokeEnd, straight: f32, is_alone: 
 // Only parts of a stroke that are not next to each other can be drawn for the same pixel: where
 // it crosses itself, and where it turns so tightly that it meets itself again. Each of them
 // then covers its share of what the others left.
-fn stroke_edge_color(edge: StrokeVertex, is_alone: bool, simple: bool) -> vec4f {
+fn stroke_edge_color(edge: StrokeVertex, is_alone: bool, simple: bool, wide_solid: bool) -> vec4f {
     let stroke_id: u32 = points[edge.index].stroke;
     var input: StrokeInput = stroke_piece(edge.index, paints[stroke_id].miter_limit,
                                      !is_alone && !simple, simple);
@@ -1336,7 +1338,7 @@ fn stroke_edge_color(edge: StrokeVertex, is_alone: bool, simple: bool) -> vec4f 
     piece.local = local;
     piece.along = input.along;
     piece.across = vec2f(-input.along.y, input.along.x);
-    piece.radius = paints[stroke_id].radius;
+    piece.radius = select(paints[stroke_id].radius, edge.radius, wide_solid);
     let turns: vec4f = stroke_turns(input.bends);
     let cuts: vec2f = stroke_cuts(input, turns, local, piece.radius);
     let owned: StrokeOwned = stroke_owned(input, turns, local, cuts, piece.radius, is_alone, simple);
@@ -1368,7 +1370,7 @@ fn stroke_edge_color(edge: StrokeVertex, is_alone: bool, simple: bool) -> vec4f 
     // cap there.
     let is_reversed: vec2<bool> = vec2<bool>(!simple) & is_tight & !is_covered & abs(input.bends) > vec2f(0.5 * STROKE_BEND_BACK);
     let is_cap: vec2<bool> = (!is_joint | is_reversed) & is_round & to_ends < vec2f(STROKE_PIXEL_REACH) &
-                   vec2<bool>(piece.radius < STROKE_WIDEST_EXACT_CAP);
+                   vec2<bool>(!wide_solid && piece.radius < STROKE_WIDEST_EXACT_CAP);
     let is_wide: vec2<bool> = (is_near | is_cut_off) & !is_cap &
                     (cosines < vec2f(STROKE_SLIGHT_TURN) | (has_limit & tips > vec2f(0.05)));
     let is_slight: vec2<bool> = is_near & !is_wide & !is_cap;
@@ -1515,6 +1517,9 @@ fn stroke_edge_color(edge: StrokeVertex, is_alone: bool, simple: bool) -> vec4f 
     if (share <= 0.0) {
         return vec4f(0.0);
     }
+    if wide_solid {
+        return blend_color(edge.rgba, share);
+    }
     if simple {
         return blend_color(hsla_to_rgba(paints[stroke_id].color.solid), share);
     }
@@ -1551,12 +1556,29 @@ fn stroke_vertex(vertex: u32, instance: u32, middle: bool) -> StrokeVertex {
 // The marker is above any point index (eight vertices per point, i32 base).
 const STROKE_MIDDLE: u32 = 0x80000000u;
 
-@vertex
-fn vs_stroke_mark(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> StrokeVertex {
+fn stroke_mark(vertex: u32, instance: u32) -> StrokeVertex {
     let middle = instance < 2u;
     var out = stroke_vertex(vertex, instance & 1u, middle);
     if middle {
         out.index |= STROKE_MIDDLE;
+    }
+    return out;
+}
+
+@vertex
+fn vs_stroke_mark(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> StrokeVertex {
+    return stroke_mark(vertex, instance);
+}
+
+// The edge depth and color passes must use the same vertex entry point.
+// Only the wide solid edge shader consumes the extra outputs.
+@vertex
+fn vs_stroke_painted_mark(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> StrokeVertex {
+    var out = stroke_mark(vertex, instance);
+    if instance >= 2u {
+        let paint = points[out.index].stroke;
+        out.radius = paints[paint].radius;
+        out.rgba = hsla_to_rgba(paints[paint].color.solid);
     }
     return out;
 }
@@ -1602,20 +1624,26 @@ fn fs_stroke_middle(input: StrokeVertex) -> @location(0) vec4f {
 
 @fragment
 fn fs_stroke_edge(input: StrokeVertex) -> @location(0) vec4f {
-    return stroke_edge_color(input, false, false);
+    return stroke_edge_color(input, false, false, false);
 }
 
 @fragment
 fn fs_stroke_alone(input: StrokeVertex) -> @location(0) vec4f {
-    return stroke_edge_color(input, true, false);
+    return stroke_edge_color(input, true, false, false);
 }
 
 @fragment
 fn fs_stroke_narrow(input: StrokeVertex) -> @location(0) vec4f {
-    return stroke_edge_color(input, false, true);
+    return stroke_edge_color(input, false, true, false);
 }
 
 @fragment
 fn fs_stroke_simple_alone(input: StrokeVertex) -> @location(0) vec4f {
-    return stroke_edge_color(input, true, true);
+    return stroke_edge_color(input, true, true, false);
+}
+
+// StrokeGroup::wide_uncut excludes exact round caps (radius below 2.5).
+@fragment
+fn fs_stroke_painted_alone(input: StrokeVertex) -> @location(0) vec4f {
+    return stroke_edge_color(input, true, true, true);
 }

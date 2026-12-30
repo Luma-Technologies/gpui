@@ -1820,7 +1820,21 @@ fn strokes_are_drawn_the_same_among_many_quads() -> Result<()> {
                 } else {
                     round_stroke_path(10.)
                 };
-                scene.insert_primitive(stroke_through(path, &points, color)?);
+                if index == 7 {
+                    // The group immediately before the reset excludes the
+                    // opaque extension at y=7. The reset must still reach it.
+                    let mut path = path;
+                    path.move_to(point(px(points[0].0), px(points[0].1)));
+                    for &(x, y) in &points[1..] {
+                        path.line_to(point(px(x), px(y)));
+                    }
+                    let mask = ContentMask {
+                        bounds: Bounds::new(point(px(0.), px(25.)), Size::new(px(128.), px(103.))),
+                    };
+                    scene.insert_primitive(painted(path.build()?, 1., mask, color.into()));
+                } else {
+                    scene.insert_primitive(stroke_through(path, &points, color)?);
+                }
             }
             for index in 0..200 {
                 let x = 10. + (index % 50) as f32 * 2.;
@@ -1837,8 +1851,11 @@ fn strokes_are_drawn_the_same_among_many_quads() -> Result<()> {
                     &mut Vec::new(),
                     &mut Vec::new(),
                 );
-                assert!(groups.iter().any(|group| {
-                    (7..=8).contains(&group.strokes.start) && !group.resets.is_empty()
+                assert!(groups.windows(2).any(|pair| {
+                    pair[0].strokes.contains(&7)
+                        && pair[0].mask != pair[1].mask
+                        && pair[1].strokes.start == 8
+                        && !pair[1].resets.is_empty()
                 }));
             }
             images.push(renderer.render_scene_to_image(&scene, device_size(128, 128))?);

@@ -1949,18 +1949,15 @@ impl WgpuRendererCore {
                             .strokes
                             .as_ref()
                             .context("missing stroke data")?;
-                        while let Some((index, group)) =
-                            stroke_groups.next_if(|(_, group)| group.strokes.start < range.end)
-                        {
-                            strokes.draw(
-                                &mut pass,
-                                bindings,
-                                group,
-                                index,
-                                size,
-                                self.adapter_info.device_type,
-                            );
-                        }
+                        strokes.draw(
+                            &mut pass,
+                            bindings,
+                            std::iter::from_fn(|| {
+                                stroke_groups.next_if(|(_, group)| group.strokes.start < range.end)
+                            }),
+                            size,
+                            self.adapter_info.device_type,
+                        );
                     }
                     PrimitiveBatch::Paths(range) => {
                         let tiles_start = path_tile_cursor;

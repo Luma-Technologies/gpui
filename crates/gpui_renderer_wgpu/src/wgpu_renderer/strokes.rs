@@ -217,6 +217,7 @@ pub(super) struct Pipelines {
     translucent_middle: wgpu::RenderPipeline,
     narrow_edge: wgpu::RenderPipeline,
     simple_alone: wgpu::RenderPipeline,
+    wide_alone: Option<wgpu::RenderPipeline>,
     narrow: Indices,
     edge: wgpu::RenderPipeline,
     alone: wgpu::RenderPipeline,
@@ -353,23 +354,24 @@ impl Pipelines {
             blend: None,
             ..color.clone()
         };
+        // On integrated RADV, moving solid color conversion into the vertex
+        // stage pays off for wide strokes. Hairlines and mixed scenes on
+        // discrete RADV favor the smaller vertex output.
+        let adapter = device.adapter_info();
+        let prefetch =
+            adapter.device_type == wgpu::DeviceType::IntegratedGpu && adapter.driver == "radv";
+        let mark = if prefetch {
+            "vs_stroke_painted_mark"
+        } else {
+            "vs_stroke_mark"
+        };
         Self {
             reset: pipeline("vs_stroke_reset", "fs_stroke_depth", &depth, Step::Reset),
-            edge_depth: pipeline("vs_stroke_mark", "fs_stroke_depth", &depth, Step::Write),
-            marked_edge_depth: pipeline(
-                "vs_stroke_mark",
-                "fs_stroke_depth",
-                &depth,
-                Step::WriteMarked,
-            ),
-            marked_translucent_middle: pipeline(
-                "vs_stroke_mark",
-                "fs_stroke_mark",
-                color,
-                Step::WriteMarked,
-            ),
+            edge_depth: pipeline(mark, "fs_stroke_depth", &depth, Step::Write),
+            marked_edge_depth: pipeline(mark, "fs_stroke_depth", &depth, Step::WriteMarked),
+            marked_translucent_middle: pipeline(mark, "fs_stroke_mark", color, Step::WriteMarked),
             blended_middle: pipeline("vs_stroke_middle", "fs_stroke_middle", color, Step::Test),
-            translucent_middle: pipeline("vs_stroke_mark", "fs_stroke_mark", color, Step::Write),
+            translucent_middle: pipeline(mark, "fs_stroke_mark", color, Step::Write),
             opaque_middle: pipeline("vs_stroke_middle", "fs_stroke_middle", &opaque, Step::Write),
             marked_opaque_middle: pipeline(
                 "vs_stroke_middle",
@@ -378,18 +380,15 @@ impl Pipelines {
                 Step::WriteMarked,
             ),
             narrow_edge: pipeline("vs_stroke_edge", "fs_stroke_narrow", color, Step::Test),
-            simple_alone: pipeline(
-                "vs_stroke_mark",
-                "fs_stroke_simple_alone",
-                color,
-                Step::Edge,
-            ),
+            simple_alone: pipeline(mark, "fs_stroke_simple_alone", color, Step::Edge),
+            wide_alone: prefetch
+                .then(|| pipeline(mark, "fs_stroke_painted_alone", color, Step::Edge)),
             narrow: Indices::new(
                 device,
                 &[0, 1, 4, 4, 1, 5, 1, 3, 5, 5, 3, 7, 0, 3, 1, 4, 5, 7],
             ),
             edge: pipeline("vs_stroke_edge", "fs_stroke_edge", color, Step::Test),
-            alone: pipeline("vs_stroke_mark", "fs_stroke_alone", color, Step::Edge),
+            alone: pipeline(mark, "fs_stroke_alone", color, Step::Edge),
             front_to_back: Indices::build(device, &[1, 2, 5, 5, 2, 6], Order::FrontToBack),
             middles: Indices::new(device, &[1, 2, 5, 5, 2, 6]),
             sides: Indices::new(device, &[0, 1, 4, 4, 1, 5, 2, 3, 6, 6, 3, 7]),
@@ -404,13 +403,59 @@ impl Pipelines {
         }
     }
 
-    pub(super) fn draw(
+    pub(super) fn draw<'a>(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         bindings: &Bindings,
+        groups: impl Iterator<Item = (usize, &'a StrokeGroup)>,
+        size: Size<DevicePixels>,
+        device_type: wgpu::DeviceType,
+    ) {
+        // Consecutive groups share their buffers and often the same clip.
+        // A reset is the only draw within the batch that changes the bindings.
+        let full = [0, 0, size.width.0 as u32, size.height.0 as u32];
+        let mut clip = full;
+        let mut bound = false;
+        for (index, group) in groups {
+            // Reset before clipping. Earlier depths can extend beyond both
+            // the previous mask and this group's mask.
+            if !group.resets.is_empty() {
+                if clip != full {
+                    pass.set_scissor_rect(0, 0, full[2], full[3]);
+                    clip = full;
+                }
+                let resets = bindings.resets.as_ref().expect("nonempty reset range");
+                pass.set_stencil_reference(DEPTH_MARK);
+                pass.set_pipeline(&self.reset);
+                pass.set_bind_group(1, &resets.bind_group, &[]);
+                pass.draw(0..4, instance_range(group.resets.clone()));
+                bound = false;
+            }
+            let Some(rect) = group.scissor(size) else {
+                continue;
+            };
+            if clip != rect {
+                let [x, y, width, height] = rect;
+                pass.set_scissor_rect(x, y, width, height);
+                clip = rect;
+            }
+            if !bound {
+                pass.set_bind_group(1, &bindings.data, &[]);
+                bound = true;
+            }
+            self.draw_group(pass, group, index, bindings.resets.is_some(), device_type);
+        }
+        if clip != full {
+            pass.set_scissor_rect(0, 0, full[2], full[3]);
+        }
+    }
+
+    fn draw_group(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
         group: &StrokeGroup,
         index: usize,
-        size: Size<DevicePixels>,
+        resets: bool,
         device_type: wgpu::DeviceType,
     ) {
         // Stencil starts at zero. Give each group its own nonzero value
@@ -419,24 +464,10 @@ impl Pipelines {
         // After that, overwrite old marks in the edge depth pass before
         // reusing EDGE_MARK. If the scene has any depth resets, mark every
         // depth from the start, including interiors drawn before a reset.
-        let resets = bindings.resets.is_some();
         let unique = !resets && index < u8::MAX as usize;
         if !unique {
             pass.set_stencil_reference(DEPTH_MARK);
         }
-        // Reset before clipping. The depths belong to earlier groups and their
-        // masks can extend beyond this group's mask.
-        if !group.resets.is_empty() {
-            let resets = bindings.resets.as_ref().expect("nonempty reset range");
-            pass.set_pipeline(&self.reset);
-            pass.set_bind_group(1, &resets.bind_group, &[]);
-            pass.draw(0..4, instance_range(group.resets.clone()));
-        }
-        let Some([x, y, width, height]) = group.scissor(size) else {
-            return;
-        };
-        pass.set_scissor_rect(x, y, width, height);
-        pass.set_bind_group(1, &bindings.data, &[]);
         let has_middle = !group.middles.is_empty() || !group.middle_joints.is_empty();
         // Keeping the interior pipeline bound saves a state change at the
         // expense of blending transparent black. On discrete RADV this helps
@@ -480,10 +511,12 @@ impl Pipelines {
                 }
             }
             StrokeGroupKind::Translucent => {
-                let color = if group.simple_edges {
-                    &self.simple_alone
-                } else {
+                let color = if !group.simple_edges {
                     &self.alone
+                } else if group.wide_uncut {
+                    self.wide_alone.as_ref().unwrap_or(&self.simple_alone)
+                } else {
+                    &self.simple_alone
                 };
                 if separate_depth {
                     pass.set_pipeline(if unique {
@@ -502,7 +535,6 @@ impl Pipelines {
                 self.fan_edges.draw(pass, &group.joints, 3);
             }
         }
-        pass.set_scissor_rect(0, 0, size.width.0 as u32, size.height.0 as u32);
     }
 }
 
