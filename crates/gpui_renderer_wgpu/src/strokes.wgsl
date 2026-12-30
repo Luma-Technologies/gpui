@@ -61,8 +61,6 @@ fn stroke_point_kind(kind: u32, is_flat: bool) -> u32 {
         select(0u, STROKE_POINT_ROUNDED, (kind & STROKE_END_KIND_MASK) == STROKE_END_JOIN_ROUND);
     return kind | STROKE_POINT_SHARED | STROKE_POINT_TIGHT | rounded;
 }
-// `StrokePaint::FLAT`.
-const STROKE_FLAT: u32 = 16u;
 // How far the triangles of a segment reach into what is drawn next to it, so that no pixel
 // between them is left out.
 const STROKE_SEAM: f32 = 1.0 / 256.0;
@@ -129,11 +127,11 @@ fn stroke_nothing() -> StrokeVertex {
 // The depth of a vertex of a stroke. Middles are at one depth. Edges are below it, and fall off
 // from where the stroke covers pixels entirely, which is level one, to their outsides. The depth
 // buffer then leaves the piece in each pixel that covers the most of it.
-fn stroke_depth(stroke_id: u32, is_middle: bool, level: f32) -> f32 {
+fn stroke_depth(stroke_id: u32, is_middle: bool, is_flat: bool, level: f32) -> f32 {
     if (is_middle) {
         return paints[stroke_id].depth;
     }
-    let fall: f32 = select(f32(2u * (STROKE_LEVELS - 1u)) * STROKE_DEPTH_STEP, 0.0, (paints[stroke_id].shape & STROKE_FLAT) != 0u);
+    let fall: f32 = select(f32(2u * (STROKE_LEVELS - 1u)) * STROKE_DEPTH_STEP, 0.0, is_flat);
     return paints[stroke_id].edge_depth - (1.0 - level) * fall;
 }
 
@@ -394,7 +392,7 @@ fn stroke_exposed(tight: bool, far_kind: u32, other_length: f32, radius: f32) ->
 // to the tip of. `mesh.rs` has them overlap at wider ones: see `WIDEST_ROUND_SHARED_TURN`.
 const STROKE_WIDEST_POINTED_CLIP: f32 = -0.98;
 
-fn stroke_segment(vertex_id: u32, is_middle: bool) -> StrokeVertex {
+fn stroke_segment(vertex_id: u32, is_middle: bool, is_flat: bool) -> StrokeVertex {
     let point_id: u32 = vertex_id >> 3u;
     let is_end: bool = (vertex_id & 4u) != 0u;
     let column: u32 = vertex_id & 3u;
@@ -403,7 +401,6 @@ fn stroke_segment(vertex_id: u32, is_middle: bool) -> StrokeVertex {
         return stroke_nothing();
     }
     let stroke_id: u32 = points[point_id].stroke;
-    let is_flat: bool = (paints[stroke_id].shape & STROKE_FLAT) != 0u;
     start_kind = stroke_point_kind(start_kind, is_flat);
     let end_kind: u32 = stroke_point_kind(points[point_id + 1u].kind, is_flat);
     let ends: vec2u = vec2u(start_kind, end_kind) & vec2u(STROKE_END_KIND_MASK);
@@ -526,7 +523,7 @@ fn stroke_segment(vertex_id: u32, is_middle: bool) -> StrokeVertex {
     output.position = to_device_position_impl(position);
     // A stroke that is narrower than a pixel covers none entirely.
     let level: f32 = select(min(radius / STROKE_PIXEL_REACH, 1.0), -1.0 / 16.0, is_outer);
-    output.position.z = stroke_depth(stroke_id, is_middle, level);
+    output.position.z = stroke_depth(stroke_id, is_middle, is_flat, level);
     return output;
 }
 
@@ -696,13 +693,6 @@ fn stroke_fan(vertex_id: u32, fan: u32, is_middle: bool) -> StrokeVertex {
         }
         // The line ends here if no segment starts here.
         let is_last: bool = (kind & STROKE_POINT_SKIPPED) != 0u;
-        if (part == 3u) {
-            // The extra strip across the adjacent segment's exposed end, using its own
-            // vertices so the edges meet exactly. Fan indices are 1,2,4 and 1,4,3.
-            let other: u32 = select(point_id + 1u, before_id - 1u, is_last);
-            let column: u32 = vec4u(1u, 2u, 0u, 3u)[vertex_id - 1u];
-            return stroke_segment(8u * other + (select(0u, 4u, is_last)) + column, false);
-        }
         segment_id = select(point_id, before_id, is_last);
         let away: vec2f = select(-after, before, is_last);
         let normal: vec2f = select(vec2f(-after.y, after.x), vec2f(-before.y, before.x), is_last);
@@ -727,7 +717,7 @@ fn stroke_fan(vertex_id: u32, fan: u32, is_middle: bool) -> StrokeVertex {
     output.position = to_device_position_impl(position);
     // A stroke that is narrower than a pixel covers none entirely.
     let level: f32 = select(-1.0 / 16.0, min(radius / STROKE_PIXEL_REACH, 1.0), is_inner);
-    output.position.z = stroke_depth(stroke_id, is_middle, level);
+    output.position.z = stroke_depth(stroke_id, is_middle, false, level);
     return output;
 }
 
@@ -1535,10 +1525,25 @@ fn stroke_edge_color(edge: StrokeVertex, is_alone: bool, simple: bool) -> vec4f 
 // Both edge passes compute the same invariant position through stroke_vertex.
 // The first instance selects the array indexed by the high bits of the vertex.
 fn stroke_vertex(vertex: u32, instance: u32, middle: bool) -> StrokeVertex {
-    if instance == 0u {
-        return stroke_segment(vertex, middle);
+    var segment = vertex;
+    if instance != 0u {
+        let fan = joints[vertex >> 3u];
+        let point_id = fan & 0xffffffu;
+        let kind = points[point_id].kind;
+        let ending = kind & STROKE_END_KIND_MASK;
+        let part = (fan >> 24u) & 15u;
+        if middle || part != 3u || (ending != STROKE_END_BUTT && ending != STROKE_END_SQUARE) {
+            return stroke_fan(vertex & 7u, fan, middle);
+        }
+        // Extra strip across the adjacent segment's exposed end. Reuse
+        // its vertices so the edges meet exactly, without inlining the
+        // whole segment shader a second time in the fan shader.
+        let is_last = (kind & STROKE_POINT_SKIPPED) != 0u;
+        let other = select(point_id + 1u, point_id - 2u, is_last);
+        let column = vec4u(1u, 2u, 0u, 3u)[(vertex & 7u) - 1u];
+        segment = 8u * other + select(0u, 4u, is_last) + column;
     }
-    return stroke_fan(vertex & 7u, joints[vertex >> 3u], middle);
+    return stroke_segment(segment, middle, false);
 }
 
 // The first two instances paint interiors. Instances 2 and 3 draw edges:
@@ -1566,14 +1571,16 @@ fn fs_stroke_mark(input: StrokeVertex) -> @location(0) vec4f {
     return blend_color(stroke_color(input.index & ~STROKE_MIDDLE, input.position.xy), 1.0);
 }
 
+// Opaque and blended strokes use flat depth and have no fans. Keep the
+// fan geometry out of these pipelines, including the hairline variant.
 @vertex
-fn vs_stroke_middle(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> StrokeVertex {
-    return stroke_vertex(vertex, instance, true);
+fn vs_stroke_middle(@builtin(vertex_index) vertex: u32) -> StrokeVertex {
+    return stroke_segment(vertex, true, true);
 }
 
 @vertex
-fn vs_stroke_edge(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> StrokeVertex {
-    return stroke_vertex(vertex, instance, false);
+fn vs_stroke_edge(@builtin(vertex_index) vertex: u32) -> StrokeVertex {
+    return stroke_segment(vertex, false, true);
 }
 
 @vertex

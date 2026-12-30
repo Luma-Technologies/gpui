@@ -400,7 +400,7 @@ impl Pipelines {
         }
         match group.kind {
             StrokeGroupKind::Opaque | StrokeGroupKind::Blended => {
-                debug_assert!(group.joints.is_empty());
+                debug_assert!(group.joints.is_empty() && group.middle_joints.is_empty());
                 if group.simple_edges {
                     // Both inner vertices coincide at each end of a simple
                     // hairline. Drop the two degenerate triangles.
