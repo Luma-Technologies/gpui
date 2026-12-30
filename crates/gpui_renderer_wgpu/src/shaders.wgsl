@@ -903,15 +903,6 @@ fn row_middles(row_group: u32, row_slope: f32) -> vec4<f32> {
     return (vec4<f32>(0.5, 1.5, 2.5, 3.5) + 4.0 * f32(row_group)) * row_slope - 0.5;
 }
 
-// WebGL 2 doesn't have `countOneBits`.
-fn count_bits(covered: vec4<u32>) -> vec4<u32> {
-    var counts = covered - ((covered >> vec4<u32>(1u)) & vec4<u32>(0x55555555u));
-    counts = (counts & vec4<u32>(0x33333333u))
-        + ((counts >> vec4<u32>(2u)) & vec4<u32>(0x33333333u));
-    counts = (counts + (counts >> vec4<u32>(4u))) & vec4<u32>(0x0f0f0f0fu);
-    return (counts * vec4<u32>(0x01010101u)) >> vec4<u32>(24u);
-}
-
 // How many positions two groups of rows have marked.
 fn count_positions(first: vec4<u32>, second: vec4<u32>) -> f32 {
     let counts = count_bits(first) + count_bits(second);
@@ -1115,25 +1106,21 @@ struct HairlineRows {
     missing: f32,
 }
 
-fn add_hairline(
+fn add_hairline_span(
     hairlines: ptr<function, HairlineRows>,
-    segment: ThinSegment,
-    radius: f32,
-    row_shift: f32,
+    row_group: u32,
+    rows: vec4<f32>,
+    spans: RowSpans,
 ) {
-    for (var row_group = 0u; row_group < 2u; row_group++) {
-        let rows = row_middles(row_group, HAIRLINE_ROW_SLOPE) + row_shift;
-        let spans = rows_near(segment, radius, rows, HAIRLINE_ROW_SLOPE);
-        let all = vec4<f32>(31.0);
-        let entry = clamp((spans.entry + 0.5) * 31.0 + rows + 0.5, vec4<f32>(0.0), all);
-        let exit = max(clamp((spans.exit + 0.5) * 31.0 + rows + 0.5, vec4<f32>(0.0), all), entry);
-        let first = floor(entry);
-        let last = floor(exit);
-        (*hairlines).covered[row_group] |=
-            (vec4<u32>(1u) << vec4<u32>(last)) - (vec4<u32>(1u) << vec4<u32>(first));
-        (*hairlines).count += dot(last - first, vec4<f32>(1.0));
-        (*hairlines).missing += dot((exit - last) - (entry - first), vec4<f32>(1.0));
-    }
+    let all = vec4<f32>(31.0);
+    let entry = clamp((spans.entry + 0.5) * 31.0 + rows + 0.5, vec4<f32>(0.0), all);
+    let exit = max(clamp((spans.exit + 0.5) * 31.0 + rows + 0.5, vec4<f32>(0.0), all), entry);
+    let first = floor(entry);
+    let last = floor(exit);
+    (*hairlines).covered[row_group] |=
+        (vec4<u32>(1u) << vec4<u32>(last)) - (vec4<u32>(1u) << vec4<u32>(first));
+    (*hairlines).count += dot(last - first, vec4<f32>(1.0));
+    (*hairlines).missing += dot((exit - last) - (entry - first), vec4<f32>(1.0));
 }
 
 // Only what no other line covers makes a difference. If at most two lines cover a position, this
@@ -1362,15 +1349,24 @@ fn hairline_coverage(
         if (is_flat) {
             thin = transposed(thin);
         }
-        if (abs(thin.direction.y) < 0.7 * abs(thin.direction.x)) {
-            has_parallel = true;
-            for (var row_group = 0u; row_group < 2u; row_group++) {
-                let rows = row_middles(row_group, HAIRLINE_ROW_SLOPE) + row_shift;
-                parallel[row_group] |= positions_near(thin, radius, rows, HAIRLINE_ROW_SLOPE);
+        // Share the segment intersection code between rows and columns.
+        // Only nearly parallel lines need a second pass, along columns.
+        let along_rows = abs(thin.direction.y) < 0.7 * abs(thin.direction.x);
+        has_parallel = has_parallel || along_rows;
+        for (var axis = 0u; axis < select(1u, 2u, along_rows); axis++) {
+            for (var group = 0u; group < 2u; group++) {
+                let rows = row_middles(group, HAIRLINE_ROW_SLOPE) + row_shift;
+                let spans = rows_near(thin, radius, rows, HAIRLINE_ROW_SLOPE);
+                if (!along_rows) {
+                    add_hairline_span(&on_rows, group, rows, spans);
+                } else if (axis == 0u) {
+                    parallel[group] |= positions_before(rows, spans.exit)
+                        & ~positions_before(rows, spans.entry);
+                } else {
+                    add_hairline_span(&on_columns, group, rows, spans);
+                }
             }
-            add_hairline(&on_columns, transposed(thin), radius, row_shift);
-        } else {
-            add_hairline(&on_rows, thin, radius, row_shift);
+            thin = transposed(thin);
         }
     }
     var coverage = hairline_share(on_rows);

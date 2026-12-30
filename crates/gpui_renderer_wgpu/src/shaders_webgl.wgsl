@@ -293,3 +293,12 @@ fn load_composite(instance_id: u32) -> Composite {
         read_word(&cursor),
     );
 }
+
+// WebGL 2 doesn't have `countOneBits`.
+fn count_bits(covered: vec4<u32>) -> vec4<u32> {
+    var counts = covered - ((covered >> vec4<u32>(1u)) & vec4<u32>(0x55555555u));
+    counts = (counts & vec4<u32>(0x33333333u))
+        + ((counts >> vec4<u32>(2u)) & vec4<u32>(0x33333333u));
+    counts = (counts + (counts >> vec4<u32>(4u))) & vec4<u32>(0x0f0f0f0fu);
+    return (counts * vec4<u32>(0x01010101u)) >> vec4<u32>(24u);
+}

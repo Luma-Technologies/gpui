@@ -51,3 +51,7 @@ fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
 fn load_composite(instance_id: u32) -> Composite {
     return b_composites[instance_id];
 }
+
+fn count_bits(covered: vec4<u32>) -> vec4<u32> {
+    return countOneBits(covered);
+}
