@@ -1927,8 +1927,6 @@ fn strokes_start_over_after_one_that_is_out_of_sight() -> Result<()> {
     })
 }
 
-/// A square cap on a separate stroke makes the whole group use the
-/// general shader. It must leave every pixel of the first stroke alone.
 #[test]
 fn a_clipped_stroke_does_not_clip_the_next_batch() -> Result<()> {
     for_each_stroke_route(|| {
@@ -1954,6 +1952,8 @@ fn a_clipped_stroke_does_not_clip_the_next_batch() -> Result<()> {
     })
 }
 
+/// A square cap on a separate stroke makes the whole group use the
+/// general shader. It must leave every pixel of the first stroke alone.
 #[test]
 fn simple_stroke_edges_match_general_coverage() -> Result<()> {
     for_each_stroke_route(|| {
