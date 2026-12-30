@@ -1,1 +1,1 @@
-gpui_renderer_wgpu: Linux headless renderers can now skip loading EGL when Vulkan provides the preferred GPU. Windows and headless renderers can also skip EGL when Vulkan supplies the GPU requested by `GPUI_DEVICE_ID`.
+gpui_renderer_wgpu: Linux headless renderers can now skip loading EGL when Vulkan provides the preferred GPU. On Linux, application windows and headless renderers can also skip EGL when Vulkan supplies the GPU requested by `GPUI_DEVICE_ID`.
