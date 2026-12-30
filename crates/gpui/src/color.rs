@@ -844,11 +844,38 @@ impl Default for Background {
     }
 }
 
+/// Packs both lengths of a slash pattern into the one number the shaders decode.
+fn encode_pattern_slash(width: f32, interval: f32) -> f32 {
+    // Longer lengths, such as from drawing at a large scale, would spill into each other. Shrink
+    // both, so that the pattern stops growing but keeps its look. The limit is below what 16 bits
+    // can hold because converting to `f32` rounds the sum to a multiple of up to 256.
+    const LIMIT: f32 = (0xFFFF - 512) as f32;
+    let scale = 255.0 * (LIMIT / (width.max(interval) * 255.0)).min(1.0);
+    let encode = |length: f32| (length * scale) as u32;
+    let width = encode(width) * 0xFFFF;
+    let encoded = (width + encode(interval)) as f32;
+    // Rounding down can also take a small interval below zero, which would wrap around.
+    if (encoded as u32) < width {
+        encoded.next_up()
+    } else {
+        encoded
+    }
+}
+
+/// The inverse of [`encode_pattern_slash`].
+fn decode_pattern_slash(encoded: f32) -> (f32, f32) {
+    let encoded = encoded as u32;
+    (
+        (encoded / 0xFFFF) as f32 / 255.0,
+        (encoded % 0xFFFF) as f32 / 255.0,
+    )
+}
+
 /// Creates a hash pattern background
+///
+/// Lengths of more than about 250 device pixels can't be drawn. Both lengths are shrunk to fit.
 pub fn pattern_slash(color: impl Into<Hsla>, width: f32, interval: f32) -> Background {
-    let width_scaled = (width * 255.0) as u32;
-    let interval_scaled = (interval * 255.0) as u32;
-    let height = ((width_scaled * 0xFFFF) + interval_scaled) as f32;
+    let height = encode_pattern_slash(width, interval);
 
     Background {
         tag: BackgroundTag::PatternSlash,
@@ -970,6 +997,27 @@ impl Background {
         background
     }
 
+    /// Scales the stripes or cells of a pattern. Other backgrounds are relative to what they fill.
+    pub(crate) fn scale_pattern(self, scale: f32) -> Self {
+        match self.tag {
+            BackgroundTag::Solid | BackgroundTag::LinearGradient => self,
+            BackgroundTag::PatternSlash => {
+                let (width, interval) = decode_pattern_slash(self.gradient_angle_or_pattern_height);
+                Self {
+                    gradient_angle_or_pattern_height: encode_pattern_slash(
+                        width * scale,
+                        interval * scale,
+                    ),
+                    ..self
+                }
+            }
+            BackgroundTag::Checkerboard => Self {
+                gradient_angle_or_pattern_height: self.gradient_angle_or_pattern_height * scale,
+                ..self
+            },
+        }
+    }
+
     /// Returns whether the background color is transparent.
     pub fn is_transparent(&self) -> bool {
         match self.tag {
@@ -1006,6 +1054,47 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn patterns_scale_their_lengths() {
+        let color = rgba(0x00ff00ff);
+        assert_eq!(
+            pattern_slash(color, 1., 4.).scale_pattern(3.),
+            pattern_slash(color, 3., 12.)
+        );
+        assert_eq!(
+            checkerboard(color, 5.).scale_pattern(3.),
+            checkerboard(color, 15.)
+        );
+        let solid = Background::from(color);
+        assert_eq!(solid.scale_pattern(3.), solid);
+
+        // A pattern too large to encode keeps its proportions, as the shaders decode it. Packing
+        // two lengths into one `f32` rounds the interval of large patterns by up to half a pixel,
+        // and this packs twice.
+        for (width, interval) in [
+            (4., 80.),
+            (80., 4.),
+            (50., 50.),
+            (1., 63.9),
+            (40., 0.1),
+            (80., 0.),
+        ] {
+            for scale in [1., 1.01, 3., 3.18, 3.2, 4., 60., 1e4] {
+                let pattern = pattern_slash(color, width, interval).scale_pattern(scale);
+                let encoded = pattern.gradient_angle_or_pattern_height;
+                let drawn = [encoded / 65535. / 255., encoded % 65535. / 255.];
+                let shrink = (254.9 / (width.max(interval) * scale)).min(1.);
+                for (drawn, length) in drawn.into_iter().zip([width, interval]) {
+                    let expected = length * scale * shrink;
+                    assert!(
+                        (drawn - expected).abs() < 1.5,
+                        "{width} / {interval} at {scale}: {drawn} should be {expected}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_deserialize_three_value_hex_to_rgba() {

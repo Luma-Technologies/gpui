@@ -42,6 +42,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "dispatch2",
     "objc2-core-foundation",
     "MTLAllocation",
+    "MTLArgument",
     "MTLBlitCommandEncoder",
     "MTLBuffer",
     "MTLCommandBuffer",

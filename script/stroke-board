@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Build and compare two GPUI revisions. Run each phase on its own, in order."""
+import argparse
+import csv
+import hashlib
+import itertools
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = "cdd4e3f8a47e338e8a0f0142f8072668e9612cc6"
+OUT = ROOT / "target/strokes"
+GRID = list(itertools.product(("default", "round"), ("line", "curve"), (255, 191),
+                              ((0.25, 2), (1.25, 2), (1.25, 12))))
+WIDE = [c for c in GRID if c[2:] == (191, (1.25, 12))]
+FIELDS = ("arm,run,style,shape,alpha,zoom,width,scene,frame,construction,build,wall,"
+          "thread,gpu,sync,vertices,fragments,meshes,total,interval")
+BUDGET = 16_667_000
+
+
+def baseline(path, revision=BASE):
+    """Use the same fixture and profiler accessors with main's tile-only API."""
+    archive = subprocess.check_output(["git", "archive", revision], cwd=ROOT)
+    subprocess.run(["tar", "-xf", "-"], cwd=path, input=archive, check=True)
+    platform = Path("crates/gpui_platform")
+    fixture = platform / "benches/stroke_board/linux.rs"
+    for name in (platform / "benches/stroke_board.rs", fixture):
+        (path / name).parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(ROOT / name, path / name)
+    # Keep main's renderer features and dependency graph. The fixture only
+    # needs a bench target and the existing workspace libc for thread time.
+    manifest = path / platform / "Cargo.toml"
+    with manifest.open("a") as output:
+        output.write("""
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+
+[[bench]]
+name = "stroke_board"
+harness = false
+required-features = ["bench-support"]
+""")
+    lock = path / "Cargo.lock"
+    before, package = lock.read_text().split('name = "gpui_platform"\n')
+    package, after = package.split('[[package]]', 1)
+    assert package.count(' "libtest-mimic",') == 1
+    package = package.replace(' "libtest-mimic",', ' "libc",\n "libtest-mimic",')
+    lock.write_text(before + 'name = "gpui_platform"\n' + package + '[[package]]' + after)
+    code = (path / fixture).read_text()
+    for old, new in (("renderer.draws_stroke_segments()", "false"),
+                     ("PaintedPath::with_stroke_segments", "PaintedPath::new"),
+                     ("scene.strokes.len()", "0usize")):
+        assert code.count(old) == 1
+        code = code.replace(old, new)
+    (path / fixture).write_text(code)
+    renderer = Path("crates/gpui_renderer_wgpu/src/wgpu_renderer.rs")
+    marker = "impl WgpuHeadlessRenderer {"
+    methods = (ROOT / renderer).read_text().split(marker)[1].split("    pub fn new()")[0]
+    code = (path / renderer).read_text()
+    assert code.count(marker) == 1
+    # Extract the timestamp readback, including end-to-end GPU intervals.
+    start = "    fn take_stats(&mut self,"
+    end = "        if let Some(pass_statistics) = &mut self.pass_statistics {"
+    current = (ROOT / renderer).read_text()
+
+    def readback(source):
+        first = source.index(start)
+        return source[first:source.index(end, first)]
+
+    code = code.replace(readback(code), readback(current))
+    (path / renderer).write_text(code.replace(marker, marker + methods))
+
+
+def build(arm, path, output=OUT, *, require_rebuild=False):
+    target = OUT / "base-target" if arm == "base" else ROOT / "target"
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+    flags = ["--locked", "-p", "gpui_platform", "--features", "bench-support"]
+    tree = subprocess.check_output(["cargo", "tree", *flags, "-e", "normal,build,dev,features"],
+                                   cwd=path, env=env, text=True)
+    (output / f"{arm}.tree").write_text(tree)
+    if 'feature "test-support"' in tree:
+        raise RuntimeError("test-support in benchmark graph")
+    messages = subprocess.check_output(
+        ["cargo", "build", "--release", *flags, "--bench", "stroke_board",
+         "--message-format=json-render-diagnostics"], cwd=path, env=env, text=True)
+    artifacts = [json.loads(line) for line in messages.splitlines()]
+    if require_rebuild:
+        stale = {a["target"]["name"] for a in artifacts
+                 if a.get("fresh") and Path(a["manifest_path"]).is_relative_to(path)}
+        if stale:
+            raise RuntimeError(f"workspace artifacts reused in {arm}: {sorted(stale)}")
+    binary, = (a["executable"] for a in artifacts
+               if a.get("executable") and a["target"]["name"] == "stroke_board")
+    shutil.copy(binary, output / f"{arm}.bin")
+
+
+def runs(phase):
+    match phase:
+        case "smoke":
+            return WIDE[-1:], 1, 1
+        case "quick":
+            return GRID, 1, 4
+        case "grid":
+            return GRID, 2, 40
+        case "cold":
+            # 40 processes per case and arm. Retain both transition frames too.
+            return WIDE, 40, 3
+        case "mixed" | "pipeline" | "mixed-pipeline":
+            return WIDE, 2, 40
+        case "quads":
+            return WIDE[:1], 8, 40
+        case "timestamps":
+            mid = [(*c[:3], (1.0, 2)) for c in GRID if c[3][0] == 0.25]
+            return GRID + mid, 2, 6
+        case "uncached":
+            return WIDE, 2, 3
+        case "tiles":
+            return GRID, 2, 4
+    raise ValueError(phase)
+
+
+def binary_hashes():
+    return {arm: hashlib.sha256((OUT / f"{arm}.bin").read_bytes()).hexdigest()
+            for arm in ("base", "candidate")}
+
+
+def record_build():
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT)
+
+    metadata = dict(base=BASE, candidate=git("rev-parse", "HEAD").decode().strip(),
+                    diff=hashlib.sha256(git("diff", "--binary", "HEAD")).hexdigest(),
+                    binaries=binary_hashes(),
+                    rustc=subprocess.check_output(["rustc", "-Vv"], cwd=ROOT, text=True))
+    (OUT / "build.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    print(metadata)
+
+
+def measure(phase):
+    manifest = (OUT / "build.json").read_text()
+    if json.loads(manifest)["binaries"] != binary_hashes():
+        raise ValueError("binaries changed since build")
+    (OUT / f"{phase}.json").write_text(manifest)
+    cases, repeats, frames = runs(phase)
+    scene = "mixed" if phase == "mixed-pipeline" else phase
+    if scene not in ("mixed", "quads"):
+        scene = "grid"
+    arms = ("base", "candidate", "tiles") if phase == "tiles" else ("base", "candidate")
+    adapter = None
+    with (OUT / f"{phase}.csv").open("w") as log:
+        print(FIELDS, file=log)
+        for run in range(repeats):
+            for index, (style, shape, alpha, (zoom, width)) in enumerate(cases):
+                config = f"{style},{shape},{alpha},{zoom},{width},{scene}"
+                for arm in arms[::1 if (run + index) % 2 == 0 else -1]:
+                    env = {k: v for k, v in os.environ.items() if not k.startswith("BOARD_")}
+                    env["STROKE_BOARD"] = f"{config},{frames}"
+                    if arm != "candidate":
+                        env["BOARD_TILES"] = "1"
+                    if phase == "uncached":
+                        env["MESA_SHADER_CACHE_DISABLE"] = "true"
+                    if phase in ("pipeline", "mixed-pipeline"):
+                        env["BOARD_PIPELINED"] = "1"
+                    if phase == "timestamps":
+                        env["BOARD_TIMESTAMPS_ONLY"] = "1"
+                    binary = OUT / ("base.bin" if arm == "base" else "candidate.bin")
+                    result = subprocess.run([binary], env=env, capture_output=True, text=True,
+                                            timeout=120)
+                    if result.returncode:
+                        raise RuntimeError(f"{arm} {config} {result.stderr}")
+                    device, = (s for s in result.stderr.splitlines() if s.startswith("AdapterInfo"))
+                    if adapter is None:
+                        adapter = device
+                        (OUT / f"{phase}.adapter").write_text(device + "\n")
+                    if device != adapter:
+                        raise RuntimeError("adapter changed during measurement")
+                    rows = result.stdout.splitlines()
+                    assert len(rows) == frames
+                    for f, row in enumerate(rows):
+                        assert int(row.split(",")[0]) == f
+                        print(f"{arm},{run},{config},{row}", file=log)
+                    log.flush()
+                print(phase, run, config, flush=True)
+
+
+def summarize(phase):
+    with (OUT / f"{phase}.csv").open() as log:
+        rows = list(csv.DictReader(log))
+    cases, repeats, frames = runs(phase)
+    medians = {}
+    with (OUT / f"{phase}-summary.csv").open("w") as summary:
+        print("arm,case,phase,metric,n,median_ms,p95_ms,max_ms,misses", file=summary)
+        for arm in (["base", "candidate", "tiles"] if phase == "tiles" else ["base", "candidate"]):
+            data = [row for row in rows if row["arm"] == arm]
+            assert len(data) == len(cases) * repeats * frames
+            groups = {"all": data}
+            for row in data:
+                row["startup"] = int(row["construction"]) + int(row["wall"])
+                row["period"] = int(row["total"]) / frames
+                key = "-".join(row[k] for k in ("style", "shape", "alpha", "zoom", "width"))
+                groups.setdefault(key, []).append(row)
+            for key, group in groups.items():
+                for label, bounds in (("all", range(frames)), ("first", [0]),
+                                      ("transition", [1, 2]), ("warm", range(3, frames))):
+                    metrics = ["build", "wall", "thread", "gpu", "sync", "interval"]
+                    if label == "first":
+                        metrics.extend(["construction", "startup"])
+                    if label == "all":
+                        metrics.append("period")
+                    for metric in metrics:
+                        indices = [0] if metric == "period" else bounds
+                        values = sorted(float(r[metric]) for r in group
+                                        if int(r["frame"]) in indices and r[metric])
+                        if not values:
+                            continue
+                        n = len(values)
+                        med = statistics.median(values) / 1e6
+                        p95 = values[math.ceil(0.95 * n) - 1] / 1e6
+                        peak = values[-1] / 1e6
+                        misses = ""
+                        if metric not in ("construction", "startup", "period"):
+                            misses = sum(v > BUDGET for v in values)
+                        medians.setdefault((key, label, metric), {})[arm] = med
+                        print(arm, key, label, metric, n, med, p95, peak, misses,
+                              file=summary, sep=",")
+
+
+    with (OUT / f"{phase}-ratios.csv").open("w") as ratios:
+        print("case,phase,metric,candidate_over_base", file=ratios)
+        for (key, label, metric), arms in medians.items():
+            if arms["base"]:
+                print(key, label, metric, arms["candidate"] / arms["base"], sep=",", file=ratios)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=["build", "smoke", "quick", "grid", "cold", "mixed",
+                                          "pipeline", "mixed-pipeline", "timestamps", "tiles",
+                                          "quads", "uncached"])
+    parser.add_argument("--summary-only", action="store_true")
+    args = parser.parse_args()
+    OUT.mkdir(exist_ok=True, parents=True)
+    if args.phase == "build":
+        with tempfile.TemporaryDirectory(dir=OUT) as directory:
+            baseline(Path(directory))
+            build("base", Path(directory))
+        build("candidate", ROOT)
+        record_build()
+    else:
+        if not args.summary_only:
+            measure(args.phase)
+        summarize(args.phase)

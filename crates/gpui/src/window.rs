@@ -1,5 +1,6 @@
 pub(crate) mod a11y;
 mod dispatch;
+mod element_space;
 mod focus;
 mod frame_records;
 mod image_atlas;
@@ -8,8 +9,13 @@ mod prompts;
 mod replay;
 mod style;
 mod tab_stop;
+mod text_atlas;
 
 pub use a11y::A11ySubtreeBuilder;
+use element_space::RasterLimits;
+pub(crate) use element_space::{
+    ElementInputHandler, ElementSpace, ElementSpaceEvent, OuterSpace, ScaleQuality,
+};
 pub(crate) use focus::FocusGeneration;
 pub use focus::{FocusOutEvent, Focusable};
 pub use native_view::NativeView;
@@ -29,21 +35,22 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
     Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
-    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
-    BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode, CursorStyle, Decorations,
-    DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent, FocusHandle,
-    FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler,
-    InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
-    ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
-    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BlendMode, BorderStyle,
+    Bounds, BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode, CursorStyle,
+    Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent,
+    FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla,
+    InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
+    Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
+    RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId,
+    StrikethroughStyle, Style, SubpixelSprite, Subscription, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -51,7 +58,7 @@ use crate::{
     point,
     prelude::*,
     px, rems,
-    scene::SpriteAnimation,
+    scene::{CompositeStyle, SpriteAnimation},
     size,
     svg_renderer::SvgContent,
     text_system::LineLayoutIndex,
@@ -104,13 +111,14 @@ use frame_records::{
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 use native_view::NativeViewState;
 use tab_stop::TabStopMap;
+use text_atlas::{MAX_UNUSED_TEXT_ATLAS_BYTES, WindowTextAtlasCache};
 
 use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
 use crate::util::{
-    ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
-    round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
+    round_half_toward_zero, round_half_toward_zero_f64, round_stroke_to_device_pixel,
+    round_to_device_pixel,
 };
 
 /// Default window size used when no explicit size is provided.
@@ -525,9 +533,10 @@ pub(crate) enum AnyMouseListener {
 /// Keep the hitbox in the callback's allocation. It becomes available at paint,
 /// when the listener moves from the element into the rendered frame.
 pub(crate) struct ElementMouseListener<
-    F: ?Sized = dyn Fn(&dyn Any, DispatchPhase, &Hitbox, &mut Window, &mut App),
+    F: ?Sized = dyn Fn(&dyn Any, DispatchPhase, &Hitbox, ElementSpace, &mut Window, &mut App),
 > {
-    hitbox: Option<Hitbox>,
+    /// Also holds the space of the element, whose coordinates the hitbox is in.
+    hitbox: Option<(Hitbox, ElementSpace)>,
     callback: F,
 }
 
@@ -540,10 +549,13 @@ impl ElementMouseListener {
             callback: move |event: &dyn Any,
                             phase,
                             hitbox: &Hitbox,
+                            space: ElementSpace,
                             window: &mut Window,
                             cx: &mut App| {
-                if let Some(event) = event.downcast_ref() {
-                    listener(event, phase, hitbox, window, cx);
+                if let Some(event) = event.downcast_ref::<E>() {
+                    window.dispatch_in_element_space(space, event, cx, |event, window, cx| {
+                        listener(event, phase, hitbox, window, cx)
+                    });
                 }
             },
         })
@@ -561,11 +573,11 @@ impl AnyMouseListener {
         match self {
             Self::Window(listener) => listener(event, phase, window, cx),
             Self::Element(listener) => {
-                let hitbox = listener
+                let (hitbox, space) = listener
                     .hitbox
                     .as_ref()
                     .expect("listener registered without a hitbox");
-                (listener.callback)(event, phase, hitbox, window, cx);
+                (listener.callback)(event, phase, hitbox, *space, window, cx);
             }
         }
     }
@@ -651,13 +663,25 @@ impl HitboxId {
 pub struct Hitbox {
     /// A unique identifier for the hitbox.
     pub id: HitboxId,
-    /// The bounds of the hitbox.
+    /// The bounds of the hitbox, in the coordinates of the element that inserted it. See
+    /// [`scaled`](crate::scaled).
     #[deref]
     pub bounds: Bounds<Pixels>,
-    /// The content mask when the hitbox was inserted.
+    /// The content mask when the hitbox was inserted, in the same coordinates.
     pub content_mask: ContentMask<Pixels>,
     /// Flags that specify hitbox behavior.
     pub behavior: HitboxBehavior,
+}
+
+/// A hitbox of a frame, with where it is in the window. Every mouse move tests all of them, so
+/// their bounds are converted once.
+#[derive(Clone, Debug, Deref, DerefMut)]
+pub(crate) struct PlacedHitbox {
+    #[deref]
+    #[deref_mut]
+    pub(crate) hitbox: Hitbox,
+    pub(crate) window_bounds: Bounds<Pixels>,
+    window_mask: Bounds<Pixels>,
 }
 
 impl Hitbox {
@@ -684,7 +708,9 @@ impl Hitbox {
     /// Checks whether this hitbox would be hovered at `position`, regardless of the current input
     /// modality or mouse position.
     pub fn is_hovered_at(&self, position: Point<Pixels>, window: &Window) -> bool {
-        let hit_test = window.rendered_frame.hit_test(position);
+        let hit_test = window
+            .rendered_frame
+            .hit_test(window.element_to_window(position));
         hit_test
             .ids
             .iter()
@@ -773,8 +799,7 @@ impl TooltipId {
             .tooltip_bounds
             .as_ref()
             .is_some_and(|tooltip_bounds| {
-                tooltip_bounds.id == *self
-                    && tooltip_bounds.bounds.contains(&window.mouse_position())
+                tooltip_bounds.id == *self && tooltip_bounds.bounds.contains(&window.mouse_position)
             })
     }
 }
@@ -842,6 +867,9 @@ pub(crate) struct DeferredDraw {
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
     content_mask: Option<ContentMask<Pixels>>,
+    space: ElementSpace,
+    outer_spaces: Vec<OuterSpace>,
+    layout_root: Option<LayoutId>,
     rem_size: Pixels,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
@@ -996,6 +1024,22 @@ impl Frame {
         }
     }
 
+    fn push_composite(&mut self, style: CompositeStyle) {
+        if self.records.is_at_root() {
+            self.scene.push_composite(style.opacity, style.blend_mode);
+        } else {
+            self.records.push_composite(style);
+        }
+    }
+
+    fn pop_composite(&mut self) {
+        if self.records.is_at_root() {
+            self.scene.pop_composite();
+        } else {
+            self.records.pop_composite();
+        }
+    }
+
     #[inline]
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<crate::scene::Primitive>) {
         if self.records.is_at_root() {
@@ -1115,8 +1159,7 @@ impl Frame {
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
         self.records.hitboxes_rev(|hitbox| {
-            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-            if bounds.contains(&position) {
+            if hitbox.window_bounds.contains(&position) && hitbox.window_mask.contains(&position) {
                 hit_test.ids.push(hitbox.id);
                 if !set_hover_hitbox_count
                     && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
@@ -1191,6 +1234,18 @@ fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
 
+/// The largest font sizes that a scale enlarges glyph images to.
+const GLYPH_RASTER_LIMITS: RasterLimits = RasterLimits {
+    fast: 256.,
+    sharp: 1024.,
+};
+
+/// Like [`GLYPH_RASTER_LIMITS`], for the longer side of an SVG.
+const SVG_RASTER_LIMITS: RasterLimits = RasterLimits {
+    fast: 1024.,
+    sharp: 2048.,
+};
+
 #[derive(Clone, Copy)]
 struct CachedGlyph {
     raster_bounds: Bounds<DevicePixels>,
@@ -1227,7 +1282,12 @@ impl WindowGlyphCache {
         mask: Bounds<ScaledPixels>,
         text_system: &WindowTextSystem,
         sprite_atlas: &dyn PlatformAtlas,
+        text_atlas_cache: &mut WindowTextAtlasCache,
     ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        // An empty mask can still lie within the glyph, which would then be rasterized for nothing.
+        if mask.is_empty() {
+            return Ok(None);
+        }
         let entry = match self.entries.get_mut(&params) {
             Some(entry) => entry,
             None => {
@@ -1256,13 +1316,18 @@ impl WindowGlyphCache {
         if !Bounds::new(origin, size).intersects(&mask) {
             return Ok(None);
         }
+        let mut rasterized = false;
         let tile = sprite_atlas
             .get_or_insert_with(params.clone().into(), &mut || {
                 let (size, bytes) =
                     text_system.rasterize_glyph_with_bounds(&params, raster_bounds)?;
+                rasterized = true;
                 Ok(Some((size, Cow::Owned(bytes))))
             })?
             .context("missing atlas tile for glyph")?;
+        if rasterized {
+            text_atlas_cache.record_rasterized(params.into(), &tile, sprite_atlas);
+        }
         entry.tile = Some(tile);
         Ok(Some((
             Bounds::new(origin, tile.bounds.size.map(Into::into)),
@@ -1283,13 +1348,14 @@ pub struct Window {
     is_minimizable: bool,
     sprite_atlas: Rc<dyn PlatformAtlas>,
     image_atlas_cache: WindowImageAtlasCache,
+    text_atlas_cache: WindowTextAtlasCache,
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     /// Whether the platform window can show subpixel text, read once per frame because some
     /// platforms borrow or lock the window to answer.
-    can_use_subpixel_rendering: bool,
+    pub(crate) can_use_subpixel_rendering: bool,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
     ///
@@ -1305,7 +1371,15 @@ pub struct Window {
     rendered_entity_stack: Vec<EntityId>,
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
+    /// Whether elements are being drawn as part of one picture, by [`Self::paint_composited`].
+    pub(crate) is_composited: bool,
+    pub(crate) element_space: ElementSpace,
+    /// The spaces around the scaled elements being prepainted, outermost first.
+    pub(crate) outer_spaces: Vec<OuterSpace>,
+    /// The scaled element being prepainted, which layouts are relative to.
+    layout_root: Option<LayoutId>,
     pub(crate) prepaint_group_hover: SmallVec<[(SharedString, u32, bool); 2]>,
+    /// In window coordinates, unlike what [`Window::content_mask`] returns.
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -2464,6 +2538,7 @@ impl Window {
             is_minimizable,
             sprite_atlas,
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
+            text_atlas_cache: WindowTextAtlasCache::new(MAX_UNUSED_TEXT_ATLAS_BYTES),
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
@@ -2481,6 +2556,10 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            is_composited: false,
+            element_space: ElementSpace::default(),
+            outer_spaces: Vec::new(),
+            layout_root: None,
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -3234,15 +3313,29 @@ impl Window {
     /// painted output without rasterizing the frame. Quad bounds are in scaled pixels and are
     /// not clipped; each quad carries the content mask it will be clipped to when drawn. Quads
     /// whose bounds don't intersect their content mask are culled at paint time and won't appear.
+    /// Neither will quads painted with [`Self::paint_composited`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn painted_quads(&self) -> Vec<Quad> {
         self.rendered_frame.scene.quads.clone()
     }
 
-    /// Returns the underlines in the most recently rendered frame's scene.
+    /// Returns the underlines in the most recently rendered frame's scene, except for those painted
+    /// with [`Self::paint_composited`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn painted_underlines(&self) -> Vec<Underline> {
         self.rendered_frame.scene.underlines.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn painted_monochrome_sprites(&self) -> &[MonochromeSprite] {
+        &self.rendered_frame.scene.monochrome_sprites
+    }
+
+    /// The bounds of each painted path.
+    #[cfg(test)]
+    pub(crate) fn painted_path_bounds(&self) -> Vec<Bounds<ScaledPixels>> {
+        let paths = self.rendered_frame.scene.paths.iter();
+        paths.map(|path| path.bounds).collect()
     }
 
     /// Requests a new size for the window's content area without requesting a
@@ -3631,14 +3724,15 @@ impl Window {
         width: Pixels,
         style: &UnderlineStyle,
     ) -> Bounds<ScaledPixels> {
-        let scale_factor = self.scale_factor();
         let height = if style.wavy {
             self.wave_thickness(style.thickness) * 3.
         } else {
             self.snap_stroke(style.thickness)
         };
         Bounds {
-            origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
+            origin: self
+                .device_point(origin)
+                .map(|c| ScaledPixels(round_half_toward_zero(c.0))),
             size: size(self.snap_stroke(width), height),
         }
     }
@@ -3717,27 +3811,22 @@ impl Window {
 
     #[inline]
     fn snap_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
-        let scale_factor = self.scale_factor();
-        let left = round_to_device_pixel(bounds.left().0, scale_factor);
-        let top = round_to_device_pixel(bounds.top().0, scale_factor);
-        let right = round_to_device_pixel(bounds.right().0, scale_factor).max(left);
-        let bottom = round_to_device_pixel(bounds.bottom().0, scale_factor).max(top);
-        Bounds::from_corners(
-            point(ScaledPixels(left), ScaledPixels(top)),
-            point(ScaledPixels(right), ScaledPixels(bottom)),
-        )
+        let (top_left, bottom_right) = self.device_corners(bounds);
+        let round = |value: ScaledPixels| ScaledPixels(round_half_toward_zero(value.0));
+        let top_left = top_left.map(round);
+        Bounds::from_corners(top_left, bottom_right.map(round).max(&top_left))
     }
 
     /// Rounds half-to-zero but clamps any non-zero input up to 1 dp so thin strokes do not disappear.
     #[inline]
     fn snap_stroke(&self, value: Pixels) -> ScaledPixels {
-        ScaledPixels(round_stroke_to_device_pixel(value.0, self.scale_factor()))
+        ScaledPixels(round_stroke_to_device_pixel(value.0, self.device_scale()))
     }
 
     /// Scales a stroke to device pixels without rounding, for the geometry of a wavy underline.
     #[inline]
     fn wave_thickness(&self, value: Pixels) -> ScaledPixels {
-        value.max(px(0.)).scale(self.scale_factor())
+        value.max(px(0.)).scale(self.device_scale())
     }
 
     /// Scales `corner_radii` to device pixels. Radii that fit within `size` are clamped to fit
@@ -3750,7 +3839,7 @@ impl Window {
         size: Size<Pixels>,
         snapped_size: Size<ScaledPixels>,
     ) -> Corners<ScaledPixels> {
-        let scale_factor = self.scale_factor();
+        let scale_factor = self.device_scale();
         let max = size.width.min(size.height) / 2.;
         let snapped_max = snapped_size.width.min(snapped_size.height) / 2.;
         corner_radii.map(|radius| {
@@ -3771,31 +3860,39 @@ impl Window {
     /// Floors the near edge and ceils the far edge, producing a strict superset of the raw region.
     #[inline]
     fn cover_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
-        let scale_factor = self.scale_factor();
-        let left = floor_to_device_pixel(bounds.left().0, scale_factor);
-        let top = floor_to_device_pixel(bounds.top().0, scale_factor);
+        let (top_left, bottom_right) = self.device_corners(bounds);
+        Self::cover_corners(bounds.is_empty(), top_left, bottom_right)
+    }
+
+    #[inline]
+    fn cover_corners(
+        is_empty: bool,
+        top_left: Point<ScaledPixels>,
+        bottom_right: Point<ScaledPixels>,
+    ) -> Bounds<ScaledPixels> {
+        let top_left = top_left.map(|value| value.floor());
         // Rounding outward would turn an empty region into a 1px strip at
         // fractional positions, so return a zero size instead. Negative
         // sizes become zero too, because the blurred shadow shader draws a
         // negative-size hole the same as a positive one.
-        if bounds.is_empty() {
-            return Bounds::new(
-                point(ScaledPixels(left), ScaledPixels(top)),
-                Size::default(),
-            );
+        if is_empty {
+            return Bounds::new(top_left, Size::default());
         }
-        let right = ceil_to_device_pixel(bounds.right().0, scale_factor).max(left);
-        let bottom = ceil_to_device_pixel(bounds.bottom().0, scale_factor).max(top);
         Bounds::from_corners(
-            point(ScaledPixels(left), ScaledPixels(top)),
-            point(ScaledPixels(right), ScaledPixels(bottom)),
+            top_left,
+            bottom_right.map(|value| value.ceil()).max(&top_left),
         )
     }
 
     #[inline]
     fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
+        let mask = self.window_content_mask().bounds;
         ContentMask {
-            bounds: self.cover_bounds(self.content_mask().bounds),
+            bounds: Self::cover_corners(
+                mask.is_empty(),
+                mask.origin.scale(self.scale_factor),
+                mask.bottom_right().scale(self.scale_factor),
+            ),
         }
     }
 
@@ -3845,9 +3942,10 @@ impl Window {
             || cx.has_global_action_listener(action)
     }
 
-    /// The position of the mouse relative to the window.
+    /// The position of the mouse relative to the window. While elements inside
+    /// [`scaled`](crate::scaled) are drawn or handle events, it is in their coordinates instead.
     pub fn mouse_position(&self) -> Point<Pixels> {
-        self.mouse_position
+        self.window_to_element(self.mouse_position)
     }
 
     /// Captures the pointer for the given hitbox. While captured, all mouse move and mouse up
@@ -3907,8 +4005,13 @@ impl Window {
 
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
     /// the contents of the new [`Scene`], use [`Self::present`].
-    #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        // A listener of a scaled element may cause a draw.
+        self.with_element_space(ElementSpace::default(), |window| window.draw_frame(cx))
+    }
+
+    #[profiling::function]
+    fn draw_frame(&mut self, cx: &mut App) -> ArenaClearNeeded {
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
@@ -3962,18 +4065,23 @@ impl Window {
             .as_mut()
             .unwrap()
             .clear_if_scale_factor_changed(self.scale_factor);
+        // Nothing else removes glyphs between frames, so this means the atlas was cleared.
+        if self.sprite_atlas.take_glyphs_invalidated() {
+            self.glyph_cache.clear();
+            self.text_atlas_cache.clear();
+        }
         if self.scale_factor != self.last_atlas_scale_factor && full_refresh {
             let scale_factor = self.scale_factor;
-            self.sprite_atlas.remove_where(&mut |key| match key {
+            let is_outdated = |key: &AtlasKey| match key {
                 AtlasKey::Glyph(params) => params.scale_factor != scale_factor,
                 AtlasKey::Svg(_) => true,
                 AtlasKey::Image(_) => false,
-            });
+            };
+            self.sprite_atlas.remove_where(&mut |key| is_outdated(key));
             self.sprite_atlas.take_glyphs_invalidated();
             self.glyph_cache.clear();
+            self.text_atlas_cache.remove_where(is_outdated);
             self.last_atlas_scale_factor = scale_factor;
-        } else if self.sprite_atlas.take_glyphs_invalidated() {
-            self.glyph_cache.clear();
         }
         self.draw_roots(cx);
 
@@ -4058,6 +4166,13 @@ impl Window {
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
         );
+        if self
+            .text_atlas_cache
+            .finish_frame(self.sprite_atlas.as_ref(), &self.rendered_frame.scene)
+        {
+            self.sprite_atlas.take_glyphs_invalidated();
+            self.glyph_cache.clear();
+        }
         let focus_before_listeners =
             self.dispatch_focus_events(previous_focus_path, previous_window_active, cx);
 
@@ -4419,6 +4534,7 @@ impl Window {
 
     fn prepaint_deferred_draws(&mut self, start_ix: usize, cx: &mut App) {
         assert_eq!(self.element_id_stack.len(), 0);
+        assert_eq!(self.outer_spaces.len(), 0);
 
         // Process deferred draws in multiple rounds to support nesting.
         // Each round processes all newly discovered active deferred draws, which
@@ -4444,18 +4560,29 @@ impl Window {
                 let draw_id = self.rendered_frame.active_deferred_draws[index];
                 let element = self.rendered_frame.deferred_draws[draw_id].element.take();
                 if let Some(mut element) = element {
-                    let (parent_node, current_view, rem_size, absolute_offset, content_mask) = {
+                    let (
+                        parent_node,
+                        current_view,
+                        rem_size,
+                        absolute_offset,
+                        content_mask,
+                        space,
+                        layout_root,
+                    ) = {
                         let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                         self.element_id_stack
                             .clone_from(&deferred_draw.element_id_stack);
                         self.text_style_stack
                             .clone_from(&deferred_draw.text_style_stack);
+                        self.outer_spaces.clone_from(&deferred_draw.outer_spaces);
                         (
                             deferred_draw.parent_node,
                             deferred_draw.current_view,
                             deferred_draw.rem_size,
                             deferred_draw.absolute_offset,
                             deferred_draw.content_mask,
+                            deferred_draw.space,
+                            deferred_draw.layout_root,
                         )
                     };
                     self.rendered_frame
@@ -4467,8 +4594,12 @@ impl Window {
                         self.with_rendered_view(current_view, |window| {
                             window.with_rem_size(Some(rem_size), |window| {
                                 window.with_absolute_element_offset(absolute_offset, |window| {
-                                    window.with_content_mask(content_mask, |window| {
-                                        element.prepaint(window, cx);
+                                    window.with_element_space(space, |window| {
+                                        window.with_layout_root(layout_root, |window| {
+                                            window.with_content_mask(content_mask, |window| {
+                                                element.prepaint(window, cx);
+                                            });
+                                        });
                                     });
                                 });
                             });
@@ -4486,6 +4617,7 @@ impl Window {
                     deferred_draw.element = Some(element);
                     self.element_id_stack.clear();
                     self.text_style_stack.clear();
+                    self.outer_spaces.clear();
                 } else {
                     let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                     let record_id = deferred_draw
@@ -4526,7 +4658,7 @@ impl Window {
                 .expect("prepainted deferred draw must have a record");
 
             if let Some(mut element) = element {
-                let (parent_node, current_view, content_mask, rem_size) = {
+                let (parent_node, current_view, content_mask, space, rem_size) = {
                     let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                     self.element_id_stack
                         .clone_from(&deferred_draw.element_id_stack);
@@ -4534,6 +4666,7 @@ impl Window {
                         deferred_draw.parent_node,
                         deferred_draw.current_view,
                         deferred_draw.content_mask,
+                        deferred_draw.space,
                         deferred_draw.rem_size,
                     )
                 };
@@ -4544,9 +4677,11 @@ impl Window {
                 let accessed_entities = self.record_paint(record_id, |window| {
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                         window.with_rendered_view(current_view, |window| {
-                            window.with_content_mask(content_mask, |window| {
-                                window.with_rem_size(Some(rem_size), |window| {
-                                    element.paint(window, cx);
+                            window.with_element_space(space, |window| {
+                                window.with_content_mask(content_mask, |window| {
+                                    window.with_rem_size(Some(rem_size), |window| {
+                                        element.paint(window, cx);
+                                    });
                                 });
                             });
                         });
@@ -4756,8 +4891,18 @@ impl Window {
 
     /// Sets a tooltip to be rendered for the upcoming frame. This method should only be called
     /// during the paint phase of element drawing.
-    pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
+    pub fn set_tooltip(&mut self, mut tooltip: AnyTooltip) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
+        // Tooltips are drawn in the window's coordinates, but checked in the element's.
+        let space = self.element_space;
+        if space != ElementSpace::default() {
+            let check_visible_and_update = tooltip.check_visible_and_update;
+            tooltip.check_visible_and_update = Rc::new(move |bounds, window, cx| {
+                window.with_element_space(space, |window| {
+                    check_visible_and_update(space.bounds_from_window(bounds), window, cx)
+                })
+            });
+        }
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
         self.rendered_frame
             .records
@@ -4777,7 +4922,10 @@ impl Window {
     ) -> R {
         self.invalidator.debug_assert_paint_or_prepaint();
         if let Some(mask) = mask {
-            let mask = mask.intersect(&self.content_mask());
+            let mask = ContentMask {
+                bounds: self.element_space.bounds_to_window(mask.bounds),
+            };
+            let mask = mask.intersect(&self.window_content_mask());
             self.content_mask_stack.push(mask);
             let result = f(self);
             self.content_mask_stack.pop();
@@ -4857,14 +5005,15 @@ impl Window {
     /// called during the prepaint phase of element drawing.
     pub fn request_autoscroll(&mut self, bounds: Bounds<Pixels>) {
         self.invalidator.debug_assert_prepaint();
-        self.requested_autoscroll = Some(bounds);
+        self.requested_autoscroll = Some(self.element_space.bounds_to_window(bounds));
     }
 
     /// This method can be called from a containing element such as [`crate::List`] to support the autoscroll behavior
     /// described in [`Self::request_autoscroll`].
     pub fn take_autoscroll(&mut self) -> Option<Bounds<Pixels>> {
         self.invalidator.debug_assert_prepaint();
-        self.requested_autoscroll.take()
+        let bounds = self.requested_autoscroll.take()?;
+        Some(self.element_space.bounds_from_window(bounds))
     }
 
     /// Asynchronously load an asset, if the asset hasn't finished loading this will return None.
@@ -4904,6 +5053,16 @@ impl Window {
 
     /// Obtain the current content mask. This method should only be called during element drawing.
     pub fn content_mask(&self) -> ContentMask<Pixels> {
+        ContentMask {
+            bounds: self
+                .element_space
+                .bounds_from_window(self.window_content_mask().bounds),
+        }
+    }
+
+    /// The current content mask in window coordinates.
+    #[inline]
+    fn window_content_mask(&self) -> ContentMask<Pixels> {
         self.invalidator.debug_assert_paint_or_prepaint();
         self.content_mask_stack
             .last()
@@ -5139,6 +5298,9 @@ impl Window {
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
             content_mask,
+            space: self.element_space,
+            outer_spaces: self.outer_spaces.clone(),
+            layout_root: self.layout_root,
             rem_size: self.rem_size(),
             priority,
             element: Some(element),
@@ -5169,6 +5331,55 @@ impl Window {
         result
     }
 
+    /// Paints what `f` paints as one picture, and then draws that with `opacity` and `blend_mode`.
+    ///
+    /// The opacity applies once to the finished picture, so where opaque parts of it overlap, only
+    /// the topmost one shows. With [`Styled::opacity`](crate::Styled::opacity), each part would be
+    /// faded by itself and show through the ones above it. An element's own opacity applies to the
+    /// picture too. What is blended inside the
+    /// picture is only blended with the rest of the picture, not with what is behind it.
+    ///
+    /// The picture is drawn into a texture that is as large as everything in it, also if it's
+    /// opaque, so it costs more than painting directly. Text in it is never antialiased by
+    /// subpixel.
+    ///
+    /// Native views are neither faded nor blended. What is painted above one is.
+    ///
+    /// To do this to elements, use [`composited`](crate::composited). An element that paints its
+    /// children with this has to prepaint them with [`Self::prepaint_composited`]. This method
+    /// should only be called as part of the paint phase of element drawing.
+    pub fn paint_composited<R>(
+        &mut self,
+        opacity: f32,
+        blend_mode: BlendMode,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        self.rendered_frame.push_composite(CompositeStyle {
+            opacity: self.element_opacity * opacity,
+            blend_mode,
+        });
+        let result = self.with_composited(f);
+        self.rendered_frame.pop_composite();
+        result
+    }
+
+    /// Prepaints elements that will be painted with [`Self::paint_composited`]. This method should
+    /// only be called as part of the prepaint phase of element drawing.
+    pub fn prepaint_composited<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_prepaint();
+        self.with_composited(f)
+    }
+
+    fn with_composited<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let element_opacity = std::mem::replace(&mut self.element_opacity, 1.);
+        let was_composited = std::mem::replace(&mut self.is_composited, true);
+        let result = f(self);
+        self.element_opacity = element_opacity;
+        self.is_composited = was_composited;
+        result
+    }
+
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
     /// z-index. Inset shadows are skipped; paint those with [`Self::paint_inset_shadows`]
     /// after the element's background so they layer on top of the fill.
@@ -5182,7 +5393,7 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
-        let scale_factor = self.scale_factor();
+        let scale_factor = self.device_scale();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
         for shadow in shadows {
@@ -5224,7 +5435,7 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
-        let scale_factor = self.scale_factor();
+        let scale_factor = self.device_scale();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
         let element_bounds = self.cover_bounds(bounds);
@@ -5316,13 +5527,22 @@ impl Window {
             order: 0,
             bounds: snapped_bounds,
             content_mask: self.snapped_content_mask(),
-            background: quad.background.opacity(opacity),
+            background: self.scale_background(quad.background.opacity(opacity)),
             border_color: quad.border_color.opacity(opacity),
             corner_radii,
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
         };
         self.insert_quad(quad);
+    }
+
+    /// Scales a pattern along with the element it fills.
+    fn scale_background(&self, background: Background) -> Background {
+        if self.element_space.scale == 1. {
+            background
+        } else {
+            background.scale_pattern(self.element_space.scale)
+        }
     }
 
     fn insert_quad(&mut self, quad: Quad) {
@@ -5422,15 +5642,24 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let content_mask = self.content_mask();
+        let content_mask = self.window_content_mask();
         let opacity = self.element_opacity();
         let color: Background = color.into();
-        self.rendered_frame.insert_primitive(PaintedPath::new(
-            path,
-            scale_factor,
-            content_mask,
-            color.opacity(opacity),
-        ));
+        let color = self.scale_background(color.opacity(opacity));
+        let path = if self.element_space == ElementSpace::default() {
+            path
+        } else {
+            path.scaled(
+                self.element_space.scale,
+                self.element_to_window(Point::default()),
+            )
+        };
+        let painted = if self.platform_window.draws_stroke_segments() {
+            PaintedPath::with_stroke_segments(path, scale_factor, content_mask, color)
+        } else {
+            PaintedPath::new(path, scale_factor, content_mask, color)
+        };
+        self.rendered_frame.insert_primitive(painted);
     }
 
     /// Paint an underline into the scene for the next frame at the current z-index.
@@ -5458,10 +5687,11 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
-        let scale_factor = self.scale_factor();
         let height = style.thickness;
         let bounds = Bounds {
-            origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
+            origin: self
+                .device_point(origin)
+                .map(|c| ScaledPixels(round_half_toward_zero(c.0))),
             size: size(self.snap_stroke(width), self.snap_stroke(height)),
         };
         let opacity = self.element_opacity();
@@ -5522,11 +5752,15 @@ impl Window {
     ) -> PreparedGlyphRun {
         if state.resolved_font != Some((font_id, font_size)) {
             state.resolved_font = Some((font_id, font_size));
+            // Stretching a subpixel image would separate its colors, and it can't be drawn into a
+            // transparent texture, which has only one alpha for all of them.
             state.subpixel_rendering = self.can_use_subpixel_rendering
+                && !self.is_composited
+                && self.stretched_glyph_scale(font_size).is_none()
                 && match self.text_rendering_mode.get() {
                     TextRenderingMode::PlatformDefault => self
                         .text_system()
-                        .recommended_rendering_mode(font_id, font_size),
+                        .recommended_rendering_mode(font_id, font_size * self.element_space.scale),
                     mode @ (TextRenderingMode::Subpixel | TextRenderingMode::Grayscale) => mode,
                 } == TextRenderingMode::Subpixel;
         }
@@ -5551,8 +5785,7 @@ impl Window {
         origin: Point<Pixels>,
         glyph_id: GlyphId,
     ) -> Result<()> {
-        let scale_factor = self.scale_factor;
-        let glyph_origin = origin.scale(scale_factor);
+        let glyph_origin = self.device_point(origin);
 
         let quantized_origin = Point::new(
             round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
@@ -5571,18 +5804,17 @@ impl Window {
             glyph_id,
             font_size: state.font_size,
             subpixel_variant,
-            scale_factor,
+            scale_factor: self.device_scale(),
             is_emoji: false,
             subpixel_rendering: state.subpixel_rendering,
             dilation: state.dilation,
         };
 
-        if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph(
+        if let Some((bounds, tile)) = self.resolve_glyph(
             params,
+            glyph_origin,
             integer_origin,
             state.content_mask.bounds,
-            &self.text_system,
-            self.sprite_atlas.as_ref(),
         )? {
             if state.subpixel_rendering {
                 self.rendered_frame.insert_primitive(SubpixelSprite {
@@ -5607,6 +5839,58 @@ impl Window {
             }
         }
         Ok(())
+    }
+
+    /// The scale to rasterize glyphs at that are then stretched, or `None` to rasterize them at
+    /// the exact size they are drawn at.
+    #[inline]
+    fn stretched_glyph_scale(&self, font_size: Pixels) -> Option<f32> {
+        self.element_space
+            .stretched_raster_scale(font_size.scale(self.scale_factor).0, GLYPH_RASTER_LIMITS)
+    }
+
+    /// Finds a glyph's image and where to draw it. An image of another size is stretched and
+    /// drawn at `origin` exactly. Otherwise it is drawn pixel for pixel at `snapped_origin`.
+    #[inline]
+    fn resolve_glyph(
+        &mut self,
+        params: RenderGlyphParams,
+        origin: Point<ScaledPixels>,
+        snapped_origin: Point<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+    ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        match self.stretched_glyph_scale(params.font_size) {
+            None => self.glyph_cache.resolve_glyph(
+                params,
+                snapped_origin,
+                mask,
+                &self.text_system,
+                self.sprite_atlas.as_ref(),
+                &mut self.text_atlas_cache,
+            ),
+            Some(raster_scale) => {
+                let stretch = self.element_space.scale / raster_scale;
+                let params = RenderGlyphParams {
+                    subpixel_variant: Point::default(),
+                    scale_factor: self.scale_factor * raster_scale,
+                    ..params
+                };
+                // Look the image up as if it were drawn at the zero point in its own size.
+                let mask = (mask - origin).map(|value| value / stretch);
+                let glyph = self.glyph_cache.resolve_glyph(
+                    params,
+                    Point::default(),
+                    mask,
+                    &self.text_system,
+                    self.sprite_atlas.as_ref(),
+                    &mut self.text_atlas_cache,
+                )?;
+                Ok(
+                    glyph
+                        .map(|(bounds, tile)| (bounds.map(|value| value * stretch) + origin, tile)),
+                )
+            }
+        }
     }
 
     /// Paints an emoji glyph into the scene for the next frame at the current z-index.
@@ -5638,26 +5922,24 @@ impl Window {
         glyph_id: GlyphId,
         font_size: Pixels,
     ) -> Result<()> {
-        let scale_factor = self.scale_factor;
-        let glyph_origin = origin.scale(scale_factor);
+        let glyph_origin = self.device_point(origin);
         let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
             font_size,
             subpixel_variant: Default::default(),
-            scale_factor,
+            scale_factor: self.device_scale(),
             is_emoji: true,
             subpixel_rendering: false,
             dilation: 0,
         };
 
-        if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph(
+        if let Some((bounds, tile)) = self.resolve_glyph(
             params,
+            glyph_origin,
             integer_origin,
             state.content_mask.bounds,
-            &self.text_system,
-            self.sprite_atlas.as_ref(),
         )? {
             self.rendered_frame.insert_primitive(PolychromeSprite {
                 order: 0,
@@ -5704,25 +5986,71 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
+        let raster_size = self.svg_raster_size(bounds);
         let bounds = self.snap_bounds(bounds);
+        let transformation = self
+            .element_space
+            .matrix_to_window(transformation, self.scale_factor);
 
-        let mask_size = bounds
-            .size
+        let mask_size = raster_size
             .map(|pixels| DevicePixels::from((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32));
         let key = RenderSvgParams {
             path: content.atlas_path(&path),
             size: mask_size,
         };
+        let content_mask = self.snapped_content_mask();
+        let final_bounds = |intrinsic: Size<f32>| {
+            let width = bounds.size.width;
+            let height = f64::from(width.0) * f64::from(intrinsic.height);
+            let height = ScaledPixels((height / f64::from(intrinsic.width)) as f32);
+            Bounds::centered_at(bounds.center(), size(width, height))
+                .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
+                .map_size(|size| size.ceil())
+        };
+        // Clipped SVGs aren't in the scene, so their rasters would be the first to be removed, and
+        // missing again in the next frame.
+        let is_clipped = |intrinsic| {
+            transformation
+                .transform_bounds(final_bounds(intrinsic))
+                .intersect(&content_mask.bounds)
+                .is_empty()
+        };
+        let clipped_size = self.text_atlas_cache.clipped_svg_size(&key);
+        if clipped_size.is_some_and(is_clipped) {
+            return Ok(());
+        }
+
         let max_dimension = self.sprite_atlas.max_texture_dimension();
-        let Some(entry) = self.sprite_atlas.get_or_insert_svg_with(key, &mut || {
-            cx.svg_renderer.with_svg(&path, content, |svg| {
-                svg.render_alpha_mask(mask_size, max_dimension)
-            })
-        })?
-        else {
+        let mut parsed_size = None;
+        let entry = self
+            .sprite_atlas
+            .get_or_insert_svg_with(key.clone(), &mut || {
+                let mask = cx.svg_renderer.with_svg(&path, content, |svg| {
+                    let intrinsic = svg.intrinsic_size();
+                    parsed_size = Some(intrinsic);
+                    if is_clipped(intrinsic) {
+                        // Fail like the rasterization would, rather than remember this SVG.
+                        svg.alpha_mask_sides(mask_size, max_dimension)?;
+                        return Ok(None);
+                    }
+                    svg.render_alpha_mask(mask_size, max_dimension).map(Some)
+                })?;
+                Ok(mask.flatten())
+            })?;
+        let Some(entry) = entry else {
+            if let Some(intrinsic) = parsed_size {
+                self.text_atlas_cache.record_clipped_svg(key, intrinsic);
+            }
             return Ok(());
         };
-        let intrinsic = match entry.svg_size {
+        if parsed_size.is_some() {
+            self.text_atlas_cache.record_rasterized(
+                key.into(),
+                &entry.tile,
+                self.sprite_atlas.as_ref(),
+            );
+        }
+        let intrinsic = match entry.svg_size.or(parsed_size) {
             Some(size) => size,
             None => {
                 let Some(size) = cx
@@ -5734,15 +6062,7 @@ impl Window {
                 size
             }
         };
-        let width = bounds.size.width;
-        let height = ScaledPixels(
-            (f64::from(width.0) * f64::from(intrinsic.height) / f64::from(intrinsic.width)) as f32,
-        );
-        let content_mask = self.snapped_content_mask();
-        let svg_bounds = Bounds::centered_at(bounds.center(), size(width, height));
-        let final_bounds = svg_bounds
-            .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
-            .map_size(|size| size.ceil());
+        let final_bounds = final_bounds(intrinsic);
 
         let sprite = MonochromeSprite {
             order: 0,
@@ -5754,13 +6074,27 @@ impl Window {
             transformation,
         };
         match animation {
-            Some(animation) => self
-                .rendered_frame
-                .insert_animated_sprite(sprite, animation),
+            Some(animation) => {
+                let animation = animation.in_element_space(self.element_space);
+                self.rendered_frame
+                    .insert_animated_sprite(sprite, animation)
+            }
             None => self.rendered_frame.insert_primitive(sprite),
         }
 
         Ok(())
+    }
+
+    /// The size in device pixels to rasterize an SVG at that is drawn into `bounds`.
+    fn svg_raster_size(&self, bounds: Bounds<Pixels>) -> Size<ScaledPixels> {
+        let size = bounds.size.scale(self.scale_factor);
+        let scale = self
+            .element_space
+            .stretched_raster_scale(size.width.max(size.height).0, SVG_RASTER_LIMITS);
+        match scale {
+            None => self.snap_bounds(bounds).size,
+            Some(scale) => size.map(|length| (length * scale).ceil()),
+        }
     }
 
     /// Paint an image into the scene for the next frame at the current z-index.
@@ -5803,7 +6137,9 @@ impl Window {
             return Ok(());
         }
 
-        let svg_size = svg_bounds.map(|bounds| bounds.size.map(DevicePixels::from));
+        let svg_size = svg_bounds
+            .is_some()
+            .then(|| self.svg_raster_size(image_bounds).map(DevicePixels::from));
         let Some(tile) = self.image_tile_for_paint(&data, frame_index, svg_size)? else {
             return Ok(());
         };
@@ -5863,7 +6199,7 @@ impl Window {
         };
 
         let corner_radii = corner_radii
-            .scale(self.scale_factor())
+            .scale(self.device_scale())
             .clamp_radii_for_quad_size(visible_bounds_snapped.size);
         let opacity = self.element_opacity();
 
@@ -6080,10 +6416,11 @@ impl Window {
             .prepaint_layout_id
             .expect("element padding requires prepaint");
         let scale_factor = self.scale_factor();
-        self.layout_engine
-            .as_mut()
-            .unwrap()
-            .snapped_padding(layout_id, scale_factor)
+        self.layout_engine.as_mut().unwrap().snapped_padding(
+            layout_id,
+            self.layout_root,
+            scale_factor,
+        )
     }
 
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
@@ -6098,9 +6435,11 @@ impl Window {
             .layout_engine
             .as_mut()
             .unwrap()
-            .layout_bounds(layout_id, scale_factor)
+            .layout_bounds(layout_id, self.layout_root, scale_factor)
             .map(Into::into);
-        let snapped_offset = self.pixel_snap_point(self.element_offset());
+        let snapped_offset = self
+            .element_space
+            .snap_offset(self.element_offset(), scale_factor);
         bounds.origin += snapped_offset;
         bounds
     }
@@ -6122,11 +6461,12 @@ impl Window {
             content_mask,
             behavior,
         };
-        self.rendered_frame
-            .records
-            .current()
-            .hitboxes
-            .push(hitbox.clone());
+        let placed = PlacedHitbox {
+            hitbox: hitbox.clone(),
+            window_bounds: self.element_space.bounds_to_window(bounds),
+            window_mask: self.window_content_mask().bounds,
+        };
+        self.rendered_frame.records.current().hitboxes.push(placed);
         hitbox
     }
 
@@ -6297,7 +6637,12 @@ impl Window {
         if focus_handle.is_focused(self) {
             let cx = self.to_async(cx);
             self.rendered_frame.records.push_input_handler(
-                PlatformInputHandler::new(cx, Box::new(input_handler)).with_focus(focus_handle.id),
+                PlatformInputHandler::in_element_space(
+                    cx,
+                    Box::new(input_handler),
+                    self.element_space,
+                )
+                .with_focus(focus_handle.id),
             );
         }
     }
@@ -6355,14 +6700,17 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        let space = self.element_space;
         self.rendered_frame
             .records
             .current()
             .mouse_listeners
             .push(AnyMouseListener::Window(Box::new(
                 move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
-                    if let Some(event) = event.downcast_ref() {
-                        listener(event, phase, window, cx)
+                    if let Some(event) = event.downcast_ref::<Event>() {
+                        window.dispatch_in_element_space(space, event, cx, |event, window, cx| {
+                            listener(event, phase, window, cx)
+                        });
                     }
                 },
             )));
@@ -6374,7 +6722,7 @@ impl Window {
         mut listener: Box<ElementMouseListener>,
     ) {
         self.invalidator.debug_assert_paint();
-        listener.hitbox = Some(hitbox.clone());
+        listener.hitbox = Some((hitbox.clone(), self.element_space));
         self.rendered_frame
             .records
             .current()
@@ -6396,10 +6744,11 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        let space = self.element_space;
         self.rendered_frame.dispatch_tree.on_key_event(Rc::new(
             move |event: &dyn Any, phase, window: &mut Window, cx: &mut App| {
                 if let Some(event) = event.downcast_ref::<Event>() {
-                    listener(event, phase, window, cx)
+                    window.with_element_space(space, |window| listener(event, phase, window, cx))
                 }
             },
         ));
@@ -6417,11 +6766,12 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        let space = self.element_space;
         self.rendered_frame
             .dispatch_tree
             .on_modifiers_changed(Rc::new(
                 move |event: &ModifiersChangedEvent, window: &mut Window, cx: &mut App| {
-                    listener(event, window, cx)
+                    window.with_element_space(space, |window| listener(event, window, cx))
                 },
             ));
     }
@@ -6480,9 +6830,17 @@ impl Window {
             .unwrap_or_else(|| action.name().to_string())
     }
 
-    /// Dispatch a mouse, keyboard, or touch event on the window.
-    #[profiling::function]
+    /// Dispatch a mouse, keyboard, or touch event on the window. Positions are relative to the
+    /// window.
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        // A listener of a scaled element may dispatch another event.
+        self.with_element_space(ElementSpace::default(), |window| {
+            window.dispatch_window_event(event, cx)
+        })
+    }
+
+    #[profiling::function]
+    fn dispatch_window_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();
@@ -6851,7 +7209,7 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -7760,11 +8118,7 @@ impl Window {
         action_type: TypeId,
         listener: impl Fn(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
-        self.invalidator.debug_assert_paint();
-
-        self.rendered_frame
-            .dispatch_tree
-            .on_action(action_type, Rc::new(listener));
+        self.on_action_when(true, action_type, listener);
     }
 
     /// Register a capturing action listener on this node for the next frame if the condition is true.
@@ -7784,9 +8138,13 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         if condition {
-            self.rendered_frame
-                .dispatch_tree
-                .on_action(action_type, Rc::new(listener));
+            let space = self.element_space;
+            self.rendered_frame.dispatch_tree.on_action(
+                action_type,
+                Rc::new(move |action, phase, window, cx| {
+                    window.with_element_space(space, |window| listener(action, phase, window, cx))
+                }),
+            );
         }
     }
 
@@ -7894,10 +8252,16 @@ impl Window {
         &mut self,
         node_id: accesskit::NodeId,
         action: accesskit::Action,
-        listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
+        mut listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
-        self.a11y
-            .add_action_listener(node_id, action, Box::new(listener));
+        let space = self.element_space;
+        self.a11y.add_action_listener(
+            node_id,
+            action,
+            Box::new(move |data, window, cx| {
+                window.with_element_space(space, |window| listener(data, window, cx))
+            }),
+        );
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -8081,7 +8445,7 @@ impl Window {
                 self.hovered_inspector_hitbox(inspector, &self.rendered_frame)
                 && let Some(hitbox) = self.rendered_frame.records.find_hitbox(hitbox_id)
             {
-                self.paint_quad(crate::fill(hitbox.bounds, crate::rgba(0x61afef4d)));
+                self.paint_quad(crate::fill(hitbox.window_bounds, crate::rgba(0x61afef4d)));
             }
         }
     }
@@ -9993,6 +10357,7 @@ mod tests {
             lookup_calls: Cell::new(0),
         };
         let mut cache = super::WindowGlyphCache::new();
+        let mut tiles = super::WindowTextAtlasCache::new(super::MAX_UNUSED_TEXT_ATLAS_BYTES);
 
         let visible_glyph = RenderGlyphParams {
             font_id: FontId(1),
@@ -10010,9 +10375,9 @@ mod tests {
         };
 
         let mask = Bounds::new(Point::default(), size(ScaledPixels(20.), ScaledPixels(20.)));
-        let resolve = |cache: &mut super::WindowGlyphCache, params, origin| {
+        let mut resolve = |cache: &mut super::WindowGlyphCache, params, origin| {
             cache
-                .resolve_glyph(params, origin, mask, &text_system, &atlas)
+                .resolve_glyph(params, origin, mask, &text_system, &atlas, &mut tiles)
                 .unwrap()
         };
         let outside = point(ScaledPixels(20.), ScaledPixels(0.));
@@ -10057,6 +10422,23 @@ mod tests {
             resolve(&mut cache, params, origin);
         }
         assert!(cache.entries.len() <= super::MAX_GLYPH_CACHE_ENTRIES);
+
+        // A collapsed clip can lie within a glyph, which isn't visible all the same.
+        let rasterized = platform.rasterize_calls.load(Ordering::SeqCst);
+        cache.clear();
+        atlas.clear();
+        let inside = point(ScaledPixels(5.), ScaledPixels(5.));
+        let collapsed = Bounds::new(inside, size(ScaledPixels(0.), ScaledPixels(20.)));
+        let glyph = cache.resolve_glyph(
+            visible_glyph,
+            origin,
+            collapsed,
+            &text_system,
+            &atlas,
+            &mut tiles,
+        );
+        assert!(glyph.unwrap().is_none());
+        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), rasterized);
     }
 
     struct EmptyView;

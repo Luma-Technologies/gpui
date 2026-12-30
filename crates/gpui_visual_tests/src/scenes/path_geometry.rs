@@ -14,10 +14,12 @@ pub(crate) fn path_geometry() -> SceneSpec {
         "path_geometry",
         "Stroke caps on identical lines; joins on the same acute corner at miter limits 5 and 2. \
          At limit 2, Miter bevels and MiterClip truncates the tip. The same cubic is stroked, \
-         dashed with the repeating 18,9,5 pattern, and filled. EvenOdd leaves holes in the star \
+         dashed with the repeating 18,9,5 pattern, and filled. Strokes with both round caps and \
+         round joins, which are drawn without an outline, look the same as their neighbors above; \
+         the translucent one has the same shade where it crosses itself. EvenOdd leaves holes in the star \
          and both nested contours. NonZero fills the star center and the same-winding contours \
          but leaves a hole for opposite windings.",
-        size(px(624.), px(688.)),
+        size(px(624.), px(800.)),
         |palette, _, cx| {
             let palette = *palette;
             element_view(cx, move |_, _| {
@@ -25,6 +27,7 @@ pub(crate) fn path_geometry() -> SceneSpec {
                     .child(stroke_caps(&palette))
                     .child(stroke_joins(&palette))
                     .child(cubic_paths(&palette))
+                    .child(round_strokes(&palette))
                     .child(fill_rules(&palette))
             })
         },
@@ -105,6 +108,46 @@ fn cubic_paths(palette: &Palette) -> Grid {
                 cubic(PathBuilder::stroke(px(6.)).dash_array(&[px(18.), px(9.), px(5.)]))
             }),
             path_cell(palette.accent, || cubic(PathBuilder::fill())),
+        ],
+    )
+}
+
+fn round_strokes(palette: &Palette) -> Grid {
+    let round = |line_width| {
+        PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+            line_width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        }))
+    };
+    Grid::new(
+        palette,
+        size(px(104.), px(72.)),
+        ["Join", "Cubic", "Dash 18,9,5", "Translucent"],
+    )
+    .row(
+        "Round caps and joins",
+        [
+            path_cell(palette.accent, move || {
+                let mut path = round(16.);
+                path.move_to(point(px(40.), px(60.)));
+                path.line_to(point(px(52.), px(18.)));
+                path.line_to(point(px(64.), px(60.)));
+                path
+            }),
+            path_cell(palette.accent, move || cubic(round(6.))),
+            path_cell(palette.accent, move || {
+                cubic(round(6.).dash_array(&[px(18.), px(9.), px(5.)]))
+            }),
+            path_cell(palette.accent.opacity(0.5), move || {
+                let mut path = round(12.);
+                path.move_to(point(px(20.), px(16.)));
+                path.line_to(point(px(84.), px(56.)));
+                path.line_to(point(px(84.), px(16.)));
+                path.line_to(point(px(20.), px(56.)));
+                path
+            }),
         ],
     )
 }

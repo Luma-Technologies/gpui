@@ -2,14 +2,23 @@
 #![cfg_attr(windows, allow(dead_code))]
 
 mod bounds_tree;
+mod composite;
+
+pub(crate) use composite::CompositeStyle;
+pub use composite::{BlendMode, CompositePrimitive, CompositeTargets, PaintComposite};
 
 use bounds_tree::BoundsTree;
+use composite::{OpenComposite, largest_render_target};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
-    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles,
+    AtlasTextureId, AtlasTile, Background, Bounds, Corners, DevicePixels, Edges, Hsla, Path,
+    PathCurve, PathTile, Pixels, Point, ScaledPixels, Size, StrokePaint, StrokePoint,
+    TimedTransformation, TransformationMatrix,
+    color::BackgroundTag,
+    path::{PathTiles, StrokeMesh},
+    window::ElementSpace,
 };
 use smallvec::SmallVec;
 use std::{
@@ -71,9 +80,9 @@ struct Layer {
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// Whether a native view was painted in the layer, which then can't be
-    /// drawn as one: what was painted after the view has to cover it.
-    has_native_view: bool,
+    /// Whether the layer can't be drawn as one, because it has a primitive that has to be
+    /// covered by what was painted after it. See [`PrimitiveKind::splits_layers`].
+    is_split: bool,
 }
 
 #[derive(Default)]
@@ -87,15 +96,32 @@ pub struct Scene {
     /// First-seen `(NativeViewId, HitboxId)` pairs in exact paint order, used by
     /// `keep_first_painted_native_views` when a native view is painted more than once.
     native_view_paint_order: SmallVec<[(NativeViewId, HitboxId); 4]>,
+    /// The draw orders that more than one stroke of a layer has. Unlike other strokes that share
+    /// a draw order, those may overlap. Sorted once the scene is finished.
+    layered_stroke_orders: Vec<DrawOrder>,
+    /// Number of meshes already painted at the last switch from meshes to tiles in a layer.
+    path_group: u32,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
     pub paths: Vec<PaintedPath>,
+    /// Strokes whose segments the GPU draws by themselves. See [`Scene::stroke_points`].
+    pub strokes: Vec<PaintedPath>,
     pub underlines: Vec<Underline>,
     pub monochrome_sprites: Vec<MonochromeSprite>,
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
+    pub(crate) composites: Vec<PaintComposite>,
+    /// What the composites draw. Each has the coordinates of the composite's own texture.
+    composited_scenes: Vec<Scene>,
+    /// What composites that show nothing would draw. Cached views can draw it again later without
+    /// painting it, so the tiles it uses have to stay in the atlas.
+    hidden_scenes: Vec<Scene>,
+    /// Scenes that the previous frame composited, to reuse their buffers.
+    spare_scenes: Vec<Scene>,
+    /// The scene this one will be composited into, while this one is still being painted.
+    open_composite: Option<Box<OpenComposite>>,
     animations: Vec<SpriteAnimation>,
     /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
     sort_keys: Vec<(u64, u32)>,
@@ -104,12 +130,16 @@ pub struct Scene {
 #[expect(missing_docs)]
 impl Scene {
     pub fn clear(&mut self) {
+        self.open_composite = None;
         self.layer_primitives.clear();
         self.native_view_paint_order.clear();
+        self.layered_stroke_orders.clear();
+        self.path_group = 0;
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.layers.clear();
         self.paths.clear();
+        self.strokes.clear();
         self.shadows.clear();
         self.quads.clear();
         self.underlines.clear();
@@ -118,6 +148,9 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.native_views.clear();
+        self.composites.clear();
+        self.spare_scenes = std::mem::take(&mut self.composited_scenes);
+        self.spare_scenes.append(&mut self.hidden_scenes);
         self.animations.clear();
     }
 
@@ -125,15 +158,17 @@ impl Scene {
     /// its animations need a frame: `None` when nothing in it animates, and
     /// zero when an animation wants every frame.
     pub(crate) fn animation_frame_interval(&self) -> Option<Duration> {
-        self.animations
+        let own = self.animations.iter().map(|animation| {
+            animation
+                .transformation
+                .min_frame_interval()
+                .unwrap_or_default()
+        });
+        let composited = self
+            .composited_scenes
             .iter()
-            .map(|animation| {
-                animation
-                    .transformation
-                    .min_frame_interval()
-                    .unwrap_or_default()
-            })
-            .min()
+            .filter_map(Self::animation_frame_interval);
+        own.chain(composited).min()
     }
 
     /// Moves every animated sprite to its pose at `elapsed` time on the app's
@@ -147,18 +182,24 @@ impl Scene {
             sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
+        for scene in &mut self.composited_scenes {
+            scene.advance_animations(elapsed);
+        }
     }
 
     pub fn len(&self) -> usize {
         self.shadows.len()
             + self.quads.len()
             + self.paths.len()
+            + self.strokes.len()
             + self.underlines.len()
             + self.monochrome_sprites.len()
             + self.subpixel_sprites.len()
             + self.polychrome_sprites.len()
             + self.surfaces.len()
             + self.native_views.len()
+            + self.composites.len()
+            + self.composited_scenes.iter().map(Self::len).sum::<usize>()
     }
 
     pub fn push_layer(&mut self) {
@@ -168,7 +209,7 @@ impl Scene {
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
-            has_native_view: false,
+            is_split: false,
         });
     }
 
@@ -188,31 +229,36 @@ impl Scene {
         if layer.primitives.is_empty() {
             return;
         }
-        if layer.has_native_view {
-            self.insert_layer_around_native_views(layer, layer_primitives);
+        if layer.is_split {
+            self.insert_split_layer(layer, layer_primitives);
             return;
         }
         let order =
             self.primitive_bounds
                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
-        for range in layer.primitives {
-            for primitive in &layer_primitives[range] {
-                self.push_primitive(primitive, order);
-            }
+        let primitives = layer.primitives.into_iter();
+        self.push_layer_primitives(primitives.flat_map(|range| &layer_primitives[range]), order);
+    }
+
+    fn record_native_view_paint(&mut self, id: NativeViewId, hitbox_id: HitboxId) {
+        let order = &mut self.native_view_paint_order;
+        if !order.iter().any(|(painted, _)| *painted == id) {
+            order.push((id, hitbox_id));
         }
     }
 
-    /// Inserts a layer that a native view was painted in.
+    /// Inserts a layer that a native view or a composite was painted in.
     ///
     /// A layer's primitives share one place in the drawing order, where they
     /// are drawn by kind and not in the order they were painted. A native
-    /// view erases what is drawn before it, so the layer is inserted in parts:
-    /// what was painted before each view, the view, and what was painted after.
-    fn insert_layer_around_native_views(&mut self, layer: Layer, layer_primitives: &[Primitive]) {
+    /// view erases what is drawn before it, and a composite can contain
+    /// anything, so the layer is inserted in parts: what was painted before
+    /// each of them, the view or composite, and what was painted after.
+    fn insert_split_layer(&mut self, layer: Layer, layer_primitives: &[Primitive]) {
         let mut part = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
             let primitive = &layer_primitives[index];
-            if primitive.kind() == PrimitiveKind::NativeView {
+            if primitive.kind().splits_layers() {
                 self.insert_layer_part(&part);
                 part.clear();
                 self.insert_layer_part(&[primitive]);
@@ -239,8 +285,54 @@ impl Scene {
         let order = self
             .primitive_bounds
             .insert(bounds, max_kind, max_shared_kind);
+        self.push_layer_primitives(primitives.iter().copied(), order);
+    }
+
+    /// Pushes primitives of a layer, which share its place in the drawing order.
+    fn push_layer_primitives<'a>(
+        &mut self,
+        primitives: impl Iterator<Item = &'a Primitive>,
+        order: DrawOrder,
+    ) {
+        let first_stroke = self.strokes.len();
         for primitive in primitives {
+            // Within a group, tiles batch before meshes. Only a tile painted
+            // after a mesh in the same layer needs to start another group.
+            if self.strokes.len() > first_stroke
+                && let Primitive::Path(path) = primitive
+                && !path.is_mesh()
+            {
+                self.path_group = self.strokes.len() as u32;
+            }
             self.push_primitive(primitive, order);
+        }
+        if self.strokes.len() - first_stroke > 1 {
+            // A layer gives all its strokes the same order. In a long run of
+            // translucent strokes, even a single overlap ends a draw group.
+            // Use the same overlap ordering as outside layers to bring
+            // independent strokes together. Keep tiles and opaque runs in
+            // place, and leave the recorded layer primitives untouched.
+            let strokes = &mut self.strokes[first_stroke..];
+            for run in strokes.chunk_by_mut(|a, b| {
+                a.path_group == b.path_group && !a.is_opaque() && !b.is_opaque()
+            }) {
+                // Amortize the spatial index and sort over a substantial run.
+                if run.len() < 64 {
+                    continue;
+                }
+                let mut tree = BoundsTree::default();
+                let kind = PrimitiveKind::Stroke;
+                for stroke in run.iter_mut() {
+                    stroke.order = tree.insert(stroke.bounds, kind, kind.max_shared_kind());
+                }
+                if !run.is_sorted_by_key(|stroke| stroke.order) {
+                    run.sort_by_cached_key(|stroke| stroke.order);
+                }
+                for stroke in run {
+                    stroke.order = order;
+                }
+            }
+            self.layered_stroke_orders.push(order);
         }
     }
 
@@ -256,21 +348,15 @@ impl Scene {
         }
 
         let kind = primitive.kind();
-        if let Primitive::NativeView(native_view) = primitive.as_ref()
-            && !self
-                .native_view_paint_order
-                .iter()
-                .any(|(id, _)| *id == native_view.id)
-        {
-            self.native_view_paint_order
-                .push((native_view.id, native_view.hitbox_id));
+        if let Primitive::NativeView(native_view) = primitive.as_ref() {
+            self.record_native_view_paint(native_view.id, native_view.hitbox_id);
         }
         if let Some(&layer) = self.layer_stack.last() {
             let layer = &mut self.layers[layer];
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            layer.is_split |= kind.splits_layers();
             let index = self.layer_primitives.len();
             self.layer_primitives.push(primitive.into_owned());
             match layer.primitives.last_mut() {
@@ -294,7 +380,12 @@ impl Scene {
             Primitive::Path(path) => {
                 let mut path = path.clone();
                 path.order = order;
-                self.paths.push(path);
+                path.path_group = self.path_group;
+                if path.is_mesh() {
+                    self.strokes.push(path);
+                } else {
+                    self.paths.push(path);
+                }
             }
             Primitive::Underline(underline) => self.underlines.push(Underline {
                 order,
@@ -318,6 +409,12 @@ impl Scene {
                 order,
                 ..*native_view
             }),
+            Primitive::Composite(CompositePrimitive(composite)) => {
+                self.composites.push(PaintComposite {
+                    order,
+                    ..*composite
+                });
+            }
         }
     }
 
@@ -345,11 +442,20 @@ impl Scene {
                                 header.max_kind,
                                 header.max_shared_kind,
                             );
-                            for op in &rest[..body_len] {
-                                if let PaintOperation::Primitive(primitive) = op {
-                                    self.push_primitive(primitive, order);
-                                }
-                            }
+                            let body = rest[..body_len].iter();
+                            self.push_layer_primitives(
+                                body.filter_map(|operation| match operation {
+                                    PaintOperation::Primitive(primitive) => Some(primitive),
+                                    PaintOperation::AnimatedSprite(..)
+                                    | PaintOperation::FlatLayer(_)
+                                    | PaintOperation::StartLayer
+                                    | PaintOperation::EndLayer
+                                    | PaintOperation::StartComposite(_)
+                                    | PaintOperation::EndComposite
+                                    | PaintOperation::Child(_) => None,
+                                }),
+                                order,
+                            );
                         }
                         // Skip the layer body and its matching trailing EndLayer.
                         operations = &rest[body_len + 1..];
@@ -364,6 +470,14 @@ impl Scene {
                 }
                 PaintOperation::EndLayer => {
                     self.pop_layer();
+                    operations = rest;
+                }
+                PaintOperation::StartComposite(style) => {
+                    self.push_composite(style.opacity, style.blend_mode);
+                    operations = rest;
+                }
+                PaintOperation::EndComposite => {
+                    self.pop_composite();
                     operations = rest;
                 }
                 PaintOperation::Child(child) => {
@@ -387,11 +501,26 @@ impl Scene {
     }
 
     pub fn finish(&mut self) {
+        debug_assert!(self.open_composite.is_none(), "unbalanced composites");
+        let first_painted = std::mem::take(&mut self.native_view_paint_order);
+        self.finish_with_native_views(&first_painted);
+        self.native_view_paint_order = first_painted;
+    }
+
+    /// Finishes the scene and what it composites, keeping only the occurrences of the native views
+    /// in `first_painted` that are in there.
+    fn finish_with_native_views(&mut self, first_painted: &[(NativeViewId, HitboxId)]) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
         let keys = &mut self.sort_keys;
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
         self.paths.sort_by_key(|path| path.order);
+        // Compare compact keys so sorting doesn't repeatedly move the stroke paints.
+        if !self.strokes.is_sorted_by_key(|stroke| stroke.order) {
+            self.strokes.sort_by_cached_key(|stroke| stroke.order);
+        }
+        self.layered_stroke_orders.sort_unstable();
+        self.layered_stroke_orders.dedup();
         sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
         sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
@@ -405,7 +534,11 @@ impl Scene {
         self.surfaces.sort_by_key(|surface| surface.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
-        self.keep_first_painted_native_views();
+        self.keep_first_painted_native_views(first_painted);
+        self.composites.sort_by_key(|composite| composite.order);
+        for scene in &mut self.composited_scenes {
+            scene.finish_with_native_views(first_painted);
+        }
 
         // Sorting moved the sprites, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
@@ -423,19 +556,14 @@ impl Scene {
     /// That is the occurrence whose hitbox takes the view's mouse input. It
     /// isn't always the first in the drawing order, which depends on what each
     /// occurrence overlaps.
-    fn keep_first_painted_native_views(&mut self) {
-        let native_views = &self.native_views;
-        let is_repeated = native_views.iter().enumerate().any(|(index, native_view)| {
-            native_views[..index]
+    fn keep_first_painted_native_views(&mut self, first_painted: &[(NativeViewId, HitboxId)]) {
+        self.native_views.retain(|native_view| {
+            first_painted
                 .iter()
-                .any(|earlier| earlier.id == native_view.id)
+                .find(|(id, _)| *id == native_view.id)
+                // It isn't in there if it was added to the scene without painting it.
+                .is_none_or(|(_, hitbox_id)| *hitbox_id == native_view.hitbox_id)
         });
-        if !is_repeated {
-            return;
-        }
-        let first_painted = &self.native_view_paint_order;
-        self.native_views
-            .retain(|native_view| first_painted.contains(&(native_view.id, native_view.hitbox_id)));
     }
 
     #[cfg_attr(
@@ -453,6 +581,8 @@ impl Scene {
             quads_iter: self.quads.iter().peekable(),
             paths_start: 0,
             paths_iter: self.paths.iter().peekable(),
+            strokes_start: 0,
+            strokes_iter: self.strokes.iter().peekable(),
             underlines_start: 0,
             underlines_iter: self.underlines.iter().peekable(),
             monochrome_sprites_start: 0,
@@ -465,6 +595,8 @@ impl Scene {
             surfaces_iter: self.surfaces.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
+            composites_start: 0,
+            composites_iter: self.composites.iter().peekable(),
         }
     }
 }
@@ -509,6 +641,334 @@ fn sort_in_place<T: Copy>(
     }
 }
 
+impl Scene {
+    /// Collects the points and paints of [`Scene::strokes`], and returns the groups to draw them
+    /// in, in order. Each group belongs to one [`PrimitiveBatch::Strokes`].
+    ///
+    /// Parts of a stroke that overlap must not blend with each other. The depth buffer keeps them
+    /// from it: each stroke has its own depths, between that of the quad before it and that of
+    /// the next one. See [`StrokeGroupKind`] for what to draw with them.
+    ///
+    /// Once the strokes between two quads took all the depths between them, the next ones start
+    /// over with the first. `resets` gets the bounds of the strokes before them, whose depths
+    /// have to be set back first: see [`StrokeGroup::resets`].
+    ///
+    /// `joints` gets the parts of the fans of triangles for caps and joins, as
+    /// [`StrokePoint::FAN_PART_SHIFT`] tells. See [`mesh`](crate::path::mesh).
+    pub fn stroke_points(
+        &self,
+        paints: &mut Vec<StrokePaint>,
+        points: &mut Vec<StrokePoint>,
+        joints: &mut Vec<u32>,
+        resets: &mut Vec<Bounds<ScaledPixels>>,
+    ) -> Vec<StrokeGroup> {
+        points.reserve(self.stroke_point_count());
+        self.write_stroke_points(paints, points.len(), |p| points.push(p), joints, resets)
+    }
+
+    /// Size of the point buffer for the scene, including the sentinel after the last segment.
+    pub fn stroke_point_count(&self) -> usize {
+        if self.strokes.is_empty() {
+            return 0;
+        }
+        1 + self
+            .strokes
+            .iter()
+            .filter_map(|stroke| match &stroke.geometry {
+                PathGeometry::Mesh(mesh) => Some(mesh.point_count()),
+                PathGeometry::Tiles(_) => None,
+            })
+            .take(1 << StrokePoint::STROKE_BITS)
+            .sum::<usize>()
+    }
+
+    /// Like [`Self::stroke_points`], writing directly into a renderer buffer.
+    /// `point_count` is the number of points already in that buffer.
+    pub fn write_stroke_points(
+        &self,
+        paints: &mut Vec<StrokePaint>,
+        mut point_count: usize,
+        mut write: impl FnMut(StrokePoint),
+        joints: &mut Vec<u32>,
+        resets: &mut Vec<Bounds<ScaledPixels>>,
+    ) -> Vec<StrokeGroup> {
+        let mut groups: Vec<StrokeGroup> = Vec::new();
+        if self.strokes.is_empty() {
+            return groups;
+        }
+        let depth_scale = quad_depth_scale(self.quads.len());
+        // The smallest difference between depths.
+        let step = 1. / (1 << 24) as f32;
+        // How many of them are between two quads. Rasterizers may be off by one, so what one
+        // stroke draws is at least two away from what another one does, and from the quads.
+        let steps = (((1 << 24) as f32 * depth_scale) as u32).saturating_sub(STROKE_DEPTH_MARGIN);
+        let mut quad_cursor = 0;
+        // The steps that the strokes since the last quad took.
+        let mut steps_taken = 0_u32;
+        // The draw order of the strokes that share the last of those steps, whether there is room
+        // below them for edges that fall off.
+        let mut span: Option<(DrawOrder, bool)> = None;
+        // Strokes within a layer can overlap even at the same draw order. Keep their
+        // bounds separate so a stroke in the gap between two others can share their
+        // depth. Bound the cost of searching a long run by combining only the tail.
+        const MAX_LAYER_BOUNDS: usize = 128;
+        let mut layer_bounds: Vec<Bounds<ScaledPixels>> = Vec::new();
+        // A stroke uses at most one translucent span. Skip recording
+        // reset rectangles if even the whole scene fits between two quads.
+        let may_reset = self.strokes.len() > (steps / STROKE_DEPTH_SPAN) as usize;
+        // The bounds of the strokes since the last quad whose depths weren't set back yet, and
+        // those in `resets` that the next group has to set back.
+        let mut drawn: Vec<Bounds<ScaledPixels>> = Vec::new();
+        let mut reset = resets.len()..resets.len();
+        for batch in self.batches() {
+            let strokes = match batch {
+                PrimitiveBatch::Quads(range) => {
+                    quad_cursor += range.len() as u32;
+                    steps_taken = 0;
+                    span = None;
+                    // All that follows is above the depths of these.
+                    drawn.clear();
+                    reset = resets.len()..resets.len();
+                    continue;
+                }
+                PrimitiveBatch::Strokes(range) => range,
+                PrimitiveBatch::Shadows(_)
+                | PrimitiveBatch::Paths(_)
+                | PrimitiveBatch::Underlines(_)
+                | PrimitiveBatch::MonochromeSprites { .. }
+                | PrimitiveBatch::SubpixelSprites { .. }
+                | PrimitiveBatch::PolychromeSprites { .. }
+                | PrimitiveBatch::Surfaces(_)
+                | PrimitiveBatch::NativeViews(_)
+                | PrimitiveBatch::Composites(_) => continue,
+            };
+            // What is between two batches is drawn between their strokes, so a group is of one.
+            let mut first_group = groups.len();
+            // The draw order of the last stroke of this batch.
+            let mut group_order = None;
+            let mut simple_tail = None;
+            for index in strokes {
+                let stroke = &self.strokes[index];
+                let PathGeometry::Mesh(mesh) = &stroke.geometry else {
+                    continue;
+                };
+                let is_opaque = stroke.is_opaque();
+                let offset = stroke.offset;
+                let mask = stroke.paint.content_mask.bounds;
+                let layered = self
+                    .layered_stroke_orders
+                    .binary_search(&stroke.order)
+                    .is_ok();
+                // Only layer overlap and depth resets need clipped bounds.
+                let bounds = (layered || may_reset).then(|| {
+                    let mut bounds = mesh.painted_bounds();
+                    bounds.origin += offset.map(ScaledPixels);
+                    bounds.intersect(&mask)
+                });
+                // Strokes with the same draw order share their depths, as they don't overlap:
+                // except for those of a layer, which may. One that does is above the others.
+                let (shares, overlaps) = match span {
+                    Some((order, falls)) if order == stroke.order => {
+                        let overlaps = bounds.is_some_and(|bounds| {
+                            layer_bounds.iter().any(|prior| prior.intersects(&bounds))
+                        });
+                        (!overlaps && (is_opaque || falls), overlaps)
+                    }
+                    Some(_) | None => (false, false),
+                };
+                if overlaps {
+                    // It isn't drawn together with them either.
+                    group_order = None;
+                }
+                if !shares {
+                    span = Some((stroke.order, !is_opaque));
+                    layer_bounds.clear();
+                    let taken = if is_opaque {
+                        STROKE_FLAT_DEPTH_SPAN
+                    } else {
+                        STROKE_DEPTH_SPAN
+                    };
+                    steps_taken = if steps_taken.saturating_add(taken) <= steps {
+                        steps_taken + taken
+                    } else if taken <= steps {
+                        // They ran out, so this stroke starts over, in a group that first sets
+                        // back the depths of all that was drawn with them.
+                        debug_assert!(may_reset);
+                        resets.append(&mut drawn);
+                        reset.end = resets.len();
+                        first_group = groups.len();
+                        taken
+                    } else {
+                        // There is no room for even one. What follows is above what is drawn
+                        // without, until a stroke that takes fewer starts over.
+                        u32::MAX
+                    };
+                }
+                if layered && let Some(bounds) = bounds {
+                    if let Some(tail) = layer_bounds.get_mut(MAX_LAYER_BOUNDS - 1) {
+                        *tail = tail.join(&bounds);
+                    } else {
+                        layer_bounds.push(bounds);
+                    }
+                }
+                let (kind, depth, edge_depth) = if steps_taken <= steps {
+                    let depth = quad_cursor as f32 * depth_scale + steps_taken as f32 * step;
+                    let kind = if is_opaque {
+                        StrokeGroupKind::Opaque
+                    } else {
+                        StrokeGroupKind::Translucent
+                    };
+                    (kind, depth, depth - STROKE_DEPTH_MARGIN as f32 * step)
+                } else {
+                    // The stroke is still above the ones before it, but where it overlaps itself,
+                    // it is drawn twice. It is as deep as the next quad, which hides it.
+                    let depth = quad_depth(quad_cursor, depth_scale);
+                    (StrokeGroupKind::Blended, depth, depth)
+                };
+                let radius = mesh.radius();
+                // Match the paint limit used by stroke_point_count.
+                if paints.len() >= 1 << StrokePoint::STROKE_BITS {
+                    continue;
+                }
+                // The index of the point is all that there is room for below the part of a fan,
+                // and such a stroke isn't drawn right without its fans.
+                let has_fans = point_count + mesh.point_count() <= 1 << StrokePoint::FAN_PART_SHIFT;
+                let (kind, edge_depth) = match kind {
+                    StrokeGroupKind::Translucent if !has_fans => (StrokeGroupKind::Blended, depth),
+                    StrokeGroupKind::Opaque
+                    | StrokeGroupKind::Translucent
+                    | StrokeGroupKind::Blended => (kind, edge_depth),
+                };
+                let paint = paints.len() as u32;
+                paints.push(StrokePaint {
+                    bounds: stroke.paint.bounds,
+                    color: stroke.paint.color,
+                    radius,
+                    depth,
+                    edge_depth,
+                    miter_limit: mesh.miter_limit(),
+                    shape: mesh.shape()
+                        | match kind {
+                            StrokeGroupKind::Opaque | StrokeGroupKind::Blended => StrokePaint::FLAT,
+                            StrokeGroupKind::Translucent => 0,
+                        },
+                });
+                let first = point_count;
+                mesh.write_points(offset, paint, &mut write);
+                point_count += mesh.point_count();
+                let first_joint = joints.len();
+                match kind {
+                    StrokeGroupKind::Translucent => mesh.fans(first as u32, joints),
+                    StrokeGroupKind::Opaque | StrokeGroupKind::Blended => {}
+                }
+                match kind {
+                    StrokeGroupKind::Opaque | StrokeGroupKind::Translucent => {
+                        if may_reset && let Some(bounds) = bounds {
+                            drawn.push(bounds);
+                        }
+                    }
+                    // Leaves the depths as they are.
+                    StrokeGroupKind::Blended => {}
+                }
+                let simple_edges = mesh.simple_edges()
+                    && matches!(stroke.paint.color.tag, BackgroundTag::Solid)
+                    && (kind == StrokeGroupKind::Translucent
+                        || (kind == StrokeGroupKind::Opaque && radius < StrokePaint::NARROW));
+                // Where edges are drawn once for all of the group, those of strokes that may
+                // overlap are drawn one after the other.
+                const MIN_SIMPLE_POINTS: usize = 1024;
+                let mut start = index;
+                let mut first_point = first;
+                let mut joins_group = groups[first_group..].last().is_some_and(|group| {
+                    group.mask == mask
+                        && group.kind == kind
+                        && match kind {
+                            StrokeGroupKind::Opaque => {
+                                simple_edges
+                                    || !group.simple_edges
+                                    || group.points.len() < MIN_SIMPLE_POINTS
+                            }
+                            StrokeGroupKind::Translucent | StrokeGroupKind::Blended => {
+                                group_order == Some(stroke.order)
+                            }
+                        }
+                });
+                // Split off a run of simple opaque strokes only once it is
+                // long enough to use the smaller shader. These strokes have
+                // no middles or fans, so only the point and stroke ranges
+                // move. Short runs stay in the general draw.
+                if joins_group
+                    && kind == StrokeGroupKind::Opaque
+                    && simple_edges
+                    && let Some(group) = groups.last_mut()
+                    && !group.simple_edges
+                {
+                    let (run, point, wide) =
+                        *simple_tail.get_or_insert((index, first, group.wide_uncut));
+                    if point_count - point >= MIN_SIMPLE_POINTS {
+                        group.strokes.end = run;
+                        group.points.end = point;
+                        group.wide_uncut = wide;
+                        start = run;
+                        first_point = point;
+                        joins_group = false;
+                    }
+                } else {
+                    simple_tail = None;
+                }
+                if !joins_group {
+                    groups.push(StrokeGroup {
+                        simple_edges: true,
+                        wide_uncut: true,
+                        strokes: start..index,
+                        points: first_point..first,
+                        joints: first_joint..first_joint,
+                        middles: first_point..first_point,
+                        middle_joints: first_joint..first_joint,
+                        resets: std::mem::replace(&mut reset, resets.len()..resets.len()),
+                        kind,
+                        mask,
+                    });
+                }
+                group_order = Some(stroke.order);
+                let Some(group) = groups.last_mut() else {
+                    continue;
+                };
+                group.wide_uncut &= mesh.wide_uncut();
+                group.simple_edges &= simple_edges;
+                group.strokes.end = index + 1;
+                group.points.end = point_count;
+                group.joints.end = joints.len();
+                // Narrow strokes have no middles.
+                if radius >= StrokePaint::NARROW {
+                    if group.middles.is_empty() {
+                        group.middles.start = first;
+                        group.middle_joints.start = first_joint;
+                    }
+                    group.middles.end = point_count;
+                    group.middle_joints.end = joints.len();
+                }
+            }
+        }
+        // Each segment looks at the two points after the one it starts at.
+        write(StrokePoint::default());
+        groups
+    }
+}
+
+/// How many depth steps are between what a stroke draws and what another one or a quad does, and
+/// between what it covers entirely and its edges.
+const STROKE_DEPTH_MARGIN: u32 = 4;
+
+/// How many depth steps a stroke takes: two for each of [`StrokePaint::LEVELS`] that its edges
+/// fall off by, a sixteenth of that for their outsides, and the margins around them.
+const STROKE_DEPTH_SPAN: u32 =
+    2 * StrokePaint::LEVELS + StrokePaint::LEVELS / 8 + 3 * STROKE_DEPTH_MARGIN;
+
+/// How many depth steps a stroke takes whose edges are all at one depth: the margins below them,
+/// between them and what the stroke covers entirely, and above that.
+const STROKE_FLAT_DEPTH_SPAN: u32 = 3 * STROKE_DEPTH_MARGIN;
+
 /// The depth step between consecutive quads in a frame with `quad_count` quads.
 pub fn quad_depth_scale(quad_count: usize) -> f32 {
     let denominator = (quad_count.min((1 << 24) - 1) + 1).next_power_of_two();
@@ -533,15 +993,35 @@ enum PrimitiveKind {
     #[default]
     Quad,
     Path,
+    /// A path that is drawn as a mesh. See [`PathGeometry::Mesh`].
+    Stroke,
     Underline,
     MonochromeSprite,
     SubpixelSprite,
     PolychromeSprite,
     Surface,
+    Composite,
     NativeView,
 }
 
 impl PrimitiveKind {
+    /// Whether what a layer paints after a primitive of this kind has to be drawn above it. For
+    /// other kinds, a layer draws its primitives by kind.
+    fn splits_layers(self) -> bool {
+        match self {
+            Self::Composite | Self::NativeView => true,
+            Self::Shadow
+            | Self::Quad
+            | Self::Path
+            | Self::Stroke
+            | Self::Underline
+            | Self::MonochromeSprite
+            | Self::SubpixelSprite
+            | Self::PolychromeSprite
+            | Self::Surface => false,
+        }
+    }
+
     /// We guarantee that overlapping primitives are drawn in paint order.
     /// But, to improve GPU draw batching, the renderer sorts primitives that
     /// share a draw order by kind, then by atlas texture, and only then in
@@ -550,6 +1030,8 @@ impl PrimitiveKind {
     /// one returned here. Otherwise, it needs a new draw order.
     fn max_shared_kind(self) -> Self {
         match self {
+            // Strokes that overlap need different draw orders, which their depths come from.
+            Self::Stroke => Self::Path,
             Self::MonochromeSprite => Self::Underline,
             Self::SubpixelSprite => Self::MonochromeSprite,
             Self::PolychromeSprite => Self::SubpixelSprite,
@@ -558,13 +1040,14 @@ impl PrimitiveKind {
             | Self::Path
             | Self::Underline
             | Self::Surface
+            | Self::Composite
             | Self::NativeView) => kind,
         }
     }
 }
 
 /// Precomputed summary for a non-nested layer whose body holds only non-empty,
-/// non-native-view primitives, enabling single-pass replay without re-scanning bounds.
+/// primitives that don't split layers, enabling single-pass replay without re-scanning bounds.
 #[derive(Clone, Copy)]
 pub(crate) struct FlatLayerHeader {
     bounds: Bounds<ScaledPixels>,
@@ -580,6 +1063,8 @@ pub(crate) enum PaintOperation<C = ()> {
     StartLayer,
     FlatLayer(FlatLayerHeader),
     EndLayer,
+    StartComposite(CompositeStyle),
+    EndComposite,
     Child(C),
 }
 
@@ -624,7 +1109,7 @@ impl OpenLayer {
             return;
         }
         let kind = primitive.kind();
-        if kind == PrimitiveKind::NativeView {
+        if kind.splits_layers() {
             self.flat = false;
             return;
         }
@@ -667,6 +1152,7 @@ pub enum Primitive {
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
+    Composite(CompositePrimitive),
 }
 
 #[expect(missing_docs)]
@@ -675,6 +1161,7 @@ impl Primitive {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
             Primitive::Quad(_) => PrimitiveKind::Quad,
+            Primitive::Path(path) if path.is_mesh() => PrimitiveKind::Stroke,
             Primitive::Path(_) => PrimitiveKind::Path,
             Primitive::Underline(_) => PrimitiveKind::Underline,
             Primitive::MonochromeSprite(_) => PrimitiveKind::MonochromeSprite,
@@ -682,6 +1169,7 @@ impl Primitive {
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
+            Primitive::Composite(_) => PrimitiveKind::Composite,
         }
     }
 
@@ -696,6 +1184,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
+            Primitive::Composite(composite) => &composite.0.content_mask.bounds,
         }
     }
 
@@ -709,7 +1198,8 @@ impl Primitive {
             | Primitive::Underline(_)
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
-            | Primitive::NativeView(_) => TransformationMatrix::unit(),
+            | Primitive::NativeView(_)
+            | Primitive::Composite(_) => TransformationMatrix::unit(),
         }
     }
 
@@ -730,6 +1220,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
+            Primitive::Composite(composite) => &composite.0.content_mask,
         }
     }
 }
@@ -748,6 +1239,8 @@ struct BatchIterator<'a> {
     quads_iter: Peekable<slice::Iter<'a, Quad>>,
     paths_start: usize,
     paths_iter: Peekable<slice::Iter<'a, PaintedPath>>,
+    strokes_start: usize,
+    strokes_iter: Peekable<slice::Iter<'a, PaintedPath>>,
     underlines_start: usize,
     underlines_iter: Peekable<slice::Iter<'a, Underline>>,
     monochrome_sprites_start: usize,
@@ -760,22 +1253,31 @@ struct BatchIterator<'a> {
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
+    composites_start: usize,
+    composites_iter: Peekable<slice::Iter<'a, PaintComposite>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
     type Item = PrimitiveBatch;
 
     fn next(&mut self) -> Option<Self::Item> {
+        // A stroke may need tiles instead of a mesh. Merge both streams in
+        // paint order within a layer, stopping a batch at each change of renderer.
+        let path_key = |path: &PaintedPath| (path.order, path.path_group);
+        let next_tile = self.paths_iter.peek().copied().map(path_key);
+        let next_mesh = self.strokes_iter.peek().copied().map(path_key);
+        let next_path = match (next_tile, next_mesh) {
+            (Some(tile), Some(mesh)) if mesh < tile => (Some(mesh.0), PrimitiveKind::Stroke),
+            (Some(tile), _) => (Some(tile.0), PrimitiveKind::Path),
+            (None, mesh) => (mesh.map(|key| key.0), PrimitiveKind::Stroke),
+        };
         let mut orders_and_kinds = [
             (
                 self.shadows_iter.peek().map(|s| s.order),
                 PrimitiveKind::Shadow,
             ),
             (self.quads_iter.peek().map(|q| q.order), PrimitiveKind::Quad),
-            (
-                self.paths_iter.peek().map(|path| path.order),
-                PrimitiveKind::Path,
-            ),
+            next_path,
             (
                 self.underlines_iter.peek().map(|u| u.order),
                 PrimitiveKind::Underline,
@@ -801,6 +1303,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                     .peek()
                     .map(|native_view| native_view.order),
                 PrimitiveKind::NativeView,
+            ),
+            (
+                self.composites_iter.peek().map(|composite| composite.order),
+                PrimitiveKind::Composite,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -848,13 +1354,33 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.paths_iter.next();
                 while self
                     .paths_iter
-                    .next_if(|path| (path.order, batch_kind) < max_order_and_kind)
+                    .next_if(|path| {
+                        (path.order, batch_kind) < max_order_and_kind
+                            && next_mesh.is_none_or(|mesh| path_key(path) <= mesh)
+                    })
                     .is_some()
                 {
                     paths_end += 1;
                 }
                 self.paths_start = paths_end;
                 Some(PrimitiveBatch::Paths(paths_start..paths_end))
+            }
+            PrimitiveKind::Stroke => {
+                let strokes_start = self.strokes_start;
+                let mut strokes_end = strokes_start + 1;
+                self.strokes_iter.next();
+                while self
+                    .strokes_iter
+                    .next_if(|stroke| {
+                        (stroke.order, batch_kind) < max_order_and_kind
+                            && next_tile.is_none_or(|tile| path_key(stroke) < tile)
+                    })
+                    .is_some()
+                {
+                    strokes_end += 1;
+                }
+                self.strokes_start = strokes_end;
+                Some(PrimitiveBatch::Strokes(strokes_start..strokes_end))
             }
             PrimitiveKind::Underline => {
                 let underlines_start = self.underlines_start;
@@ -963,6 +1489,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                     native_views_start..native_views_end,
                 ))
             }
+            PrimitiveKind::Composite => {
+                let composites_start = self.composites_start;
+                let mut composites_end = composites_start + 1;
+                self.composites_iter.next();
+                while self
+                    .composites_iter
+                    .next_if(|composite| (composite.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    composites_end += 1;
+                }
+                self.composites_start = composites_end;
+                Some(PrimitiveBatch::Composites(composites_start..composites_end))
+            }
         }
     }
 }
@@ -980,6 +1520,8 @@ pub enum PrimitiveBatch {
     Shadows(Range<usize>),
     Quads(Range<usize>),
     Paths(Range<usize>),
+    /// Indices into [`Scene::strokes`]. See [`Scene::stroke_points`] for how to draw them.
+    Strokes(Range<usize>),
     Underlines(Range<usize>),
     MonochromeSprites {
         texture_id: AtlasTextureId,
@@ -996,6 +1538,8 @@ pub enum PrimitiveBatch {
     },
     Surfaces(Range<usize>),
     NativeViews(Range<usize>),
+    /// Indices into [`Scene::composites()`].
+    Composites(Range<usize>),
 }
 
 impl PrimitiveBatch {
@@ -1005,6 +1549,7 @@ impl PrimitiveBatch {
             Self::Shadows(range) => format!("shadows ({})", range.len()),
             Self::Quads(range) => format!("quads ({})", range.len()),
             Self::Paths(range) => format!("paths ({})", range.len()),
+            Self::Strokes(range) => format!("strokes ({})", range.len()),
             Self::Underlines(range) => format!("underlines ({})", range.len()),
             Self::MonochromeSprites { texture_id, range } => {
                 format!(
@@ -1029,6 +1574,7 @@ impl PrimitiveBatch {
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
+            Self::Composites(range) => format!("composites ({})", range.len()),
         }
     }
 }
@@ -1168,6 +1714,22 @@ impl SpriteAnimation {
             sprite_index: usize::MAX,
         }
     }
+
+    /// Contains the sprite with these bounds at any time.
+    fn reach(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        self.transformation
+            .reach(bounds, self.center, self.scale_factor)
+    }
+
+    /// Converts the animation of an element drawn in `space` to apply to its scaled sprite.
+    pub(crate) fn in_element_space(self, space: ElementSpace) -> Self {
+        Self {
+            // The scale factor below applies to the center too.
+            center: space.point_to_window(self.center) / space.scale,
+            scale_factor: self.scale_factor * space.scale,
+            ..self
+        }
+    }
 }
 
 impl From<MonochromeSprite> for Primitive {
@@ -1305,7 +1867,10 @@ pub struct PathPaint {
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Background,
     pub even_odd: PaddedBool32,
-    pub pad: u32, // align to 8 bytes
+    /// If this isn't zero, the path is a stroke. It covers everything within this distance of the
+    /// curves, which are straight segments. Some can be cut off or be quadrilaterals instead; see
+    /// `PathCurve`.
+    pub stroke_radius: ScaledPixels,
 }
 
 #[derive(Clone, Debug)]
@@ -1313,40 +1878,252 @@ pub struct PathPaint {
 #[expect(missing_docs)]
 pub struct PaintedPath {
     order: DrawOrder,
-    bounds: Bounds<ScaledPixels>,
-    tiles: Rc<PathTiles>,
+    /// Within a draw order, each group draws its tiles before its meshes.
+    path_group: u32,
+    pub(crate) bounds: Bounds<ScaledPixels>,
+    geometry: PathGeometry,
+    /// How far the path has moved since `geometry` was computed.
+    offset: Point<f32>,
     paint: PathPaint,
+}
+
+/// What the GPU draws a path from.
+#[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
+enum PathGeometry {
+    /// Curves, or segments of a stroke, listed for each tile.
+    Tiles(Rc<PathTiles>),
+    /// Segments of a stroke that are each drawn by themselves.
+    Mesh(Rc<StrokeMesh>),
+}
+
+/// Strokes that are drawn together: first what they cover entirely, then their edges.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrokeGroup {
+    /// The indices of the strokes in [`Scene::strokes`]. Unless they are
+    /// [`StrokeGroupKind::Opaque`], they don't overlap each other.
+    pub strokes: Range<usize>,
+    /// The indices of their points, in what [`Scene::stroke_points`] collected. A segment starts
+    /// at each of them, unless it is [`StrokePoint::SKIPPED`].
+    pub points: Range<usize>,
+    /// Where the parts of their fans for caps and joins are, in what [`Scene::stroke_points`]
+    /// collected.
+    pub joints: Range<usize>,
+    /// The points whose middles are drawn before the edges of this group, and where the parts
+    /// of their fans are: those of its strokes, without the ones at its start and at its end
+    /// that are too narrow to cover a pixel entirely.
+    pub middles: Range<usize>,
+    /// See [`StrokeGroup::middles`].
+    pub middle_joints: Range<usize>,
+    /// Where the bounds of the strokes before this group are, in what [`Scene::stroke_points`]
+    /// collected, whose depths this group starts over with. Before drawing it, set the depth
+    /// back to zero in every pixel of them in which a stroke wrote one: nothing that is drawn
+    /// later is below the strokes that did. Empty for most groups.
+    pub resets: Range<usize>,
+    /// Every stroke has a radius of at least 2.5 device pixels and none
+    /// of its joins are beveled or clipped.
+    pub wide_uncut: bool,
+    /// The edges of these solid-color strokes need no tests for clipped
+    /// joins, reversals or a cap beside another segment. For opaque
+    /// strokes this also requires that no segment has a solid middle.
+    pub simple_edges: bool,
+    /// What to draw for them.
+    pub kind: StrokeGroupKind,
+    /// What the strokes are clipped to.
+    pub mask: Bounds<ScaledPixels>,
+}
+
+/// What to draw for the strokes of a [`StrokeGroup`], with the depth test that quads use.
+///
+/// Each segment and each fan has triangles for its middle, which are at [`StrokePaint::depth`],
+/// and triangles for its edges, which fall off below [`StrokePaint::edge_depth`] towards the
+/// outside of the stroke.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrokeGroupKind {
+    /// Nothing shows through what the strokes cover entirely. They can overlap each other.
+    ///
+    /// Draw the middles without blending, writing depth. Then draw the edges, blended, without
+    /// writing depth. Each stroke's are all at one depth below its middles, so none is drawn over
+    /// what its stroke or a later one covers entirely. Where edges overlap, each covers its part
+    /// of the pixel.
+    Opaque,
+    /// The strokes show what is below them, so no pixel may be drawn twice.
+    ///
+    /// Draw the middles, blended, writing depth. They are all at the same depth, so the depth
+    /// test leaves out what was drawn before. Draw the edges twice. First keep the
+    /// greatest depth in each pixel. Then blend only at that depth and mark the pixel
+    /// in the stencil so ties blend only once. The group needs a fresh stencil mark
+    /// or the depth pass must clear the old mark where it writes.
+    Translucent,
+    /// There are too few depths between two quads for a stroke, or it has more points than fans
+    /// can tell apart, so all of it is at [`StrokePaint::depth`]. Draw the middles and then the
+    /// edges once, blended, without writing depth or looking at the stencil. Where a stroke
+    /// overlaps itself, it is drawn twice.
+    Blended,
+}
+
+impl StrokeGroup {
+    /// The left, top, width and height of the pixels in a target of the given size whose centers
+    /// are in the mask, or nothing if there are none.
+    pub fn scissor(&self, target: Size<DevicePixels>) -> Option<[u32; 4]> {
+        let pixels = |edge: ScaledPixels, limit: DevicePixels| {
+            ((edge.0 - 0.5).ceil().max(0.) as u32).min(limit.0.max(0) as u32)
+        };
+        let (left, top) = (
+            pixels(self.mask.origin.x, target.width),
+            pixels(self.mask.origin.y, target.height),
+        );
+        let corner = self.mask.bottom_right();
+        let (right, bottom) = (
+            pixels(corner.x, target.width),
+            pixels(corner.y, target.height),
+        );
+        (right > left && bottom > top).then(|| [left, top, right - left, bottom - top])
+    }
 }
 
 #[expect(missing_docs)]
 impl PaintedPath {
-    /// Bins `path` into tiles, to be filled with `color` within `content_mask`.
+    /// Bins `path` into tiles, to be filled with `color` within `content_mask`. Every renderer
+    /// draws these.
     pub fn new(
         path: Path,
         scale_factor: f32,
         content_mask: ContentMask<Pixels>,
         color: Background,
     ) -> Self {
+        Self::build(path, scale_factor, content_mask, color, false)
+    }
+
+    /// The same for a renderer that draws strokes as segments, which is far less work than
+    /// binning them: see [`PlatformWindow::draws_stroke_segments`]. Another renderer draws
+    /// nothing for a stroke that is made this way. Fills are binned into tiles all the same.
+    ///
+    /// Segments don't add up what a stroke covers of a pixel, as tiles do. Where parts of one
+    /// stroke that aren't next to each other have an edge in the same pixel, each covers its
+    /// share of what the other one left of it, which is a little off where the stroke lies
+    /// right beside or over itself.
+    ///
+    /// [`PlatformWindow::draws_stroke_segments`]: crate::PlatformWindow::draws_stroke_segments
+    pub fn with_stroke_segments(
+        path: Path,
+        scale_factor: f32,
+        content_mask: ContentMask<Pixels>,
+        color: Background,
+    ) -> Self {
+        Self::build(path, scale_factor, content_mask, color, true)
+    }
+
+    fn build(
+        path: Path,
+        scale_factor: f32,
+        content_mask: ContentMask<Pixels>,
+        color: Background,
+        draws_stroke_segments: bool,
+    ) -> Self {
         let content_mask = content_mask.scale(scale_factor);
-        let mut tiles = path.bin(scale_factor);
+        // The mask can be huge as well.
+        let target = content_mask.bounds.intersect(&largest_render_target());
+        let even_odd = path.even_odd().into();
+        let stroke_radius = ScaledPixels(path.stroke_radius() * scale_factor);
+        if draws_stroke_segments && let Some(mesh) = path.mesh(scale_factor, content_mask.bounds) {
+            // Only gradients and patterns span the bounds of the path, and those of a stroke take
+            // a while to find.
+            let bounds = match color.tag {
+                BackgroundTag::Solid => mesh.painted_bounds(),
+                BackgroundTag::LinearGradient
+                | BackgroundTag::PatternSlash
+                | BackgroundTag::Checkerboard => {
+                    path.stroke_bounds(scale_factor).unwrap_or_default()
+                }
+            };
+            return Self {
+                order: 0,
+                path_group: 0,
+                bounds: mesh.painted_bounds().intersect(&target),
+                offset: Point::default(),
+                paint: PathPaint {
+                    bounds,
+                    content_mask,
+                    color,
+                    even_odd,
+                    stroke_radius,
+                },
+                geometry: PathGeometry::Mesh(Rc::new(mesh)),
+            };
+        }
+        let mut tiles = path.bin(scale_factor, content_mask.bounds);
         tiles.retain_visible(content_mask.bounds);
         let paint = PathPaint {
             bounds: tiles.bounds(),
             content_mask,
             color,
-            even_odd: path.even_odd().into(),
-            pad: 0,
+            even_odd,
+            stroke_radius,
         };
         Self {
             order: 0,
-            bounds: tiles.painted_bounds(),
-            tiles: Rc::new(tiles),
+            path_group: 0,
+            bounds: tiles.painted_bounds(target),
+            geometry: PathGeometry::Tiles(Rc::new(tiles)),
+            offset: Point::default(),
             paint,
         }
     }
 
+    /// Whether the GPU draws each of its segments by itself, instead of tiles.
+    fn is_mesh(&self) -> bool {
+        match self.geometry {
+            PathGeometry::Tiles(_) => false,
+            PathGeometry::Mesh(_) => true,
+        }
+    }
+
+    /// Whether nothing shows through it where it covers a pixel entirely.
+    fn is_opaque(&self) -> bool {
+        let color = &self.paint.color;
+        match color.tag {
+            BackgroundTag::Solid => color.solid.a >= 1.,
+            BackgroundTag::LinearGradient => color.colors.iter().all(|stop| stop.color.a >= 1.),
+            BackgroundTag::PatternSlash | BackgroundTag::Checkerboard => false,
+        }
+    }
+
+    /// Moves the path, but not its content mask.
+    fn move_by(&mut self, offset: Point<ScaledPixels>) {
+        let Self {
+            bounds,
+            offset: total_offset,
+            paint,
+            order: _,
+            path_group: _,
+            geometry: _,
+        } = self;
+        bounds.origin += offset;
+        *total_offset += offset.map(|offset| offset.0);
+        paint.bounds.origin += offset;
+    }
+
     pub fn tile_count(&self) -> usize {
-        self.tiles.tiles().len()
+        match &self.geometry {
+            PathGeometry::Tiles(tiles) => tiles.tiles().len(),
+            PathGeometry::Mesh(_) => 0,
+        }
+    }
+
+    pub fn segment_count(&self) -> usize {
+        match &self.geometry {
+            PathGeometry::Tiles(_) => 0,
+            PathGeometry::Mesh(mesh) => mesh.segment_count(),
+        }
+    }
+
+    /// Whether it is a stroke whose pieces aren't all round. These need a different shader.
+    pub fn is_shaped(&self) -> bool {
+        match &self.geometry {
+            PathGeometry::Tiles(tiles) => tiles.is_shaped(),
+            PathGeometry::Mesh(_) => false,
+        }
     }
 
     pub fn append_to(
@@ -1355,15 +2132,34 @@ impl PaintedPath {
         curves: &mut Vec<PathCurve>,
         tiles: &mut Vec<PathTile>,
     ) {
-        let paint_index = paints.len() as u32;
+        let PathGeometry::Tiles(own_tiles) = &self.geometry else {
+            return;
+        };
+        let path_group = paints.len() as u32;
         let curve_start = curves.len() as u32;
         paints.push(self.paint);
-        curves.extend_from_slice(self.tiles.curves());
-        tiles.extend(self.tiles.tiles().iter().map(|tile| PathTile {
-            paint: paint_index,
+        curves.extend_from_slice(own_tiles.curves());
+        let added_curves = &mut curves[curve_start as usize..];
+        let first_tile = tiles.len();
+        tiles.extend(own_tiles.tiles().iter().map(|tile| PathTile {
+            paint: path_group,
             curve_start: curve_start + tile.curve_start,
             ..*tile
         }));
+        if self.offset != Point::default() {
+            let offset = self.offset;
+            for curve in added_curves {
+                curve.p0 += offset;
+                curve.p1 += offset;
+            }
+            for tile in &mut tiles[first_tile..] {
+                tile.top_left += offset;
+                tile.bottom_right += offset;
+                tile.reference += offset;
+                tile.curves_top_left += offset;
+                tile.curves_bottom_right += offset;
+            }
+        }
     }
 }
 
@@ -1403,6 +2199,388 @@ mod tests {
             thickness: ScaledPixels(1.),
             wavy: false.into(),
         }
+    }
+
+    #[test]
+    fn separate_fills_and_outlines_take_two_batches() -> anyhow::Result<()> {
+        use crate::{PathBuilder, black, px};
+
+        let mut scene = Scene::default();
+        for x in [10., 50., 90.] {
+            for mut path in [PathBuilder::fill(), PathBuilder::stroke(px(2.))] {
+                path.move_to(point(px(x), px(10.)));
+                path.line_to(point(px(x + 10.), px(20.)));
+                path.line_to(point(px(x), px(30.)));
+                path.close();
+                scene.insert_primitive(PaintedPath::with_stroke_segments(
+                    path.build()?,
+                    1.,
+                    ContentMask {
+                        bounds: Bounds::new(Point::default(), size(px(120.), px(50.))),
+                    },
+                    black().opacity(0.5).into(),
+                ));
+            }
+        }
+        scene.finish();
+        let batches = scene.batches().collect::<Vec<_>>();
+        assert_eq!(batches.len(), 2, "{batches:?}");
+        assert_eq!(scene.paths.len(), 3);
+        assert_eq!(scene.strokes.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn appending_strokes_preserves_point_indices_and_normalizes_every_segment() -> anyhow::Result<()>
+    {
+        use crate::{PathBuilder, black, px};
+
+        let mut paints = Vec::new();
+        let mut points = Vec::new();
+        let mut joints = Vec::new();
+        let mut resets = Vec::new();
+        // Exercise every tail length with zero, one and two groups of four.
+        for count in 2..=10 {
+            let mut scene = Scene::default();
+            let mut path = PathBuilder::stroke(px(2.));
+            path.move_to(point(px(10.), px(10.)));
+            for i in 1..count {
+                path.line_to(point(
+                    px(10. + 3. * i as f32),
+                    px(if i % 2 == 0 { 10. } else { 14. }),
+                ));
+            }
+            scene.insert_primitive(PaintedPath::with_stroke_segments(
+                path.build()?,
+                1.,
+                ContentMask {
+                    bounds: Bounds::new(Point::default(), size(px(64.), px(32.))),
+                },
+                black().opacity(0.5).into(),
+            ));
+            scene.finish();
+
+            let stroke = paints.len() as u32;
+            let start = points.len();
+            let end = start + count;
+            let groups = scene.stroke_points(&mut paints, &mut points, &mut joints, &mut resets);
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].points, start..end);
+            assert_eq!(groups[0].middles, start..end);
+            assert_eq!(points.len(), end + 1);
+            assert_eq!(points[end], StrokePoint::default());
+            for (i, segment) in points[start..end - 1].iter().enumerate() {
+                assert_eq!(segment.stroke, stroke);
+                assert_eq!(segment.length, 5.);
+                assert_eq!(
+                    segment.direction,
+                    point(0.6, if i % 2 == 0 { 0.8 } else { -0.8 })
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gentle_miters_use_the_turn_bound_but_keep_the_tip() -> anyhow::Result<()> {
+        use crate::{LineJoin, PathBuilder, PathStyle, StrokeOptions, black, px};
+        let mut scene = Scene::default();
+        for y in [60., 124.] {
+            let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: 20.,
+                line_join: LineJoin::Miter,
+                miter_limit: 8.,
+                ..Default::default()
+            }));
+            path.move_to(point(px(10.), px(y + 28.)));
+            path.line_to(point(px(60.), px(y)));
+            path.line_to(point(px(110.), px(y + 28.)));
+            scene.insert_primitive(PaintedPath::with_stroke_segments(
+                path.build()?,
+                1.,
+                ContentMask {
+                    bounds: Bounds::new(Point::default(), size(px(128.), px(180.))),
+                },
+                black().opacity(0.5).into(),
+            ));
+        }
+        scene.finish();
+        assert_eq!(scene.strokes.len(), 2);
+        // The tip projects more than one radius from the center line.
+        let top = scene.strokes[0].bounds.origin.y.0;
+        assert!((47. ..48.55).contains(&top), "{top}");
+        assert_eq!(scene.strokes[0].order, scene.strokes[1].order);
+        Ok(())
+    }
+
+    #[test]
+    fn stroke_groups_only_skip_corner_work_when_all_segments_allow_it() -> anyhow::Result<()> {
+        use crate::{LineCap, LineJoin, PathBuilder, PathStyle, StrokeOptions, black, px};
+        let group = |width, cap, join, vertices: &[(f32, f32)]| -> anyhow::Result<StrokeGroup> {
+            let mut scene = Scene::default();
+            let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: width,
+                line_cap: cap,
+                line_join: join,
+                ..Default::default()
+            }));
+            for (index, &(x, y)) in vertices.iter().enumerate() {
+                if index == 0 {
+                    path.move_to(point(px(x), px(y)));
+                } else {
+                    path.line_to(point(px(x), px(y)));
+                }
+            }
+            scene.insert_primitive(PaintedPath::with_stroke_segments(
+                path.build()?,
+                1.,
+                ContentMask {
+                    bounds: Bounds::new(Point::default(), size(px(128.), px(64.))),
+                },
+                black().opacity(0.5).into(),
+            ));
+            scene.finish();
+            let groups = scene.stroke_points(
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            assert_eq!(groups.len(), 1);
+            Ok(groups.into_iter().next().unwrap())
+        };
+        let gentle = &[(10., 10.), (30., 10.), (50., 15.)];
+        let round =
+            |width, points: &[(f32, f32)]| group(width, LineCap::Round, LineJoin::Round, points);
+        assert!(round(1., gentle)?.simple_edges);
+        assert!(round(12., gentle)?.simple_edges);
+        assert!(!group(1., LineCap::Square, LineJoin::Round, gentle)?.simple_edges);
+        assert!(
+            !group(
+                12.,
+                LineCap::Butt,
+                LineJoin::Bevel,
+                &[(10., 10.), (30., 10.), (50., 30.)]
+            )?
+            .simple_edges
+        );
+        assert!(!round(12., &[(10., 10.), (30., 10.), (30., 30.)])?.simple_edges);
+        // At 36 degrees the far cap must be more than 1.898 px away.
+        for (length, simple) in [(1.88, false), (1.92, true)] {
+            let x = 10. + length;
+            let points = [(10., 10.), (x, 10.), (x + 8.09017, 15.87785)];
+            assert_eq!(round(1., &points)?.simple_edges, simple);
+        }
+        for (cosine, simple) in [(0.79_f32, false), (0.81, true)] {
+            let sine = (1. - cosine * cosine).sqrt();
+            let points = [
+                (10., 10.),
+                (30., 10.),
+                (30. + 10. * cosine, 10. + 10. * sine),
+            ];
+            assert_eq!(round(1., &points)?.simple_edges, simple);
+        }
+        // At this 30 degree turn the cap clears the next segment once
+        // its length exceeds 1 + (1 + 7 * 0.5) / cos(30 degrees).
+        for (length, simple) in [(6.1, false), (6.3, true)] {
+            let x = 10. + length;
+            let points = [(10., 10.), (x, 10.), (x + 0.866, 10.5), (40., 18.)];
+            assert_eq!(round(12., &points)?.simple_edges, simple);
+        }
+        // A cap beside a tight turn can cover the other segment.
+        for points in [
+            [(10., 10.), (11., 10.), (18., 14.)],
+            [(18., 14.), (11., 10.), (10., 10.)],
+        ] {
+            assert!(!round(12., &points)?.simple_edges);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_long_runs_of_simple_opaque_strokes_split_a_batch() -> anyhow::Result<()> {
+        use crate::{LineCap, PathBuilder, PathStyle, StrokeOptions, black, px};
+        for frequent in [true, false] {
+            let mut scene = Scene::default();
+            for i in 0..1500 {
+                let mut path =
+                    PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                        line_width: 1.,
+                        line_cap: if i == 750 || (frequent && i % 50 == 0) {
+                            LineCap::Square
+                        } else {
+                            LineCap::Round
+                        },
+                        ..Default::default()
+                    }));
+                path.move_to(point(px(4.), px(4.)));
+                path.line_to(point(px(20.), px(10.)));
+                scene.insert_primitive(PaintedPath::with_stroke_segments(
+                    path.build()?,
+                    1.,
+                    ContentMask {
+                        bounds: Bounds::new(Point::default(), size(px(32.), px(32.))),
+                    },
+                    black().into(),
+                ));
+            }
+            scene.finish();
+            let groups = scene.stroke_points(
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            if frequent {
+                assert_eq!(groups.len(), 1);
+                assert!(!groups[0].simple_edges);
+                continue;
+            }
+            assert_eq!(groups.len(), 3);
+            assert_eq!(groups[1].strokes, 750..751);
+            assert_eq!(groups[1].points, 1500..1502);
+            assert_eq!(groups[2].points, 1502..3000);
+            assert!(groups[0].simple_edges && groups[2].simple_edges);
+            assert!(!groups[1].simple_edges && groups[1].strokes.contains(&750));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_stroke_coverage_is_selected_per_group() -> anyhow::Result<()> {
+        use crate::{LineJoin, PathBuilder, PathStyle, StrokeOptions, black, px};
+        for (width, join) in [
+            (4.99, LineJoin::Round),
+            (8., LineJoin::Bevel),
+            (8., LineJoin::MiterClip),
+            (8., LineJoin::Miter),
+        ] {
+            let mut scene = Scene::default();
+            scene.push_layer();
+            // The first pair share a group. The last stroke crosses the first,
+            // so it must get its own group, unaffected by the second stroke.
+            for (x, width, join) in [
+                (8., 6., LineJoin::Round),
+                (80., width, join),
+                (8., 5., LineJoin::Round),
+            ] {
+                let mut path =
+                    PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                        line_width: width,
+                        line_join: join,
+                        miter_limit: 1.1,
+                        ..Default::default()
+                    }));
+                path.move_to(point(px(x), px(40.)));
+                path.line_to(point(px(x + 15.), px(10.)));
+                path.line_to(point(px(x + 30.), px(40.)));
+                scene.insert_primitive(PaintedPath::with_stroke_segments(
+                    path.build()?,
+                    1.,
+                    ContentMask {
+                        bounds: Bounds::new(Point::default(), size(px(128.), px(64.))),
+                    },
+                    black().opacity(0.5).into(),
+                ));
+            }
+            scene.pop_layer();
+            scene.finish();
+            let groups = scene.stroke_points(
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            assert_eq!(groups.len(), 2, "{join:?}");
+            assert_eq!(groups[0].strokes, 0..2);
+            assert!(!groups[0].wide_uncut, "{join:?}");
+            assert!(groups[1].wide_uncut, "{join:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_stack_pairs_in_a_layer_take_two_groups() -> anyhow::Result<()> {
+        use crate::{PathBuilder, black, px};
+        let mut scene = Scene::default();
+        scene.push_layer();
+        for col in 0..64 {
+            for alpha in [0.25, 0.75] {
+                let x = px(10. + col as f32 * 20.);
+                let mut path = PathBuilder::stroke(px(2.));
+                path.move_to(point(x, px(10.)));
+                path.line_to(point(x, px(40.)));
+                scene.insert_primitive(PaintedPath::with_stroke_segments(
+                    path.build()?,
+                    1.,
+                    ContentMask {
+                        bounds: Bounds::new(Point::default(), size(px(1280.), px(50.))),
+                    },
+                    black().opacity(alpha).into(),
+                ));
+            }
+        }
+        scene.pop_layer();
+        scene.finish();
+        let groups = scene.stroke_points(
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert_eq!(groups.len(), 2);
+        for (group, alpha) in groups.iter().zip([0.25, 0.75]) {
+            let strokes = &scene.strokes[group.strokes.clone()];
+            assert_eq!(strokes.len(), 64);
+            assert!(
+                strokes
+                    .iter()
+                    .all(|stroke| stroke.paint.color.solid.a == alpha)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn separated_translucent_strokes_in_a_layer_share_a_group() -> anyhow::Result<()> {
+        use crate::{PathBuilder, black, px};
+        let mut scene = Scene::default();
+        assert_eq!(scene.stroke_point_count(), 0);
+        scene.push_layer();
+        // The third is inside the combined bounds but misses both earlier strokes.
+        // The fourth crosses the first, so it needs a fresh depth and group.
+        for x in [10., 90., 50., 10.] {
+            let mut path = PathBuilder::stroke(px(2.));
+            path.move_to(point(px(x), px(10.)));
+            path.line_to(point(px(x), px(40.)));
+            scene.insert_primitive(PaintedPath::with_stroke_segments(
+                path.build()?,
+                1.,
+                ContentMask {
+                    bounds: Bounds::new(Point::default(), size(px(100.), px(50.))),
+                },
+                black().opacity(0.5).into(),
+            ));
+        }
+        scene.pop_layer();
+        scene.finish();
+        let mut points = Vec::new();
+        let groups = scene.stroke_points(
+            &mut Vec::new(),
+            &mut points,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        // Four pairs of endpoints and one sentinel, even across group boundaries.
+        assert_eq!(points.len(), 9);
+        assert_eq!(scene.stroke_point_count(), points.len());
+        assert_eq!(points.last(), Some(&StrokePoint::default()));
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].points, 0..6);
+        assert_eq!(groups[1].points, 6..8);
+        assert_eq!(groups[0].strokes, 0..3);
+        assert_eq!(groups[1].strokes, 3..4);
+        Ok(())
     }
 
     #[test]
@@ -1490,6 +2668,23 @@ mod tests {
             .map(|native_view| native_view.bounds)
             .collect::<Vec<_>>();
         assert_eq!(shown, [square(0.)]);
+    }
+
+    #[test]
+    fn a_native_view_added_without_painting_it_is_kept() {
+        let native_view = |id: u64| PaintNativeView {
+            order: 0,
+            id: NativeViewId::for_test(id),
+            hitbox_id: HitboxId::placeholder(),
+            bounds: square(0.),
+            content_mask: ContentMask { bounds: square(0.) },
+            background: Hsla::default(),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(native_view(1));
+        scene.native_views.push(native_view(2));
+        scene.finish();
+        assert_eq!(scene.native_views.len(), 2);
     }
 
     #[test]

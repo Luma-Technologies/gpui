@@ -391,6 +391,39 @@ impl TimedTransformation {
         self.min_frame_interval
     }
 
+    /// Bounds that contain `bounds` transformed around `center`, at any time.
+    pub(crate) fn reach(
+        &self,
+        bounds: Bounds<ScaledPixels>,
+        center: Point<Pixels>,
+        scale_factor: f32,
+    ) -> Bounds<ScaledPixels> {
+        let (from, to) = (self.from, self.to);
+        // Turning keeps every part within the circle through the corner that is farthest away.
+        let center = center.scale(scale_factor);
+        let distance = [
+            bounds.origin,
+            bounds.top_right(),
+            bounds.bottom_left(),
+            bounds.bottom_right(),
+        ]
+        .into_iter()
+        .map(|corner| (corner.x.0 - center.x.0).hypot(corner.y.0 - center.y.0))
+        .fold(0., f32::max);
+        let scale = [
+            from.scale.width,
+            from.scale.height,
+            to.scale.width,
+            to.scale.height,
+        ]
+        .into_iter()
+        .map(f32::abs)
+        .fold(0., f32::max);
+        let from = center + from.translate.scale(scale_factor);
+        let to = center + to.translate.scale(scale_factor);
+        Bounds::from_corners(from.min(&to), from.max(&to)).dilate(ScaledPixels(distance * scale))
+    }
+
     /// The transformation `elapsed` time after the animation clock started.
     pub(crate) fn at(&self, elapsed: Duration) -> Transformation {
         let period_nanos = self.period.as_nanos();

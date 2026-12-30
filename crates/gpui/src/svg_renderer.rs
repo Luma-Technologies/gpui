@@ -302,13 +302,24 @@ impl ParsedSvg {
         size(dimensions.width(), dimensions.height())
     }
 
+    /// The width and height that [`Self::render_alpha_mask`] rasterizes at. Fails if it would.
+    pub(crate) fn alpha_mask_sides(
+        &self,
+        requested_size: Size<DevicePixels>,
+        max_dimension: DevicePixels,
+    ) -> Result<(f32, f32)> {
+        anyhow::ensure!(!requested_size.is_zero(), "can't render at a zero size");
+        let size = SvgSize::Size(requested_size);
+        Ok(pixmap_sides(&self.tree, size, max_dimension)?)
+    }
+
     pub(crate) fn render_alpha_mask(
         &self,
         requested_size: Size<DevicePixels>,
         max_dimension: DevicePixels,
     ) -> Result<SvgAlphaMask> {
-        anyhow::ensure!(!requested_size.is_zero(), "can't render at a zero size");
-        let pixmap = rasterize_tree(&self.tree, SvgSize::Size(requested_size), max_dimension)?;
+        let sides = self.alpha_mask_sides(requested_size, max_dimension)?;
+        let pixmap = rasterize_sides(&self.tree, sides)?;
         let size = Size::new(
             DevicePixels(pixmap.width() as i32),
             DevicePixels(pixmap.height() as i32),
@@ -453,6 +464,14 @@ fn rasterize_tree(
     size: SvgSize,
     max_dimension: DevicePixels,
 ) -> Result<Pixmap, usvg::Error> {
+    rasterize_sides(tree, pixmap_sides(tree, size, max_dimension)?)
+}
+
+fn pixmap_sides(
+    tree: &usvg::Tree,
+    size: SvgSize,
+    max_dimension: DevicePixels,
+) -> Result<(f32, f32), usvg::Error> {
     let svg_size = tree.size();
     let (width, height) = match size {
         SvgSize::Size(size) => {
@@ -470,8 +489,15 @@ fn rasterize_tree(
         log::warn!("Attempted to render pixmap where height ({height}) > MAX_SIZE ({MAX_SIZE:?})");
     }
     let (width, height) = cap_pixmap_sides(width, height, max_dimension);
+    if width as u32 == 0 || height as u32 == 0 {
+        return Err(usvg::Error::InvalidSize);
+    }
+    Ok((width, height))
+}
 
-    // Render the SVG to a pixmap with the specified width and height.
+/// Renders the SVG to a pixmap with the specified width and height.
+fn rasterize_sides(tree: &usvg::Tree, (width, height): (f32, f32)) -> Result<Pixmap, usvg::Error> {
+    let svg_size = tree.size();
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32)
         .ok_or(usvg::Error::InvalidSize)?;
 

@@ -1020,6 +1020,10 @@ impl PlatformWindow for IosWindow {
         false
     }
 
+    fn draws_stroke_segments(&self) -> bool {
+        true
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         Some(self.renderer.lock().gpu_specs())
     }

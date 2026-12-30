@@ -241,7 +241,7 @@ fn load_path_paint(index: u32) -> PathPaint {
         read_bounds(&cursor),
         read_background(&cursor),
         read_word(&cursor),
-        read_word(&cursor),
+        read_f32(&cursor),
     );
 }
 
@@ -283,4 +283,22 @@ fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
         read_bounds(&cursor),
         read_corners(&cursor),
     );
+}
+
+fn load_composite(instance_id: u32) -> Composite {
+    var cursor = instance_cursor(instance_id * 6u);
+    return Composite(
+        read_bounds(&cursor),
+        read_f32(&cursor),
+        read_word(&cursor),
+    );
+}
+
+// WebGL 2 doesn't have `countOneBits`.
+fn count_bits(covered: vec4<u32>) -> vec4<u32> {
+    var counts = covered - ((covered >> vec4<u32>(1u)) & vec4<u32>(0x55555555u));
+    counts = (counts & vec4<u32>(0x33333333u))
+        + ((counts >> vec4<u32>(2u)) & vec4<u32>(0x33333333u));
+    counts = (counts + (counts >> vec4<u32>(4u))) & vec4<u32>(0x0f0f0f0fu);
+    return (counts * vec4<u32>(0x01010101u)) >> vec4<u32>(24u);
 }

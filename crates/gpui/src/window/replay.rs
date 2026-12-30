@@ -1,5 +1,5 @@
 use crate::text_system::LineLayoutIndex;
-use crate::window::frame_records::FrameRecordId;
+use crate::window::{ElementSpace, frame_records::FrameRecordId};
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, EntityId, GlobalElementId, Pixels, Size,
     TextStyle, Window,
@@ -22,8 +22,10 @@ struct ViewCacheKey {
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
     rem_size: Pixels,
+    space: ElementSpace,
     /// Stored as bits so that a NaN opacity still matches itself.
     opacity_bits: u32,
+    is_composited: bool,
 }
 
 impl Window {
@@ -50,7 +52,9 @@ impl Window {
                     content_mask: window.content_mask(),
                     text_style: window.text_style(),
                     rem_size: window.rem_size(),
+                    space: window.element_space,
                     opacity_bits: window.element_opacity().to_bits(),
+                    is_composited: window.is_composited,
                 };
 
                 if let Some(recording) = slot.as_ref()
@@ -116,6 +120,10 @@ impl Window {
                 |recording, window| {
                     let recording = recording.as_mut().unwrap();
                     let opacity_bits = window.element_opacity().to_bits();
+                    debug_assert_eq!(
+                        recording.cache_key.is_composited, window.is_composited,
+                        "paint_composited needs prepaint_composited"
+                    );
 
                     // Hover and drag-over styles use the current frame's hit test, which isn't
                     // known until prepaint finishes. Keep the opacity that actually produced the

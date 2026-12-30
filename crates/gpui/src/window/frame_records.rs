@@ -9,8 +9,8 @@
 //! pay zero bytes and absent lanes skip in O(1).
 
 use super::{
-    AnyMouseListener, CursorStyleRequest, Hitbox, HitboxId, ImageTileKey, PlatformInputHandler,
-    TooltipRequest,
+    AnyMouseListener, CursorStyleRequest, HitboxId, ImageTileKey, PlacedHitbox,
+    PlatformInputHandler, TooltipRequest,
     tab_stop::{TabStopMap, TabStopOperation},
 };
 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
@@ -19,7 +19,7 @@ use crate::{
     MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
-    scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
+    scene::{CompositeStyle, OpenLayer, PaintOperation, Primitive, SpriteAnimation},
 };
 use gpui_util::collections::{FxBuildHasher, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
@@ -118,7 +118,7 @@ pub(crate) struct OuterGroupBinding {
 /// Hot per-subtree frame output owned by a cached view, deferred draw, or window root.
 #[derive(Default)]
 pub(crate) struct FrameRecord {
-    pub(crate) hitboxes: Vec<Hitbox>,
+    pub(crate) hitboxes: Vec<PlacedHitbox>,
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
     /// Primitives, layers, and [`PaintOperation::Child`] markers in exact paint order.
     pub(crate) paint_operations: Vec<PaintOperation<FrameRecordId>>,
@@ -794,6 +794,24 @@ impl FrameRecords {
             .push(PaintOperation::EndLayer);
     }
 
+    pub(crate) fn push_composite(&mut self, style: CompositeStyle) {
+        let current = self.current;
+        if let Some((record_id, outer)) = self.open_layers.last_mut()
+            && *record_id == current
+        {
+            outer.invalidate();
+        }
+        self.records[current]
+            .paint_operations
+            .push(PaintOperation::StartComposite(style));
+    }
+
+    pub(crate) fn pop_composite(&mut self) {
+        self.records[self.current]
+            .paint_operations
+            .push(PaintOperation::EndComposite);
+    }
+
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         let primitive = primitive.into();
         let clipped_bounds = primitive.clipped_bounds();
@@ -952,14 +970,17 @@ impl FrameRecords {
     }
 
     /// Visits every hitbox under `self.root` from last inserted (topmost) to first.
-    pub(crate) fn hitboxes_rev<'a>(&'a self, mut visit: impl FnMut(&'a Hitbox) -> ControlFlow<()>) {
+    pub(crate) fn hitboxes_rev<'a>(
+        &'a self,
+        mut visit: impl FnMut(&'a PlacedHitbox) -> ControlFlow<()>,
+    ) {
         let _ = self.walk_hitboxes_rev(self.root, &mut visit);
     }
 
     fn walk_hitboxes_rev<'a>(
         &'a self,
         id: FrameRecordId,
-        visit: &mut impl FnMut(&'a Hitbox) -> ControlFlow<()>,
+        visit: &mut impl FnMut(&'a PlacedHitbox) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let Some(record) = self.records.get(id) else {
             return ControlFlow::Continue(());
@@ -1178,7 +1199,7 @@ impl FrameRecords {
     }
 
     #[cfg(any(feature = "inspector", debug_assertions))]
-    pub(crate) fn find_hitbox(&self, id: HitboxId) -> Option<Hitbox> {
+    pub(crate) fn find_hitbox(&self, id: HitboxId) -> Option<PlacedHitbox> {
         let mut found = None;
         self.hitboxes_rev(|hitbox| {
             if hitbox.id == id {
@@ -1313,10 +1334,10 @@ impl FrameRecords {
     }
 
     #[cfg(test)]
-    pub(crate) fn hitboxes(&self) -> Vec<Hitbox> {
+    pub(crate) fn hitboxes(&self) -> Vec<super::Hitbox> {
         let mut hitboxes = Vec::new();
         self.hitboxes_rev(|hitbox| {
-            hitboxes.push(hitbox.clone());
+            hitboxes.push(hitbox.hitbox.clone());
             ControlFlow::Continue(())
         });
         hitboxes.reverse();

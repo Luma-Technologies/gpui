@@ -735,7 +735,8 @@ impl ListState {
     }
 
     /// Get the bounds for the given item in window coordinates, if it's
-    /// been rendered.
+    /// been rendered. For a list inside a [`scaled`](crate::scaled) element they are in
+    /// the coordinates of that element instead.
     pub fn bounds_for_item(&self, ix: usize) -> Option<Bounds<Pixels>> {
         let state = &*self.0.borrow();
 
@@ -816,7 +817,8 @@ impl ListState {
         Point::new(px(0.), -state.scroll_top(&state.logical_scroll_top()))
     }
 
-    /// Return the bounds of the viewport in pixels.
+    /// Return the bounds of the viewport in pixels, in the same coordinates as
+    /// [`Self::bounds_for_item`].
     pub fn viewport_bounds(&self) -> Bounds<Pixels> {
         self.0.borrow().last_layout_bounds.unwrap_or_default()
     }

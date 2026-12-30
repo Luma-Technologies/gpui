@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Compare milestones using the same Linux stroke-board fixture and paired workloads."""
+import argparse
+import csv
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+BOARD = runpy.run_path(str(ROOT / "script/stroke-board"))
+OUT = ROOT / "target/rounds"
+FIXTURE = Path("crates/gpui_platform/benches/stroke_board/linux.rs")
+MILESTONES = [
+    ("main", "cdd4e3f8", "Original main"),
+    ("start", "6fb051e4", "Metal branch on Linux"),
+    ("R1", "a3681898", "WGPU stroke port"),
+    ("R2", "dfb7491a", "Pipelines and depth"),
+    ("R3", "30a179b5", "Curves and stencil"),
+    ("R4", "fa31d4b2", "Uploads and EGL"),
+    ("R5", "692bd898", "Naga and tiles"),
+    ("R6", "fd454a4c", "Scene, edges and fans"),
+]
+TILES = {"main", "start"}
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def build(arms):
+    OUT.mkdir(parents=True, exist_ok=True)
+    for arm, rev, label in arms:
+        commit = subprocess.check_output(["git", "rev-parse", "--verify", rev+"^{commit}"],
+                                         cwd=ROOT, text=True).strip()
+        print("Building", arm, label, commit, flush=True)
+        with tempfile.TemporaryDirectory(dir=OUT) as temp:
+            source = Path(temp)
+            if arm in TILES:
+                BOARD["baseline"](source, commit)
+            else:
+                archive = source / "source.tar"
+                subprocess.run(["git", "archive", "-o", archive, commit], cwd=ROOT, check=True)
+                subprocess.run(["tar", "xf", archive, "-C", source], check=True)
+                archive.unlink()
+                for path in (FIXTURE, FIXTURE.parents[1] / "stroke_board.rs"):
+                    shutil.copyfile(ROOT / path, source / path)
+            # Cargo can reuse path dependencies across source exports. Git
+            # archives retain commit dates, which may predate a cached build.
+            for path in (source/"crates").rglob("*"):
+                if path.is_file() and not path.is_symlink():
+                    path.touch()
+            BOARD["build"](arm, source, OUT, require_rebuild=True)
+            record = dict(arm=arm, label=label, commit=commit, fixture=digest(source/FIXTURE),
+                          binary=digest(OUT/f"{arm}.bin"), tree=digest(OUT/f"{arm}.tree"),
+                          rustc=subprocess.check_output(["rustc", "-Vv"], text=True))
+            (OUT/f"{arm}.json").write_text(json.dumps(record, indent=2)+"\n")
+
+
+GRID = [(*case[:3], *case[3], "grid") for case in BOARD["GRID"]]
+WIDE = [case for case in GRID if case[2:] == (191, 1.25, 12, "grid")]
+MIXED = [(*case[:-1], "mixed") for case in WIDE]
+INTEGRATED = (
+    [case for case in WIDE if case[1] == "curve"] + MIXED
+    + [case for case in GRID if case[1:5] == ("curve", 255, 1.25, 12)]
+    + [("default", "curve", 191, 0.25, 2, "grid")]
+)
+# Cases, launches per case and frames per launch. The first two phases
+# on each device are validation only and are always kept in the archive.
+PHASES = {
+    "smoke": (WIDE[-1:], 1, 1),
+    "quick": (GRID + MIXED, 1, 1),
+    "grid": (GRID, 2, 40),
+    "cold": (WIDE, 40, 3),
+    "mixed": (MIXED, 2, 40),
+    "pipeline": (WIDE, 2, 40),
+    "mixed-pipeline": (MIXED, 2, 40),
+    "tiles": (WIDE, 2, 40),
+    "quads": ([(*WIDE[0][:-1], "quads")], 8, 40),
+    "uncached": (WIDE, 2, 3),
+    "igpu-smoke": (WIDE[-1:], 1, 1),
+    "igpu-quick": (INTEGRATED, 1, 1),
+    "igpu": (INTEGRATED, 2, 40),
+    "igpu-pipeline": (INTEGRATED, 2, 40),
+    "resume": (WIDE[1:2], 8, 40),
+}
+FIELDS = BOARD["FIELDS"] + ",slot,power,started_utc,image"
+BUSY = {"cargo", "rustc", "rustdoc", "rust-lld", "cargo-clippy", "clippy-driver",
+        "cargo-nextest"}
+
+
+def busy():
+    for path in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if path.read_text().strip() in BUSY:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def schedule(phase, arms):
+    cases, repeats, frames = PHASES[phase]
+    # Balanced Latin square. Each arm occupies each slot once in a cycle.
+    # Reverse each case on its second pass to cancel a linear time trend.
+    n = len(arms)
+    offsets = [i // 2 if i % 2 == 0 else -(i + 1) // 2 for i in range(n)]
+    for run in range(repeats):
+        for index, case in enumerate(cases):
+            shift = index + (run // 2 if len(cases) > 1 else run)
+            order = [arms[(shift + off) % n] for off in offsets]
+            if run % 2 and len(cases) > 1:
+                order.reverse()
+            yield run, case, frames, order
+
+
+def verify_builds(arms):
+    records = []
+    for arm in arms:
+        record = json.loads((OUT/f"{arm}.json").read_text())
+        if record["binary"] != digest(OUT/f"{arm}.bin") or record["tree"] != digest(OUT/f"{arm}.tree"):
+            raise ValueError(f"{arm} artifacts changed")
+        records.append(record)
+    for group in (TILES, set(arms) - TILES):
+        if len({r["fixture"] for r in records if r["arm"] in group}) != 1:
+            raise ValueError("fixture mismatch")
+    if len({r["rustc"] for r in records}) != 1:
+        raise ValueError("toolchain mismatch")
+    return records
+
+
+def pin(path, contents):
+    if path.exists():
+        if path.read_text() != contents:
+            raise ValueError(f"{path} changed during comparison")
+    else:
+        path.write_text(contents)
+
+
+def launch(arm, phase, case, frames, pci, power, image):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BOARD_")}
+    env.pop("MESA_SHADER_CACHE_DISABLE", None)
+    env["STROKE_BOARD"] = ",".join(map(str, (*case, frames)))
+    if arm in TILES or phase == "tiles":
+        env["BOARD_TILES"] = "1"
+    if phase.endswith("pipeline"):
+        env["BOARD_PIPELINED"] = "1"
+    if phase == "uncached":
+        env["MESA_SHADER_CACHE_DISABLE"] = "true"
+    if not phase.endswith(("smoke", "quick")):
+        env["BOARD_TIMESTAMPS_ONLY"] = "1"
+    if image:
+        image.unlink(missing_ok=True)
+        env["BOARD_IMAGE"] = str(image)
+    started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    state = power.read_text().strip()
+    if phase == "resume" and state != "suspended":
+        raise RuntimeError("GPU woke before the resume trial")
+    result = subprocess.run([OUT/f"{arm}.bin"], env=env, text=True, capture_output=True, timeout=60)
+    if result.returncode:
+        raise RuntimeError(f"{arm} {case} failed\n{result.stderr}")
+    device, = (s for s in result.stderr.splitlines() if s.startswith("AdapterInfo"))
+    if 'device_pci_bus_id: "' + pci + '"' not in device or "backend: Vulkan" not in device:
+        raise ValueError(device)
+    gpu = "integrated" if phase.startswith("igpu") else "discrete"
+    pin(OUT/f"{gpu}.adapter", device+"\n")
+    rows = list(csv.reader(result.stdout.splitlines()))
+    meshes = 0 if arm in TILES or phase == "tiles" or case[-1] == "quads" else 5000
+    if len(rows) != frames:
+        raise ValueError("incomplete submission")
+    for i, row in enumerate(rows):
+        frame, _, build_ns, wall, thread, gpu_ns, sync, vs, fs, actual, total, interval = row
+        if not (int(frame) == i and int(actual) == meshes and int(wall) >= int(build_ns) > 0
+                and min(int(thread), int(gpu_ns), int(total)) > 0
+                and bool(sync) != phase.endswith("pipeline")
+                and bool(interval) == (phase.endswith("pipeline") and i > 0)
+                and (int(vs) > 0 and int(fs) > 0) == phase.endswith(("smoke", "quick"))):
+            raise ValueError((phase, arm, case, row))
+    checksum = ""
+    if image:
+        if image.stat().st_size != 2560 * 1600 * 4:
+            raise ValueError("image dimensions changed")
+        checksum = digest(image)
+        if phase.endswith("quick"):
+            keep = OUT/"pixels"/checksum
+            keep.parent.mkdir(exist_ok=True)
+            image.replace(keep)
+        else:
+            image.unlink()
+    return rows, state, started, checksum
+
+
+def measure(phase, arms, pci):
+    start = time.monotonic()
+    power = Path("/sys/bus/pci/devices") / pci / "power/runtime_status"
+    if not power.is_file():
+        raise ValueError(f"No PCI power status for {pci}")
+    records = verify_builds(arms)
+    pin(OUT/"build.json", json.dumps(records, indent=2)+"\n")
+    pin(OUT/"protocol.sha256", "".join(
+        f"{digest(ROOT/'script'/name)}  script/{name}\n"
+        for name in ("stroke-rounds", "stroke-board")))
+    prefix = "igpu-" if phase.startswith("igpu") else ""
+    for prior in (prefix+"smoke", prefix+"quick"):
+        if phase == prior:
+            break
+        if not (OUT/f"{prior}.csv").exists():
+            raise ValueError(f"run {prior} first")
+    if (OUT/f"{phase}.csv").exists():
+        raise ValueError(f"{phase} already complete")
+    # Keep each complete launch so a five-minute cap never selects fast
+    # frames or removes a slow first draw. Report only complete phases.
+    cache = OUT/"pending"/phase
+    cache.mkdir(parents=True, exist_ok=True)
+    image = OUT/"board.bgra"
+    schedule_rows = list(schedule(phase, arms))
+    for group, (run, case, frames, order) in enumerate(schedule_rows):
+        save_image = phase.endswith("quick") or phase in ("grid", "mixed", "igpu")
+        for slot, arm in enumerate(order):
+            path = cache/f"{group:04}-{slot:02}.json"
+            if path.exists():
+                continue
+            while True:
+                if time.monotonic() - start > 222:
+                    raise SystemExit(75)
+                if busy():
+                    time.sleep(1)
+                    continue
+                if phase == "resume":
+                    before = time.monotonic()
+                    while time.monotonic() - before < 5 or power.read_text().strip() != "suspended":
+                        if time.monotonic() - start > 222:
+                            raise SystemExit(75)
+                        time.sleep(.25)
+                    if busy():
+                        continue
+                rows, state, timestamp, checksum = launch(
+                    arm, phase, case, frames, pci, power, image if save_image else None)
+                output = [[arm, run, *case, *row, slot, state, timestamp,
+                           checksum if f == frames - 1 else ""] for f, row in enumerate(rows)]
+                if not busy():
+                    break
+                with (OUT/f"{phase}-interrupted.csv").open("a") as log:
+                    csv.writer(log).writerows(output)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(output))
+            tmp.replace(path)
+        print(phase, group+1, "/", len(schedule_rows), *case, flush=True)
+    with (cache/"results.csv").open("w") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(FIELDS.split(","))
+        for path in sorted(cache.glob("*.json")):
+            writer.writerows(json.loads(path.read_text()))
+    (cache/"results.csv").replace(OUT/f"{phase}.csv")
+    shutil.rmtree(cache)
+
+
+def main():
+    import fcntl
+
+    global OUT
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=["build", *PHASES])
+    parser.add_argument("--output", type=Path, default=OUT)
+    parser.add_argument("--pci", help="expected PCI address, e.g. 0000:03:00.0")
+    parser.add_argument("--add", action="append", default=[], metavar="COMMIT",
+                        help="include another revision in this fresh campaign")
+    args = parser.parse_args()
+    OUT = args.output.resolve()
+    milestones = MILESTONES + [(f"R{i}", rev, rev) for i, rev in enumerate(args.add, 7)]
+    OUT.mkdir(parents=True, exist_ok=True)
+    (ROOT/"target").mkdir(exist_ok=True)
+    with (ROOT/"target"/"stroke-rounds.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.phase == "build":
+            if (OUT/"build.json").exists():
+                parser.error("use a fresh output directory for a new campaign")
+            build(milestones)
+        elif args.pci:
+            for arm, rev, _ in milestones:
+                record = json.loads((OUT/f"{arm}.json").read_text())
+                if record["commit"] != subprocess.check_output(
+                        ["git", "rev-parse", "--verify", rev+"^{commit}"], cwd=ROOT, text=True).strip():
+                    parser.error(f"unexpected commit for {arm}")
+            measure(args.phase, [arm for arm, _, _ in milestones], args.pci)
+        else:
+            parser.error("measurement requires --pci and the corresponding GPU selection")
+
+
+if __name__ == "__main__":
+    main()

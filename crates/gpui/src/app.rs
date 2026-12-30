@@ -3618,7 +3618,8 @@ pub struct AnyTooltip {
     /// The view used to display the tooltip
     pub view: AnyView,
 
-    /// The absolute position of the mouse when the tooltip was deployed.
+    /// The absolute position of the mouse when the tooltip was deployed, in the window. Inside a
+    /// [`scaled`](crate::scaled) element, convert it with [`Window::element_to_window`].
     pub mouse_position: Point<Pixels>,
 
     /// Given the bounds of the tooltip, checks whether the tooltip should still be visible and

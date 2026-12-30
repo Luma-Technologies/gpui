@@ -2262,10 +2262,21 @@ impl Interactivity {
         let Some(anchor) = &self.scroll_anchor else {
             return;
         };
-        let offset = window.element_offset();
+        let depth = anchor.handle.0.borrow().scale_depth;
+        // An element that is scaled within the container moves with the offset around the scale.
+        let (container, origin, offset) = match window.outer_spaces.get(depth) {
+            Some(outer) => (
+                outer.space,
+                outer
+                    .space
+                    .point_from_window(window.element_to_window(origin)),
+                outer.element_offset,
+            ),
+            None => (window.element_space, origin, window.element_offset()),
+        };
+        let snap = |offset| container.snap_offset(offset, window.scale_factor());
         let ancestor_offset = offset - anchor.handle.offset();
-        *anchor.last_origin.borrow_mut() =
-            origin - window.pixel_snap_point(offset) + window.pixel_snap_point(ancestor_offset);
+        *anchor.last_origin.borrow_mut() = origin - snap(offset) + snap(ancestor_offset);
     }
 
     fn clamp_scroll_position(
@@ -2291,6 +2302,7 @@ impl Interactivity {
                     // What the handle remembers is from the last frame, and is
                     // empty the first time the element is drawn.
                     scroll_handle_state.bounds = bounds;
+                    scroll_handle_state.scale_depth = window.outer_spaces.len();
                     scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
                 }
                 scroll_handle.scroll_to_active_item();
@@ -2364,9 +2376,10 @@ impl Interactivity {
 
                 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
                 if let Some(debug_selector) = &self.debug_selector {
+                    let window_bounds = window.element_space.bounds_to_window(bounds);
                     window
                         .rendered_frame
-                        .record_debug_bounds(debug_selector.clone(), bounds);
+                        .record_debug_bounds(debug_selector.clone(), window_bounds);
                 }
 
                 self.paint_hover_group_handler(window, cx);
@@ -2725,7 +2738,11 @@ impl Interactivity {
                             && (event.button == MouseButton::Left || has_aux_click_listeners)
                             && hitbox.is_hovered(window)
                         {
-                            *pending_mouse_down.borrow_mut() = Some(event.clone());
+                            // The scale may change before the mouse is released.
+                            *pending_mouse_down.borrow_mut() = Some(MouseDownEvent {
+                                position: window.element_to_window(event.position),
+                                ..event.clone()
+                            });
                             window.refresh();
                         }
                     }
@@ -2747,7 +2764,9 @@ impl Interactivity {
                         let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                         if let Some(mouse_down) = pending_mouse_down.clone()
                             && !cx.has_active_drag()
-                            && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
+                            && (window.element_to_window(event.position) - mouse_down.position)
+                                .magnitude()
+                                > DRAG_THRESHOLD
                             && let Some(listener) = drag_listener.take()
                             && mouse_down.button == MouseButton::Left
                         {
@@ -2886,7 +2905,10 @@ impl Interactivity {
                                 let btn = mouse_down.button;
 
                                 let mouse_click = ClickEvent::Mouse(MouseClickEvent {
-                                    down: mouse_down,
+                                    down: MouseDownEvent {
+                                        position: window.window_to_element(mouse_down.position),
+                                        ..mouse_down
+                                    },
                                     up: event.clone(),
                                 });
 
@@ -2936,8 +2958,11 @@ impl Interactivity {
                         !cx.has_active_drag() && hover_listener_mode.is_hovered(hitbox, window);
                     if is_hovered != *was_hovered.borrow() {
                         let update_hover = update_hover.clone();
+                        let space = window.element_space;
                         window.defer(cx, move |window, cx| {
-                            update_hover(is_hovered, window, cx);
+                            window.with_element_space(space, |window| {
+                                update_hover(is_hovered, window, cx);
+                            });
                         });
                     }
                 }
@@ -3131,9 +3156,13 @@ impl Interactivity {
                         && event.delta.precise()
                         && let Some(ongoing_scroll) = &ongoing_scroll
                     {
+                        // Its thresholds are for distances on the screen.
+                        let scale = window.element_scale();
+                        delta = delta * scale;
                         ongoing_scroll
                             .borrow_mut()
                             .filter(&mut delta, event.touch_phase);
+                        delta = delta / scale;
                     }
 
                     // Input redirected to the other axis moves by that axis's page size,
@@ -3697,6 +3726,8 @@ struct ScrollHandleState {
     offset: Rc<RefCell<Point<PrecisePixels>>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
+    /// How many scaled elements the scrolling element is in.
+    scale_depth: usize,
     max_offset: Point<PrecisePixels>,
     child_bounds: ChildBounds,
     scroll_to_bottom: bool,
@@ -3915,12 +3946,13 @@ impl ScrollHandle {
         self.logical_scroll_bottom().0
     }
 
-    /// Return the bounds into which this child is painted
+    /// Return the bounds into which this child is painted. Inside a
+    /// [`scaled`](crate::scaled) element they are in its coordinates.
     pub fn bounds(&self) -> Bounds<Pixels> {
         self.0.borrow().bounds
     }
 
-    /// Get the bounds for a specific child.
+    /// Get the bounds for a specific child, in the same coordinates as [`Self::bounds`].
     pub fn bounds_for_item(&self, ix: usize) -> Option<Bounds<Pixels>> {
         self.0
             .borrow()

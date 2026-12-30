@@ -74,8 +74,8 @@ jobs:
           $staging = Join-Path $env:RUNNER_TEMP "d3d11-shaders-pkg"
           New-Item -ItemType Directory -Force -Path $staging | Out-Null
           $csoFiles = Get-ChildItem -Path $outDir -Filter "*.cso"
-          if ($csoFiles.Count -ne 16) {
-            throw "Expected 16 .cso shader files in $outDir, found $($csoFiles.Count)"
+          if ($csoFiles.Count -ne 19) {
+            throw "Expected 19 .cso shader files in $outDir, found $($csoFiles.Count)"
           }
           Copy-Item -Path $csoFiles.FullName -Destination $staging
           Copy-Item -Path $digestPath -Destination $staging

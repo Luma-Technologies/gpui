@@ -252,6 +252,9 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
         "PathTile".into(),
         "PathCurve".into(),
         "PathPaint".into(),
+        "StrokeInputIndex".into(),
+        "StrokePoint".into(),
+        "StrokePaint".into(),
         "ShadowInputIndex".into(),
         "Shadow".into(),
         "QuadInputIndex".into(),
@@ -264,6 +267,8 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
         "PolychromeSprite".into(),
         "SurfaceInputIndex".into(),
         "SurfaceBounds".into(),
+        "CompositeInputIndex".into(),
+        "CompositeInstance".into(),
         "TransformationMatrix".into(),
     ]);
     config.no_includes = true;
@@ -387,6 +392,8 @@ mod apple_build {
             .arg(&sdk)
             .args([
                 "metal",
+                // Strokes draw some triangles twice, and need the same depths both times.
+                "-fpreserve-invariance",
                 "-gline-tables-only",
                 minimum_version_argument,
                 "-MO",

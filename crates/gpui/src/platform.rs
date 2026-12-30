@@ -86,6 +86,7 @@ use crate::{
     GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
     PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
     ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
+    window::{ElementInputHandler, ElementSpace},
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -1464,6 +1465,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
+
+    /// Whether the window's renderer draws the strokes of
+    /// [`PaintedPath::with_stroke_segments`](crate::PaintedPath::with_stroke_segments).
+    fn draws_stroke_segments(&self) -> bool {
+        false
+    }
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
     fn show_window_menu(&self, _position: Point<Pixels>) {}
@@ -1718,6 +1725,12 @@ pub trait PlatformHeadlessRenderer {
 
     /// Returns the sprite atlas used by this renderer.
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
+
+    /// Whether this renderer draws the strokes of
+    /// [`PaintedPath::with_stroke_segments`](crate::PaintedPath::with_stroke_segments).
+    fn draws_stroke_segments(&self) -> bool {
+        false
+    }
 
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]
@@ -2457,7 +2470,7 @@ impl<T> AtlasTextureList<T> {
 #[expect(missing_docs)]
 pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
-    handler: Box<dyn InputHandler>,
+    handler: ElementInputHandler,
     focus_id: Option<crate::FocusId>,
 }
 
@@ -2480,7 +2493,20 @@ impl PlatformInputHandler {
     pub fn new(cx: AsyncWindowContext, handler: Box<dyn InputHandler>) -> Self {
         Self {
             cx,
-            handler,
+            handler: ElementInputHandler::new(handler, ElementSpace::default()),
+            focus_id: None,
+        }
+    }
+
+    /// Creates a handler for an element drawn in `space`. The platform uses window coordinates.
+    pub(crate) fn in_element_space(
+        cx: AsyncWindowContext,
+        handler: Box<dyn InputHandler>,
+        space: ElementSpace,
+    ) -> Self {
+        Self {
+            cx,
+            handler: ElementInputHandler::new(handler, space),
             focus_id: None,
         }
     }
@@ -2501,8 +2527,9 @@ impl PlatformInputHandler {
     pub fn selected_text_range(&mut self, ignore_disabled_input: bool) -> Option<UTF16Selection> {
         self.cx
             .update(|window, cx| {
-                self.handler
-                    .selected_text_range(ignore_disabled_input, window, cx)
+                self.handler.update(window, |handler, window| {
+                    handler.selected_text_range(ignore_disabled_input, window, cx)
+                })
             })
             .ok()
             .flatten()
@@ -2511,7 +2538,11 @@ impl PlatformInputHandler {
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub fn marked_text_range(&mut self) -> Option<Range<usize>> {
         self.cx
-            .update(|window, cx| self.handler.marked_text_range(window, cx))
+            .update(|window, cx| {
+                self.handler.update(window, |handler, window| {
+                    handler.marked_text_range(window, cx)
+                })
+            })
             .ok()
             .flatten()
     }
@@ -2527,8 +2558,9 @@ impl PlatformInputHandler {
     ) -> Option<String> {
         self.cx
             .update(|window, cx| {
-                self.handler
-                    .text_for_range(range_utf16, adjusted, window, cx)
+                self.handler.update(window, |handler, window| {
+                    handler.text_for_range(range_utf16, adjusted, window, cx)
+                })
             })
             .ok()
             .flatten()
@@ -2538,8 +2570,9 @@ impl PlatformInputHandler {
         self.cx
             .update(|window, cx| {
                 hide_cursor_for_text_input(text, cx);
-                self.handler
-                    .replace_text_in_range(replacement_range, text, window, cx);
+                self.handler.update(window, |handler, window| {
+                    handler.replace_text_in_range(replacement_range, text, window, cx)
+                });
             })
             .ok();
     }
@@ -2548,7 +2581,11 @@ impl PlatformInputHandler {
     /// treating the pending text as new typing.
     pub fn commit_text_on_pointer_press(&mut self, text: &str) {
         self.cx
-            .update(|window, cx| self.handler.replace_text_in_range(None, text, window, cx))
+            .update(|window, cx| {
+                self.handler.update(window, |handler, window| {
+                    handler.replace_text_in_range(None, text, window, cx)
+                })
+            })
             .ok();
     }
 
@@ -2561,13 +2598,15 @@ impl PlatformInputHandler {
         self.cx
             .update(|window, cx| {
                 hide_cursor_for_text_input(new_text, cx);
-                self.handler.replace_and_mark_text_in_range(
-                    range_utf16,
-                    new_text,
-                    new_selected_range,
-                    window,
-                    cx,
-                )
+                self.handler.update(window, |handler, window| {
+                    handler.replace_and_mark_text_in_range(
+                        range_utf16,
+                        new_text,
+                        new_selected_range,
+                        window,
+                        cx,
+                    )
+                })
             })
             .ok();
     }
@@ -2575,30 +2614,49 @@ impl PlatformInputHandler {
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub fn unmark_text(&mut self) {
         self.cx
-            .update(|window, cx| self.handler.unmark_text(window, cx))
+            .update(|window, cx| {
+                self.handler
+                    .update(window, |handler, window| handler.unmark_text(window, cx))
+            })
             .ok();
     }
 
     pub fn paste(&mut self, item: ClipboardItem) {
         self.cx
-            .update(|window, cx| self.handler.paste(item, window, cx))
+            .update(|window, cx| {
+                self.handler
+                    .update(window, |handler, window| handler.paste(item, window, cx))
+            })
             .ok();
     }
 
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
+        let space = self.handler.space();
         self.cx
-            .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
+            .update(|window, cx| {
+                self.handler.update(window, |handler, window| {
+                    handler.bounds_for_range(range_utf16, window, cx)
+                })
+            })
             .ok()
             .flatten()
+            .map(|bounds| space.bounds_to_window(bounds))
     }
 
     pub fn selection_bounds_for_range(&mut self, range_utf16: Range<usize>) -> Vec<Bounds<Pixels>> {
-        self.cx
+        let space = self.handler.space();
+        let mut bounds = self
+            .cx
             .update(|window, cx| {
-                self.handler
-                    .selection_bounds_for_range(range_utf16, window, cx)
+                self.handler.update(window, |handler, window| {
+                    handler.selection_bounds_for_range(range_utf16, window, cx)
+                })
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for bounds in &mut bounds {
+            *bounds = space.bounds_to_window(*bounds);
+        }
+        bounds
     }
 
     #[allow(dead_code)]
@@ -2609,11 +2667,14 @@ impl PlatformInputHandler {
     /// Ends a composition from inside an update, where [`Self::unmark_text`]
     /// cannot borrow the app.
     pub(crate) fn unmark_text_during_update(&mut self, window: &mut Window, cx: &mut App) {
-        self.handler.unmark_text(window, cx);
+        self.handler
+            .update(window, |handler, window| handler.unmark_text(window, cx));
     }
 
     pub fn dispatch_input(&mut self, input: &str, window: &mut Window, cx: &mut App) {
-        self.handler.replace_text_in_range(None, input, window, cx);
+        self.handler.update(window, |handler, window| {
+            handler.replace_text_in_range(None, input, window, cx)
+        });
     }
 
     pub fn compute_ime_candidate_bounds(
@@ -2652,11 +2713,19 @@ impl PlatformInputHandler {
     }
 
     pub fn selected_bounds(&mut self, window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
-        let marked_range = self.handler.marked_text_range(window, cx);
-        let selection = self.handler.selected_text_range(true, window, cx)?;
+        let space = self.handler.space();
+        let marked_range = self.handler.update(window, |handler, window| {
+            handler.marked_text_range(window, cx)
+        });
+        let selection = self.handler.update(window, |handler, window| {
+            handler.selected_text_range(true, window, cx)
+        })?;
         Self::compute_ime_candidate_bounds(marked_range, &selection, |range| {
-            self.handler.bounds_for_range(range, window, cx)
+            self.handler.update(window, |handler, window| {
+                handler.bounds_for_range(range, window, cx)
+            })
         })
+        .map(|bounds| space.bounds_to_window(bounds))
     }
 
     pub fn ime_candidate_bounds(&mut self) -> Option<Bounds<Pixels>> {
@@ -2669,8 +2738,13 @@ impl PlatformInputHandler {
 
     #[allow(unused)]
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
+        let point = self.handler.space().point_from_window(point);
         self.cx
-            .update(|window, cx| self.handler.character_index_for_point(point, window, cx))
+            .update(|window, cx| {
+                self.handler.update(window, |handler, window| {
+                    handler.character_index_for_point(point, window, cx)
+                })
+            })
             .ok()
             .flatten()
     }
@@ -2679,37 +2753,53 @@ impl PlatformInputHandler {
     pub fn set_selected_text_range(&mut self, range_utf16: Range<usize>) {
         self.cx
             .update(|window, cx| {
-                self.handler
-                    .set_selected_text_range(range_utf16, window, cx)
+                self.handler.update(window, |handler, window| {
+                    handler.set_selected_text_range(range_utf16, window, cx)
+                })
             })
             .ok();
     }
 
     /// See [`InputHandler::element_bounds`].
     pub fn element_bounds(&mut self) -> Option<Bounds<Pixels>> {
+        let space = self.handler.space();
         self.cx
-            .update(|window, cx| self.handler.element_bounds(window, cx))
+            .update(|window, cx| {
+                self.handler
+                    .update(window, |handler, window| handler.element_bounds(window, cx))
+            })
             .ok()
             .flatten()
+            .map(|bounds| space.bounds_to_window(bounds))
     }
 
     /// See [`InputHandler::text_length_utf16`].
     pub fn text_length_utf16(&mut self) -> Option<usize> {
         self.cx
-            .update(|window, cx| self.handler.text_length_utf16(window, cx))
+            .update(|window, cx| {
+                self.handler.update(window, |handler, window| {
+                    handler.text_length_utf16(window, cx)
+                })
+            })
             .ok()
             .flatten()
     }
 
     #[allow(dead_code)]
     pub fn accepts_text_input(&mut self, window: &mut Window, cx: &mut App) -> bool {
-        self.handler.accepts_text_input(window, cx)
+        self.handler.update(window, |handler, window| {
+            handler.accepts_text_input(window, cx)
+        })
     }
 
     #[allow(dead_code)]
     pub fn query_accepts_text_input(&mut self) -> bool {
         self.cx
-            .update(|window, cx| self.handler.accepts_text_input(window, cx))
+            .update(|window, cx| {
+                self.handler.update(window, |handler, window| {
+                    handler.accepts_text_input(window, cx)
+                })
+            })
             .unwrap_or(true)
     }
 
@@ -2722,7 +2812,9 @@ impl PlatformInputHandler {
         self.cx
             .update(|window, cx| {
                 focus_id.is_some_and(|id| id.is_focused(window))
-                    && self.handler.accepts_text_input(window, cx)
+                    && self.handler.update(window, |handler, window| {
+                        handler.accepts_text_input(window, cx)
+                    })
             })
             .unwrap_or(false)
     }
@@ -2747,7 +2839,9 @@ impl PlatformInputHandler {
         self.cx
             .update(|window, cx| {
                 if window.has_pending_keystrokes()
-                    || !self.handler.prefers_ime_for_printable_keys(window, cx)
+                    || !self.handler.update(window, |handler, window| {
+                        handler.prefers_ime_for_printable_keys(window, cx)
+                    })
                 {
                     return false;
                 }
@@ -2774,13 +2868,19 @@ impl PlatformInputHandler {
         window: &mut Window,
         cx: &mut App,
     ) -> TextInputConfiguration {
-        self.handler.text_input_configuration(window, cx)
+        self.handler.update(window, |handler, window| {
+            handler.text_input_configuration(window, cx)
+        })
     }
 
     /// See [`InputHandler::text_input_editable_range`].
     pub fn text_input_editable_range(&mut self) -> Option<Range<usize>> {
         self.cx
-            .update(|window, cx| self.handler.text_input_editable_range(window, cx))
+            .update(|window, cx| {
+                self.handler.update(window, |handler, window| {
+                    handler.text_input_editable_range(window, cx)
+                })
+            })
             .ok()
             .flatten()
     }

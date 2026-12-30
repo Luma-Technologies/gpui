@@ -4,8 +4,9 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, BlendMode, Bounds, CompositeTargets, ContentMask, DevicePixels, PaintComposite,
+    PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, StrokeGroup,
+    StrokeGroupKind, quad_depth, quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -21,13 +22,14 @@ use objc2_metal::MTLCommandBufferStatus;
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
-    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
-    MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
+    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLColorWriteMask,
+    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction,
+    MTLCreateSystemDefaultDevice, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
+    MTLDrawable, MTLGPUFamily, MTLIndexType, MTLLibrary, MTLLoadAction, MTLPixelFormat,
+    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect,
+    MTLStencilDescriptor, MTLStencilOperation, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(test, feature = "headless-renderer"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
@@ -45,6 +47,9 @@ const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitch
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+/// How many segments of strokes or parts of their fans one draw call takes: as many as 16-bit
+/// indices can tell apart, with eight vertices each.
+const STROKE_SEGMENTS_PER_DRAW: usize = 1 << 13;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -129,6 +134,30 @@ pub struct MetalRenderer {
     shows_native_views: bool,
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    shaped_path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// What strokes cover entirely, without and with blending, the depths of their edges, and
+    /// their edges. Each for segments and for the fans at caps and joins.
+    stroke_opaque_middles_pipeline_states: StrokePipelineStates,
+    stroke_middles_pipeline_states: StrokePipelineStates,
+    stroke_edge_depths_pipeline_states: StrokePipelineStates,
+    stroke_edges_pipeline_states: StrokePipelineStates,
+    stroke_alone_edges_pipeline_states: StrokePipelineStates,
+    stroke_wide_edges_pipeline_states: StrokePipelineStates,
+    stroke_simple_opaque_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    stroke_simple_pipeline_states: StrokePipelineStates,
+    stroke_simple_wide_pipeline_states: StrokePipelineStates,
+    stroke_wide_opaque_pipeline_states: StrokePipelineStates,
+    /// Sets depths back: see [`StrokeGroup::resets`].
+    stroke_resets_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// The corners of the middles of [`STROKE_SEGMENTS_PER_DRAW`] segments as two triangles each,
+    /// and those of their edges as four each.
+    stroke_middle_indices: Retained<ProtocolObject<dyn MTLBuffer>>,
+    stroke_edge_indices: Retained<ProtocolObject<dyn MTLBuffer>>,
+    stroke_narrow_indices: Retained<ProtocolObject<dyn MTLBuffer>>,
+    stroke_side_indices: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// The same for one part of a fan: a triangle in the middle, and two for its edge.
+    stroke_fan_middle_indices: Retained<ProtocolObject<dyn MTLBuffer>>,
+    stroke_fan_edge_indices: Retained<ProtocolObject<dyn MTLBuffer>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -137,9 +166,20 @@ pub struct MetalRenderer {
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    composites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    multiply_pipeline_states: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 2],
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    /// Writes greater depths, and clears the stencil where it does.
+    stroke_edge_depths_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    /// Draws only at the depth that is there, where the stencil is clear, and sets it.
+    stroke_edges_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    /// Writes greater depths, and marks the stencil where it does.
+    stroke_middles_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    /// Writes its depth wherever the stencil is marked, and clears it.
+    stroke_resets_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    composite_targets: CompositeTargets<CompositeTarget>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
@@ -147,6 +187,21 @@ pub struct MetalRenderer {
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "headless-renderer"))]
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+}
+
+/// The textures that a composite is drawn into before it is drawn into its scene.
+#[derive(Clone)]
+struct CompositeTarget {
+    color: Retained<ProtocolObject<dyn MTLTexture>>,
+    depth: Retained<ProtocolObject<dyn MTLTexture>>,
+}
+
+/// What drawing the scenes of one frame adds to.
+struct FrameEncoder {
+    command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    instances: InstanceBufferWriter,
+    /// Kept until the GPU has read them.
+    surface_textures: Vec<CFRetained<CVMetalTexture>>,
 }
 
 impl MetalRenderer {
@@ -253,12 +308,17 @@ impl MetalRenderer {
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     ) -> Result<Self> {
         #[cfg(feature = "runtime_shaders")]
-        let library = device
-            .newLibraryWithSource_options_error(
-                &NSString::from_str(SHADERS_SOURCE_FILE),
-                Some(&objc2_metal::MTLCompileOptions::new()),
-            )
-            .context("building Metal library")?;
+        let library = {
+            // The edges of strokes are drawn twice, at exactly the same depths.
+            let options = objc2_metal::MTLCompileOptions::new();
+            options.setPreserveInvariance(true);
+            device
+                .newLibraryWithSource_options_error(
+                    &NSString::from_str(SHADERS_SOURCE_FILE),
+                    Some(&options),
+                )
+                .context("building Metal library")?
+        };
         #[cfg(not(feature = "runtime_shaders"))]
         let library = device
             .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
@@ -281,17 +341,144 @@ impl MetalRenderer {
             "path_tiles",
             "path_tile_vertex",
             "path_tile_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(Blending::STRAIGHT_ALPHA),
         )?;
+        let shaped_path_tiles_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "shaped_path_tiles",
+            "path_tile_vertex",
+            "shaped_path_tile_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
+        let build_stroke_pipeline_states = |label: &str, middle: &str, fragment, blending| {
+            anyhow::Ok(StrokePipelineStates {
+                segments: build_pipeline_state(
+                    &device,
+                    &library,
+                    &format!("stroke_segment_{label}"),
+                    &format!("stroke_segment_{middle}vertex"),
+                    fragment,
+                    blending,
+                )?,
+                fans: build_pipeline_state(
+                    &device,
+                    &library,
+                    &format!("stroke_fan_{label}"),
+                    &format!("stroke_fan_{middle}vertex"),
+                    fragment,
+                    blending,
+                )?,
+            })
+        };
+        let stroke_opaque_middles_pipeline_states = build_stroke_pipeline_states(
+            "opaque_middles",
+            "middle_",
+            "stroke_middle_fragment",
+            None,
+        )?;
+        let stroke_middles_pipeline_states = build_stroke_pipeline_states(
+            "middles",
+            "middle_",
+            "stroke_middle_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
+        // Without a pixel shader, so that the GPU only has the triangles to go through.
+        let stroke_edge_depths_pipeline_states =
+            build_stroke_pipeline_states("edge_depths", "depth_", "", Some(Blending::DEPTH_ONLY))?;
+        let stroke_resets_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "stroke_resets",
+            "stroke_reset_vertex",
+            "",
+            Some(Blending::DEPTH_ONLY),
+        )?;
+        let stroke_alone_edges_pipeline_states = build_stroke_pipeline_states(
+            "alone_edges",
+            "",
+            "stroke_alone_edge_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
+        let stroke_wide_edges_pipeline_states = build_stroke_pipeline_states(
+            "wide_edges",
+            "",
+            "stroke_wide_edge_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
+        let stroke_simple_opaque_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "stroke_segment_simple_opaque_edges",
+            "stroke_segment_vertex",
+            "stroke_simple_opaque_edge_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
+        let stroke_simple_pipeline_states = build_stroke_pipeline_states(
+            "simple_edges",
+            "",
+            "stroke_simple_edge_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
+        let stroke_simple_wide_pipeline_states = build_stroke_pipeline_states(
+            "simple_wide_edges",
+            "",
+            "stroke_simple_wide_edge_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
+        let stroke_wide_opaque_pipeline_states = build_stroke_pipeline_states(
+            "wide_opaque_edges",
+            "",
+            "stroke_wide_opaque_edge_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
+        let stroke_edges_pipeline_states = build_stroke_pipeline_states(
+            "edges",
+            "",
+            "stroke_edge_fragment",
+            Some(Blending::STRAIGHT_ALPHA),
+        )?;
+        let build_indices = |indices: Vec<u16>| {
+            // SAFETY: Metal copies the given bytes, which are all of the indices.
+            unsafe {
+                device.newBufferWithBytes_length_options(
+                    ptr::NonNull::from(indices.as_slice()).cast(),
+                    mem::size_of_val(indices.as_slice()),
+                    MTLResourceOptions::StorageModeShared,
+                )
+            }
+            .context("allocating the indices of stroke triangles")
+        };
+        // Eight vertex indices for each segment and for each part of a fan.
+        let build_stroke_indices = |corners: &[u16]| {
+            build_indices(
+                (0..STROKE_SEGMENTS_PER_DRAW as u16)
+                    .flat_map(|piece| corners.iter().map(move |corner| piece * 8 + corner))
+                    .collect(),
+            )
+        };
+        // Four vertices across the start of each segment, and four across its end.
+        let stroke_middle_indices = build_stroke_indices(&[1, 2, 5, 5, 2, 6])?;
+        // Around what is covered entirely: along both sides, and across both ends.
+        let stroke_edge_indices = build_stroke_indices(&[
+            0, 1, 4, 4, 1, 5, 2, 3, 6, 6, 3, 7, 0, 3, 1, 1, 3, 2, 4, 5, 7, 5, 6, 7,
+        ])?;
+        // Without a middle or a clipped join the inner vertices coincide
+        // (1 with 2, 5 with 6). Omit the two degenerate triangles.
+        let stroke_narrow_indices =
+            build_stroke_indices(&[0, 1, 4, 4, 1, 5, 1, 3, 5, 5, 3, 7, 0, 3, 1, 4, 5, 7])?;
+        // Along both sides only, for strokes whose ends are all drawn as fans.
+        let stroke_side_indices = build_stroke_indices(&[0, 1, 4, 4, 1, 5, 2, 3, 6, 6, 3, 7])?;
+        // The point, two vertices on the middle's side of the edge, and two outside.
+        let stroke_fan_middle_indices = build_stroke_indices(&[0, 1, 2])?;
+        let stroke_fan_edge_indices = build_stroke_indices(&[1, 2, 4, 1, 4, 3])?;
         let shadows_pipeline_state = build_pipeline_state(
             &device,
             &library,
             "shadows",
             "shadow_vertex",
             "shadow_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(Blending::STRAIGHT_ALPHA),
         )?;
         let quads_pipeline_state = build_pipeline_state(
             &device,
@@ -299,8 +486,7 @@ impl MetalRenderer {
             "quads",
             "quad_vertex",
             "quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(Blending::STRAIGHT_ALPHA),
         )?;
         let opaque_quads_pipeline_state = build_pipeline_state(
             &device,
@@ -308,8 +494,7 @@ impl MetalRenderer {
             "opaque_quads",
             "opaque_quad_vertex",
             "opaque_quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            false,
+            None,
         )?;
         let underlines_pipeline_state = build_pipeline_state(
             &device,
@@ -317,8 +502,7 @@ impl MetalRenderer {
             "underlines",
             "underline_vertex",
             "underline_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(Blending::STRAIGHT_ALPHA),
         )?;
         let monochrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -326,8 +510,7 @@ impl MetalRenderer {
             "monochrome_sprites",
             "monochrome_sprite_vertex",
             "monochrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(Blending::STRAIGHT_ALPHA),
         )?;
         let polychrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -335,8 +518,7 @@ impl MetalRenderer {
             "polychrome_sprites",
             "polychrome_sprite_vertex",
             "polychrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(Blending::STRAIGHT_ALPHA),
         )?;
         let surfaces_pipeline_state = build_pipeline_state(
             &device,
@@ -344,8 +526,7 @@ impl MetalRenderer {
             "surfaces",
             "surface_vertex",
             "surface_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(Blending::STRAIGHT_ALPHA),
         )?;
         // Blending is off so that the transparent output replaces what was drawn beneath it.
         let native_views_pipeline_state = build_pipeline_state(
@@ -354,12 +535,65 @@ impl MetalRenderer {
             "native_views",
             "native_view_vertex",
             "native_view_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            false,
+            None,
         )?;
+        let composite_pipeline_state = |label, blending| {
+            build_pipeline_state(
+                &device,
+                &library,
+                label,
+                "composite_vertex",
+                "composite_fragment",
+                Some(blending),
+            )
+        };
+        let composites_pipeline_state =
+            composite_pipeline_state("composites", Blending::PREMULTIPLIED_ALPHA)?;
+        let [multiplied, unmultiplied] = Blending::MULTIPLY;
+        let multiply_pipeline_states = [
+            composite_pipeline_state("multiplied_composites", multiplied)?,
+            composite_pipeline_state("unmultiplied_composites", unmultiplied)?,
+        ];
 
-        let depth_write_state = build_depth_stencil_state(&device, true)?;
-        let depth_test_state = build_depth_stencil_state(&device, false)?;
+        let depth_write_state =
+            build_depth_stencil_state(&device, MTLCompareFunction::Greater, true)?;
+        // Each leaves `STROKE_DEPTH_MARK` where it writes a depth. The edges' also clears
+        // `STROKE_EDGE_MARK`, which is the bit below it.
+        let stroke_middles_state = build_stroke_state(
+            &device,
+            MTLCompareFunction::Greater,
+            true,
+            MTLCompareFunction::Always,
+            u32::MAX,
+            MTLStencilOperation::Replace,
+        )?;
+        let stroke_edge_depths_state = build_stroke_state(
+            &device,
+            MTLCompareFunction::Greater,
+            true,
+            MTLCompareFunction::Always,
+            u32::MAX,
+            MTLStencilOperation::Replace,
+        )?;
+        // `STROKE_DEPTH_MARK` has no `STROKE_EDGE_MARK`, and adding one sets it.
+        let stroke_edges_state = build_stroke_state(
+            &device,
+            MTLCompareFunction::Equal,
+            false,
+            MTLCompareFunction::Equal,
+            STROKE_EDGE_MARK,
+            MTLStencilOperation::IncrementClamp,
+        )?;
+        let stroke_resets_state = build_stroke_state(
+            &device,
+            MTLCompareFunction::Always,
+            true,
+            MTLCompareFunction::Equal,
+            STROKE_DEPTH_MARK,
+            MTLStencilOperation::Zero,
+        )?;
+        let depth_test_state =
+            build_depth_stencil_state(&device, MTLCompareFunction::Greater, false)?;
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
@@ -387,6 +621,24 @@ impl MetalRenderer {
             shows_native_views: false,
             command_queue,
             path_tiles_pipeline_state,
+            shaped_path_tiles_pipeline_state,
+            stroke_opaque_middles_pipeline_states,
+            stroke_middles_pipeline_states,
+            stroke_edge_depths_pipeline_states,
+            stroke_edges_pipeline_states,
+            stroke_alone_edges_pipeline_states,
+            stroke_wide_edges_pipeline_states,
+            stroke_simple_opaque_pipeline_state,
+            stroke_simple_pipeline_states,
+            stroke_simple_wide_pipeline_states,
+            stroke_wide_opaque_pipeline_states,
+            stroke_resets_pipeline_state,
+            stroke_middle_indices,
+            stroke_edge_indices,
+            stroke_narrow_indices,
+            stroke_side_indices,
+            stroke_fan_middle_indices,
+            stroke_fan_edge_indices,
             shadows_pipeline_state,
             quads_pipeline_state,
             opaque_quads_pipeline_state,
@@ -395,9 +647,16 @@ impl MetalRenderer {
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             native_views_pipeline_state,
+            composites_pipeline_state,
+            multiply_pipeline_states,
             depth_write_state,
+            stroke_edge_depths_state,
+            stroke_edges_state,
+            stroke_middles_state,
+            stroke_resets_state,
             depth_test_state,
             depth_texture: None,
+            composite_targets: CompositeTargets::default(),
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -543,35 +802,40 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        let mut writer = InstanceBufferWriter::new(
-            &self.device,
-            &self.instance_buffer_pool,
-            self.is_unified_memory,
-        )?;
-        let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
-            format!(
-                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
-                scene.paths.len(),
-                scene.shadows.len(),
-                scene.quads.len(),
-                scene.underlines.len(),
-                scene.monochrome_sprites.len(),
-                scene.polychrome_sprites.len(),
-                scene.surfaces.len(),
-            )
-        })?;
-        let mut surface_textures = Vec::new();
-        let command_buffer = self.draw_primitives_to_texture(
+        let command_buffer = self
+            .command_queue
+            .commandBuffer()
+            .context("creating command buffer")?;
+        let mut frame = FrameEncoder {
+            command_buffer: command_buffer.clone(),
+            instances: InstanceBufferWriter::new(
+                &self.device,
+                &self.instance_buffer_pool,
+                self.is_unified_memory,
+            )?,
+            surface_textures: Vec::new(),
+        };
+        let depth_texture = self.depth_texture_matching(texture)?;
+        let clear_alpha = if self.opaque { 1. } else { 0. };
+        let result = self.draw_scene_to_texture(
             scene,
-            &instance_bindings,
+            &mut frame,
             texture,
+            &depth_texture,
             viewport_size,
-            &mut surface_textures,
-        )?;
+            clear_alpha,
+        );
+        self.composite_targets.finish_frame();
+        result?;
 
+        let FrameEncoder {
+            command_buffer: _,
+            instances,
+            surface_textures,
+        } = frame;
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let atlas_frame = self.sprite_atlas.begin_frame();
-        let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
+        let frame_resources = Cell::new(Some((instances.finish(), surface_textures, atlas_frame)));
         let block = RcBlock::new(
             move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 if let Some((instance_buffer, _surface_textures, atlas_frame)) =
@@ -724,58 +988,103 @@ impl MetalRenderer {
         })
     }
 
-    fn draw_primitives_to_texture(
+    /// Draws what the scene composites into textures first, then the scene itself.
+    fn draw_scene_to_texture(
         &mut self,
         scene: &Scene,
-        instance_bindings: &InstanceBindings,
+        frame: &mut FrameEncoder,
         texture: &ProtocolObject<dyn MTLTexture>,
+        depth_texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
-        surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        let command_queue = self.command_queue.clone();
-        let command_buffer = command_queue
-            .commandBuffer()
-            .context("creating command buffer")?;
-        let alpha = if self.opaque { 1. } else { 0. };
-        let depth_texture = self.depth_texture_matching(texture)?;
-
-        let command_encoder = new_command_encoder_for_texture(
-            &command_buffer,
-            texture,
-            &depth_texture,
-            viewport_size,
-            MTLClearColor {
-                red: 0.,
-                green: 0.,
-                blue: 0.,
-                alpha,
-            },
-        )?;
-        let depth_scale = quad_depth_scale(scene.quads.len());
-        // SAFETY: Metal copies both values, which match every vertex shader's
-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
-        unsafe {
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&viewport_size).cast(),
-                mem::size_of_val(&viewport_size),
-                GlobalInputIndex::ViewportSize as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&depth_scale).cast(),
-                mem::size_of_val(&depth_scale),
-                GlobalInputIndex::DepthScale as usize,
-            );
+        clear_alpha: f64,
+    ) -> Result<()> {
+        let mut composited_textures = Vec::with_capacity(scene.composites().len());
+        for (index, composite) in scene.composites().iter().enumerate() {
+            let (device, is_apple_gpu) = (&self.device, self.is_apple_gpu);
+            let Some((size, target)) =
+                self.composite_targets
+                    .acquire(composite, viewport_size, |size| {
+                        CompositeTarget::new(device, is_apple_gpu, size)
+                    })?
+            else {
+                composited_textures.push(None);
+                continue;
+            };
+            self.draw_scene_to_texture(
+                scene.composited_scene(index),
+                frame,
+                &target.color,
+                &target.depth,
+                size,
+                0.,
+            )?;
+            composited_textures.push(Some(target.color));
         }
 
-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
-        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+        let instance_bindings =
+            &write_instances(scene, &mut frame.instances).with_context(|| {
+                format!(
+                    "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces, {} composites",
+                    scene.paths.len(),
+                    scene.shadows.len(),
+                    scene.quads.len(),
+                    scene.underlines.len(),
+                    scene.monochrome_sprites.len(),
+                    scene.polychrome_sprites.len(),
+                    scene.surfaces.len(),
+                    scene.composites().len(),
+                )
+            })?;
+        let depth_scale = quad_depth_scale(scene.quads.len());
+        let start_pass = |renderer: &Self, clear_alpha, quad_cursor: u32| {
+            let encoder = new_command_encoder_for_texture(
+                &frame.command_buffer,
+                texture,
+                depth_texture,
+                viewport_size,
+                depth_scale,
+                clear_alpha,
+            )?;
+            encoder.setStencilReferenceValue(STROKE_DEPTH_MARK);
+            // A fresh depth attachment needs the opaque prepass for quads still
+            // above us. Replaying earlier quads would cover finished strokes.
+            renderer.draw_opaque_quads(
+                quad_cursor as usize..scene.quads.len(),
+                instance_bindings,
+                &encoder,
+            );
+            encoder.setDepthStencilState(Some(&renderer.depth_test_state));
+            Ok::<_, anyhow::Error>(encoder)
+        };
+        let mut command_encoder = start_pass(self, Some(clear_alpha), 0)?;
 
+        // Smaller passes help with wide translucent strokes. Count their
+        // pieces twice, keeping the same 32-pass ceiling on large drawings.
+        let weight = |group: &StrokeGroup| {
+            let pieces = group.points.len() + group.joints.len();
+            if group.wide_uncut && group.kind == StrokeGroupKind::Translucent {
+                2 * pieces
+            } else {
+                pieces
+            }
+        };
+        let pieces = instance_bindings
+            .stroke_groups
+            .iter()
+            .map(weight)
+            .sum::<usize>();
+        let pieces_per_pass = pieces.div_ceil(32).max(24 * 1024);
+        let mut stroke_pieces = 0;
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
+        let mut stroke_groups = instance_bindings.stroke_groups.iter().peekable();
         for batch in scene.batches() {
-            // Quad shaders assign each quad its own depth.
+            // Quad shaders assign each quad its own depth, and stroke shaders each stroke.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
-            let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+            let (znear, zfar) = if matches!(
+                &batch,
+                PrimitiveBatch::Quads(_) | PrimitiveBatch::Strokes(_)
+            ) {
                 (0.0, 1.0)
             } else {
                 let depth = quad_depth(quad_cursor, depth_scale) as f64;
@@ -800,15 +1109,40 @@ impl MetalRenderer {
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
+                    let paths = &scene.paths[range];
+                    path_tile_cursor += paths.iter().map(PaintedPath::tile_count).sum::<usize>();
+                    let pipeline_state = if paths.iter().any(PaintedPath::is_shaped) {
+                        &self.shaped_path_tiles_pipeline_state
+                    } else {
+                        &self.path_tiles_pipeline_state
+                    };
                     self.draw_path_tiles(
                         tiles_start..path_tile_cursor,
+                        pipeline_state,
                         instance_bindings,
                         &command_encoder,
                     )
+                }
+                PrimitiveBatch::Strokes(range) => {
+                    while let Some(group) =
+                        stroke_groups.next_if(|group| group.strokes.start < range.end)
+                    {
+                        // Large stroke meshes can exhaust the space an Apple GPU has for
+                        // binned triangles on its first frame. Bound the work in each pass,
+                        // keeping all depth and stencil operations of a group together.
+                        if self.is_apple_gpu && stroke_pieces >= pieces_per_pass {
+                            command_encoder.endEncoding();
+                            command_encoder = start_pass(self, None, quad_cursor)?;
+                            stroke_pieces = 0;
+                        }
+                        stroke_pieces += weight(group);
+                        self.draw_strokes(
+                            group,
+                            instance_bindings,
+                            viewport_size,
+                            &command_encoder,
+                        );
+                    }
                 }
                 PrimitiveBatch::Underlines(range) => {
                     self.draw_underlines(range, instance_bindings, &command_encoder)
@@ -833,7 +1167,7 @@ impl MetalRenderer {
                         range.start,
                         instance_bindings,
                         &command_encoder,
-                        surface_textures,
+                        &mut frame.surface_textures,
                     ) {
                         command_encoder.endEncoding();
                         return Err(error);
@@ -842,13 +1176,20 @@ impl MetalRenderer {
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
+                PrimitiveBatch::Composites(range) => self.draw_composites(
+                    &scene.composites()[range.clone()],
+                    &composited_textures[range.clone()],
+                    range.start,
+                    instance_bindings,
+                    &command_encoder,
+                ),
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
         }
 
         command_encoder.endEncoding();
 
-        Ok(command_buffer)
+        Ok(())
     }
 
     fn depth_texture_matching(
@@ -861,39 +1202,28 @@ impl MetalRenderer {
         {
             return Ok(depth_texture.clone());
         }
-        let descriptor = MTLTextureDescriptor::new();
-        // SAFETY: The size is the size of an existing render target, which the device supports.
-        unsafe {
-            descriptor.setWidth(target.width());
-            descriptor.setHeight(target.height());
-        }
-        descriptor.setPixelFormat(MTLPixelFormat::Depth32Float);
-        descriptor.setUsage(MTLTextureUsage::RenderTarget);
-        // The depth buffer never leaves its render pass, so Apple GPUs can keep
-        // it in tile memory without allocating any backing store.
-        descriptor.setStorageMode(if self.is_apple_gpu {
-            MTLStorageMode::Memoryless
-        } else {
-            MTLStorageMode::Private
-        });
-        let depth_texture = self
-            .device
-            .newTextureWithDescriptor(&descriptor)
-            .context("allocating depth texture")?;
+        let depth_texture = new_depth_texture(
+            &self.device,
+            self.is_apple_gpu,
+            target.width(),
+            target.height(),
+        )?;
         self.depth_texture = Some(depth_texture.clone());
         Ok(depth_texture)
     }
 
     fn draw_opaque_quads(
         &self,
-        quad_count: usize,
+        quads: Range<usize>,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return;
         }
-        let quad_count_value = quad_count as u32;
+        // The vertex shader walks backward from the last quad, preserving
+        // the original indices and depths even when drawing only a suffix.
+        let quad_count_value = quads.end as u32;
 
         command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
         command_encoder.setDepthStencilState(Some(&self.depth_write_state));
@@ -914,7 +1244,7 @@ impl MetalRenderer {
                 MTLPrimitiveType::TriangleStrip,
                 0,
                 4,
-                quad_count,
+                quads.len(),
                 0,
             );
         }
@@ -949,9 +1279,65 @@ impl MetalRenderer {
         }
     }
 
+    fn draw_composites(
+        &self,
+        composites: &[PaintComposite],
+        textures: &[Option<Retained<ProtocolObject<dyn MTLTexture>>>],
+        first_composite: usize,
+        instance_bindings: &InstanceBindings,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        // SAFETY: The composite instances match the shader layout and slots.
+        // Metal retains the buffer, and writer.finish publishes its writes.
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.composites.buffer),
+                instance_bindings.composites.offset,
+                CompositeInputIndex::Composites as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.composites.buffer),
+                instance_bindings.composites.offset,
+                CompositeInputIndex::Composites as usize,
+            );
+        }
+        for (index, (composite, texture)) in composites.iter().zip(textures).enumerate() {
+            // Nothing of it is visible.
+            let Some(texture) = texture else {
+                continue;
+            };
+            let pipeline_states = match composite.blend_mode {
+                BlendMode::Normal => slice::from_ref(&self.composites_pipeline_state),
+                BlendMode::Multiply => &self.multiply_pipeline_states,
+            };
+            // SAFETY: The texture matches the shader slot, and Metal retains it.
+            unsafe {
+                command_encoder.setFragmentTexture_atIndex(
+                    Some(texture),
+                    CompositeInputIndex::Texture as usize,
+                );
+            }
+            for pipeline_state in pipeline_states {
+                command_encoder.setRenderPipelineState(pipeline_state);
+                // SAFETY: This draws one instance within the uploaded scene's composite range.
+                unsafe {
+                    command_encoder
+                        .drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            MTLPrimitiveType::TriangleStrip,
+                            0,
+                            4,
+                            1,
+                            first_composite + index,
+                        );
+                }
+            }
+        }
+    }
+
     fn draw_path_tiles(
         &self,
         tiles: Range<usize>,
+        pipeline_state: &ProtocolObject<dyn MTLRenderPipelineState>,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
@@ -959,7 +1345,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.path_tiles_pipeline_state);
+        command_encoder.setRenderPipelineState(pipeline_state);
         // SAFETY: The scene's tile range and its curves and paints match the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -996,6 +1382,224 @@ impl MetalRenderer {
                 tiles.start,
             );
         }
+    }
+
+    fn draw_strokes(
+        &self,
+        group: &StrokeGroup,
+        instance_bindings: &InstanceBindings,
+        viewport_size: Size<DevicePixels>,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        // The depths are set back for all that follows, even if none of this group is in sight.
+        if !group.resets.is_empty() {
+            command_encoder.setRenderPipelineState(&self.stroke_resets_pipeline_state);
+            command_encoder.setDepthStencilState(Some(&self.stroke_resets_state));
+            // SAFETY: The uploaded bounds hold the group's range of them, and match the shader
+            // layout and slot. Metal retains the buffer, and writer.finish publishes its writes.
+            unsafe {
+                command_encoder.setVertexBuffer_offset_atIndex(
+                    Some(&instance_bindings.stroke_resets.buffer),
+                    instance_bindings.stroke_resets.offset,
+                    StrokeInputIndex::Resets as usize,
+                );
+                command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                    group.resets.len(),
+                    group.resets.start,
+                );
+            }
+            command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+        }
+        let Some([x, y, width, height]) = group.scissor(viewport_size) else {
+            return;
+        };
+        if group.points.is_empty() {
+            return;
+        }
+        // SAFETY: The group's point range and the paints match the uploaded shader layouts and
+        // slots. Metal retains the buffers, and writer.finish publishes their writes.
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.stroke_points.buffer),
+                instance_bindings.stroke_points.offset,
+                StrokeInputIndex::Points as usize,
+            );
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.stroke_paints.buffer),
+                instance_bindings.stroke_paints.offset,
+                StrokeInputIndex::Paints as usize,
+            );
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.stroke_joints.buffer),
+                instance_bindings.stroke_joints.offset,
+                StrokeInputIndex::Joints as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.stroke_points.buffer),
+                instance_bindings.stroke_points.offset,
+                StrokeInputIndex::Points as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.stroke_paints.buffer),
+                instance_bindings.stroke_paints.offset,
+                StrokeInputIndex::Paints as usize,
+            );
+        }
+        command_encoder.setScissorRect(MTLScissorRect {
+            x: x as usize,
+            y: y as usize,
+            width: width as usize,
+            height: height as usize,
+        });
+        // See `StrokeGroupKind` for what these do.
+        let (test, write) = (&self.depth_test_state, &self.stroke_middles_state);
+        let middles = (&group.middles, &group.middle_joints);
+        let edges = (&group.points, &group.joints);
+        let steps = match group.kind {
+            StrokeGroupKind::Opaque => [
+                Some((
+                    &self.stroke_opaque_middles_pipeline_states,
+                    write,
+                    StrokePart::Middles,
+                    middles,
+                )),
+                Some((
+                    if group.wide_uncut {
+                        &self.stroke_wide_opaque_pipeline_states
+                    } else {
+                        &self.stroke_edges_pipeline_states
+                    },
+                    test,
+                    StrokePart::Edges,
+                    edges,
+                )),
+                None,
+            ],
+            StrokeGroupKind::Translucent => [
+                Some((
+                    &self.stroke_middles_pipeline_states,
+                    write,
+                    StrokePart::Middles,
+                    middles,
+                )),
+                Some((
+                    &self.stroke_edge_depths_pipeline_states,
+                    &self.stroke_edge_depths_state,
+                    StrokePart::Sides,
+                    edges,
+                )),
+                Some((
+                    match (group.simple_edges, group.wide_uncut) {
+                        (true, true) => &self.stroke_simple_wide_pipeline_states,
+                        (true, false) => &self.stroke_simple_pipeline_states,
+                        (false, true) => &self.stroke_wide_edges_pipeline_states,
+                        (false, false) => &self.stroke_alone_edges_pipeline_states,
+                    },
+                    &self.stroke_edges_state,
+                    StrokePart::Sides,
+                    edges,
+                )),
+            ],
+            StrokeGroupKind::Blended => [
+                Some((
+                    &self.stroke_middles_pipeline_states,
+                    test,
+                    StrokePart::Middles,
+                    middles,
+                )),
+                Some((
+                    &self.stroke_edges_pipeline_states,
+                    test,
+                    StrokePart::Edges,
+                    edges,
+                )),
+                None,
+            ],
+        };
+        for (pipeline_states, depth_state, part, (points, joints)) in steps.into_iter().flatten() {
+            // Simple opaque strokes have neither middle triangles nor fans.
+            let narrow = matches!(part, StrokePart::Edges)
+                && group.kind == StrokeGroupKind::Opaque
+                && group.simple_edges
+                && group.middles.is_empty();
+            let (indices, index_count, fan_indices, fan_index_count) = match part {
+                StrokePart::Middles => (
+                    &self.stroke_middle_indices,
+                    6,
+                    &self.stroke_fan_middle_indices,
+                    3,
+                ),
+                StrokePart::Edges if narrow => (
+                    &self.stroke_narrow_indices,
+                    18,
+                    &self.stroke_fan_edge_indices,
+                    6,
+                ),
+                StrokePart::Edges => (
+                    &self.stroke_edge_indices,
+                    24,
+                    &self.stroke_fan_edge_indices,
+                    6,
+                ),
+                StrokePart::Sides => (
+                    &self.stroke_side_indices,
+                    12,
+                    &self.stroke_fan_edge_indices,
+                    6,
+                ),
+            };
+            if !points.is_empty() || !joints.is_empty() {
+                command_encoder.setDepthStencilState(Some(depth_state));
+            }
+            // Both are cheaper as indexed triangles than as instances. The shaders take the
+            // segment or the part of a fan, and the corner, from the vertex index.
+            let segments = if narrow {
+                &self.stroke_simple_opaque_pipeline_state
+            } else {
+                &pipeline_states.segments
+            };
+            let draws = [
+                (segments, indices, index_count, points),
+                (&pipeline_states.fans, fan_indices, fan_index_count, joints),
+            ];
+            for (pipeline_state, indices, index_count, pieces) in draws {
+                if pieces.is_empty() {
+                    continue;
+                }
+                command_encoder.setRenderPipelineState(pipeline_state);
+                let mut start = pieces.start;
+                while start < pieces.end {
+                    let count = (pieces.end - start).min(STROKE_SEGMENTS_PER_DRAW);
+                    // SAFETY: The buffers bound above hold every point in the range and one
+                    // after it, and every part of a fan in the range, each of a point in them.
+                    // The index buffer holds `index_count` indices for each of
+                    // `STROKE_SEGMENTS_PER_DRAW` pieces.
+                    unsafe {
+                        command_encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+                            MTLPrimitiveType::Triangle,
+                            count * index_count,
+                            MTLIndexType::UInt16,
+                            indices,
+                            0,
+                            1,
+                            (start * 8) as isize,
+                            0,
+                        );
+                    }
+                    start += count;
+                }
+            }
+        }
+        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+        command_encoder.setScissorRect(MTLScissorRect {
+            x: 0,
+            y: 0,
+            width: viewport_size.width.0.max(0) as usize,
+            height: viewport_size.height.0.max(0) as usize,
+        });
     }
 
     fn draw_shadows(
@@ -1306,12 +1910,67 @@ impl MetalRenderer {
     }
 }
 
+impl CompositeTarget {
+    fn new(
+        device: &ProtocolObject<dyn MTLDevice>,
+        is_apple_gpu: bool,
+        size: Size<DevicePixels>,
+    ) -> Result<Self> {
+        let (width, height) = (size.width.0 as usize, size.height.0 as usize);
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: `CompositeTargets` keeps the size positive, and no larger than the frame's, which
+        // is within the device's limit. The limit is a multiple of what the size is rounded to.
+        unsafe {
+            descriptor.setWidth(width);
+            descriptor.setHeight(height);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        Ok(Self {
+            color: device
+                .newTextureWithDescriptor(&descriptor)
+                .context("allocating composite texture")?,
+            depth: new_depth_texture(device, is_apple_gpu, width, height)?,
+        })
+    }
+}
+
+/// Creates a depth texture for a render target of the given size, which the device supports.
+fn new_depth_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    is_apple_gpu: bool,
+    width: usize,
+    height: usize,
+) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    let descriptor = MTLTextureDescriptor::new();
+    // SAFETY: The size is that of a render target, which the device supports.
+    unsafe {
+        descriptor.setWidth(width);
+        descriptor.setHeight(height);
+    }
+    // The stencil tells which pixels an edge of a stroke was drawn in already.
+    descriptor.setPixelFormat(MTLPixelFormat::Depth32Float_Stencil8);
+    descriptor.setUsage(MTLTextureUsage::RenderTarget);
+    // The depth buffer never leaves its render pass, so Apple GPUs can keep
+    // it in tile memory without allocating any backing store.
+    descriptor.setStorageMode(if is_apple_gpu {
+        MTLStorageMode::Memoryless
+    } else {
+        MTLStorageMode::Private
+    });
+    device
+        .newTextureWithDescriptor(&descriptor)
+        .context("allocating depth texture")
+}
+
 fn new_command_encoder_for_texture(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     texture: &ProtocolObject<dyn MTLTexture>,
     depth_texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
-    clear_color: MTLClearColor,
+    depth_scale: f32,
+    clear_alpha: Option<f64>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
@@ -1322,8 +1981,17 @@ fn new_command_encoder_for_texture(
     };
     color_attachment.setTexture(Some(texture));
     color_attachment.setStoreAction(MTLStoreAction::Store);
-    color_attachment.setLoadAction(MTLLoadAction::Clear);
-    color_attachment.setClearColor(clear_color);
+    if let Some(alpha) = clear_alpha {
+        color_attachment.setLoadAction(MTLLoadAction::Clear);
+        color_attachment.setClearColor(MTLClearColor {
+            red: 0.,
+            green: 0.,
+            blue: 0.,
+            alpha,
+        });
+    } else {
+        color_attachment.setLoadAction(MTLLoadAction::Load);
+    }
 
     let depth_attachment = render_pass_descriptor.depthAttachment();
     depth_attachment.setTexture(Some(depth_texture));
@@ -1331,6 +1999,11 @@ fn new_command_encoder_for_texture(
     depth_attachment.setClearDepth(0.0);
     // The depth buffer is only needed within this pass.
     depth_attachment.setStoreAction(MTLStoreAction::DontCare);
+    let stencil_attachment = render_pass_descriptor.stencilAttachment();
+    stencil_attachment.setTexture(Some(depth_texture));
+    stencil_attachment.setLoadAction(MTLLoadAction::Clear);
+    stencil_attachment.setClearStencil(0);
+    stencil_attachment.setStoreAction(MTLStoreAction::DontCare);
 
     let command_encoder = command_buffer
         .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
@@ -1343,6 +2016,20 @@ fn new_command_encoder_for_texture(
         znear: 0.0,
         zfar: 1.0,
     });
+    // SAFETY: Metal copies both values, which match every vertex shader's
+    // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+    unsafe {
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(&viewport_size).cast(),
+            mem::size_of_val(&viewport_size),
+            GlobalInputIndex::ViewportSize as usize,
+        );
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(&depth_scale).cast(),
+            mem::size_of_val(&depth_scale),
+            GlobalInputIndex::DepthScale as usize,
+        );
+    }
     Ok(command_encoder)
 }
 
@@ -1380,49 +2067,157 @@ fn read_texture_to_image(
     }
 }
 
+/// How a pipeline mixes its output with what was drawn before it.
+#[derive(Clone, Copy)]
+struct Blending {
+    source_color: MTLBlendFactor,
+    destination_color: MTLBlendFactor,
+    write_mask: MTLColorWriteMask,
+}
+
+impl Blending {
+    const STRAIGHT_ALPHA: Self = Self {
+        source_color: MTLBlendFactor::SourceAlpha,
+        destination_color: MTLBlendFactor::OneMinusSourceAlpha,
+        write_mask: MTLColorWriteMask::All,
+    };
+    /// Leaves the colors alone.
+    const DEPTH_ONLY: Self = Self {
+        source_color: MTLBlendFactor::Zero,
+        destination_color: MTLBlendFactor::One,
+        write_mask: MTLColorWriteMask::empty(),
+    };
+    const PREMULTIPLIED_ALPHA: Self = Self {
+        source_color: MTLBlendFactor::One,
+        destination_color: MTLBlendFactor::OneMinusSourceAlpha,
+        write_mask: MTLColorWriteMask::All,
+    };
+    /// Multiplying `source` with `destination`, both premultiplied, gives
+    ///
+    /// ```text
+    /// source * destination
+    ///     + destination * (1 - source.a)
+    ///     + source * (1 - destination.a)
+    /// ```
+    ///
+    /// The first pipeline adds up the first two terms. It leaves the alpha alone, because the
+    /// second one needs it to add the last term. That one has no effect on an opaque destination.
+    const MULTIPLY: [Self; 2] = [
+        Self {
+            source_color: MTLBlendFactor::DestinationColor,
+            destination_color: MTLBlendFactor::OneMinusSourceAlpha,
+            write_mask: MTLColorWriteMask::from_bits_retain(
+                MTLColorWriteMask::All.bits() & !MTLColorWriteMask::Alpha.bits(),
+            ),
+        },
+        Self {
+            source_color: MTLBlendFactor::OneMinusDestinationAlpha,
+            destination_color: MTLBlendFactor::One,
+            write_mask: MTLColorWriteMask::All,
+        },
+    ];
+}
+
 fn build_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
     label: &str,
     vertex_fn_name: &str,
     fragment_fn_name: &str,
-    pixel_format: MTLPixelFormat,
-    blending: bool,
+    blending: Option<Blending>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
     let vertex_fn = library
         .newFunctionWithName(&NSString::from_str(vertex_fn_name))
         .with_context(|| format!("locating vertex function {vertex_fn_name}"))?;
-    let fragment_fn = library
-        .newFunctionWithName(&NSString::from_str(fragment_fn_name))
-        .with_context(|| format!("locating fragment function {fragment_fn_name}"))?;
-
     let descriptor = MTLRenderPipelineDescriptor::new();
     descriptor.setLabel(Some(&NSString::from_str(label)));
     descriptor.setVertexFunction(Some(vertex_fn.as_ref()));
-    descriptor.setFragmentFunction(Some(fragment_fn.as_ref()));
+    // Without a pixel shader, only depths are drawn.
+    if !fragment_fn_name.is_empty() {
+        let fragment_fn = library
+            .newFunctionWithName(&NSString::from_str(fragment_fn_name))
+            .with_context(|| format!("locating fragment function {fragment_fn_name}"))?;
+        descriptor.setFragmentFunction(Some(fragment_fn.as_ref()));
+    }
     // SAFETY: Index zero is within the pipeline's color attachment array.
     let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
-    color_attachment.setPixelFormat(pixel_format);
-    color_attachment.setBlendingEnabled(blending);
-    color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
-    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-    descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+    color_attachment.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    color_attachment.setBlendingEnabled(blending.is_some());
+    if let Some(blending) = blending {
+        color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+        color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+        color_attachment.setSourceRGBBlendFactor(blending.source_color);
+        color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+        color_attachment.setDestinationRGBBlendFactor(blending.destination_color);
+        color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        color_attachment.setWriteMask(blending.write_mask);
+    }
+    descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float_Stencil8);
+    descriptor.setStencilAttachmentPixelFormat(MTLPixelFormat::Depth32Float_Stencil8);
 
     device
         .newRenderPipelineStateWithDescriptor_error(&descriptor)
         .with_context(|| format!("creating {label} render pipeline"))
 }
 
+/// The same shaders for the segments of strokes, and for the fans at their caps and joins.
+struct StrokePipelineStates {
+    segments: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    fans: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+}
+
+/// Which triangles of the segments and fans of strokes are drawn.
+#[derive(Clone, Copy)]
+enum StrokePart {
+    /// What the strokes cover entirely.
+    Middles,
+    /// What they cover in part.
+    Edges,
+    /// The same without the ends of segments, for strokes whose ends are all drawn as fans:
+    /// see [`gpui::StrokePoint::FANNED`].
+    Sides,
+}
+
+/// The bit of the stencil that tells in which pixels an edge of a stroke was drawn already: see
+/// [`StrokeGroupKind::Translucent`].
+const STROKE_EDGE_MARK: u32 = 1;
+
+/// The bit of the stencil that tells in which pixels a stroke wrote a depth, and the reference
+/// value that every stroke is drawn with: see [`StrokeGroup::resets`].
+const STROKE_DEPTH_MARK: u32 = 2;
+
+/// For strokes: tests and writes depth like [`build_depth_stencil_state`], and only draws where
+/// the bits of the stencil that are in `stencil_bits` compare to those of [`STROKE_DEPTH_MARK`]
+/// as given. `operation` is what happens to the stencil where something is drawn.
+fn build_stroke_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+    compare: MTLCompareFunction,
+    write_depth: bool,
+    stencil_compare: MTLCompareFunction,
+    stencil_bits: u32,
+    operation: MTLStencilOperation,
+) -> Result<Retained<ProtocolObject<dyn MTLDepthStencilState>>> {
+    let stencil = MTLStencilDescriptor::new();
+    stencil.setStencilCompareFunction(stencil_compare);
+    stencil.setReadMask(stencil_bits);
+    stencil.setDepthStencilPassOperation(operation);
+    let descriptor = MTLDepthStencilDescriptor::new();
+    descriptor.setDepthCompareFunction(compare);
+    descriptor.setDepthWriteEnabled(write_depth);
+    descriptor.setFrontFaceStencil(Some(&stencil));
+    descriptor.setBackFaceStencil(Some(&stencil));
+    device
+        .newDepthStencilStateWithDescriptor(&descriptor)
+        .context("creating depth stencil state")
+}
+
 fn build_depth_stencil_state(
     device: &ProtocolObject<dyn MTLDevice>,
+    compare: MTLCompareFunction,
     write_depth: bool,
 ) -> Result<Retained<ProtocolObject<dyn MTLDepthStencilState>>> {
     let descriptor = MTLDepthStencilDescriptor::new();
-    descriptor.setDepthCompareFunction(MTLCompareFunction::Greater);
+    descriptor.setDepthCompareFunction(compare);
     descriptor.setDepthWriteEnabled(write_depth);
     device
         .newDepthStencilStateWithDescriptor(&descriptor)
@@ -1440,12 +2235,18 @@ struct InstanceBindings {
     path_tiles: InstanceBinding,
     path_curves: InstanceBinding,
     path_paints: InstanceBinding,
+    stroke_points: InstanceBinding,
+    stroke_paints: InstanceBinding,
+    stroke_joints: InstanceBinding,
+    stroke_resets: InstanceBinding,
+    stroke_groups: Vec<StrokeGroup>,
     shadows: InstanceBinding,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
     surfaces: InstanceBinding,
     native_views: InstanceBinding,
+    composites: InstanceBinding,
 }
 
 fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
@@ -1455,7 +2256,30 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
     for path in &scene.paths {
         path.append_to(&mut path_paints, &mut path_curves, &mut path_tiles);
     }
+    let (stroke_points, slots) = writer.allocate(scene.stroke_point_count())?;
+    let mut slots = slots.iter_mut();
+    let mut stroke_paints = Vec::with_capacity(scene.strokes.len());
+    let mut stroke_joints = Vec::new();
+    let mut stroke_resets = Vec::new();
+    let stroke_groups = scene.write_stroke_points(
+        &mut stroke_paints,
+        0,
+        |point| {
+            slots
+                .next()
+                .expect("reserved all stroke points")
+                .write(point);
+        },
+        &mut stroke_joints,
+        &mut stroke_resets,
+    );
+    debug_assert_eq!(slots.len(), 0);
     Ok(InstanceBindings {
+        stroke_points,
+        stroke_paints: writer.write(&stroke_paints)?,
+        stroke_joints: writer.write(&stroke_joints)?,
+        stroke_resets: writer.write(&stroke_resets)?,
+        stroke_groups,
         quads: writer.write(&scene.quads)?,
         path_tiles: writer.write(&path_tiles)?,
         path_curves: writer.write(&path_curves)?,
@@ -1472,6 +2296,12 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
             SurfaceBounds {
                 bounds: native_view.bounds,
                 content_mask: native_view.content_mask,
+            }
+        }))?,
+        composites: writer.write_iter(scene.composites().iter().map(|composite| {
+            CompositeInstance {
+                bounds: composite.content_mask.bounds,
+                opacity: composite.opacity,
             }
         }))?,
     })
@@ -1654,10 +2484,24 @@ enum SurfaceInputIndex {
 }
 
 #[repr(C)]
+enum CompositeInputIndex {
+    Composites = 2,
+    Texture = 3,
+}
+
+#[repr(C)]
 enum PathTileInputIndex {
     Tiles = 2,
     Curves = 3,
     Paints = 4,
+}
+
+#[repr(C)]
+enum StrokeInputIndex {
+    Points = 2,
+    Paints = 3,
+    Joints = 4,
+    Resets = 5,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1665,6 +2509,13 @@ enum PathTileInputIndex {
 pub struct SurfaceBounds {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+}
+
+#[derive(Clone, Debug)]
+#[repr(C)]
+pub struct CompositeInstance {
+    pub bounds: Bounds<ScaledPixels>,
+    pub opacity: f32,
 }
 
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -1765,6 +2616,10 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 
     fn sprite_atlas(&self) -> Rc<dyn gpui::PlatformAtlas> {
         self.renderer.sprite_atlas().clone()
+    }
+
+    fn draws_stroke_segments(&self) -> bool {
+        true
     }
 
     #[cfg(feature = "bench-support")]

@@ -2270,6 +2270,13 @@ impl PlatformWindow for WaylandWindow {
         state.client.update_ime_position(bounds);
     }
 
+    fn draws_stroke_segments(&self) -> bool {
+        self.borrow()
+            .renderer
+            .as_ref()
+            .is_some_and(WgpuRenderer::draws_stroke_segments)
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.borrow().renderer.as_ref()?.gpu_specs()
     }
