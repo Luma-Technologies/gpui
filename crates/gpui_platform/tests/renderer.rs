@@ -681,7 +681,7 @@ fn clipped_gradient_strokes_fade_with_their_composite() -> Result<()> {
             linear_color_stop(gpui::red().opacity(0.5), 0.),
             linear_color_stop(gpui::blue().opacity(0.5), 1.),
         );
-        scene.insert_primitive(painted(path.build()?, 1., mask, color.into()));
+        scene.insert_primitive(painted(path.build()?, 1., mask, color));
         scene.pop_composite();
         scene.insert_primitive(solid_quad(68., 10., 8., 8., gpui::rgb(0x00ff00).into()));
         scene.finish();
