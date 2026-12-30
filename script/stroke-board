@@ -30,10 +30,28 @@ def baseline(path):
     subprocess.run(["tar", "-xf", "-"], cwd=path, input=archive, check=True)
     platform = Path("crates/gpui_platform")
     fixture = platform / "benches/stroke_board/linux.rs"
-    for name in (platform / "benches/stroke_board.rs", fixture, platform / "Cargo.toml",
-                 Path("Cargo.lock")):
+    for name in (platform / "benches/stroke_board.rs", fixture):
         (path / name).parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(ROOT / name, path / name)
+    # Keep main's renderer features and dependency graph. The fixture only
+    # needs a bench target and the existing workspace libc for thread time.
+    manifest = path / platform / "Cargo.toml"
+    with manifest.open("a") as output:
+        output.write("""
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+
+[[bench]]
+name = "stroke_board"
+harness = false
+required-features = ["bench-support"]
+""")
+    lock = path / "Cargo.lock"
+    before, package = lock.read_text().split('name = "gpui_platform"\n')
+    package, after = package.split('[[package]]', 1)
+    assert package.count(' "libtest-mimic",') == 1
+    package = package.replace(' "libtest-mimic",', ' "libc",\n "libtest-mimic",')
+    lock.write_text(before + 'name = "gpui_platform"\n' + package + '[[package]]' + after)
     code = (path / fixture).read_text()
     for old, new in (("renderer.draws_stroke_segments()", "false"),
                      ("PaintedPath::with_stroke_segments", "PaintedPath::new"),
