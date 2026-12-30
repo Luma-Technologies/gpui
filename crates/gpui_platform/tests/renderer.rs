@@ -1288,11 +1288,15 @@ fn the_shorter_arm_of_a_hairpin_keeps_its_miter() -> Result<()> {
                 )?);
                 scene.finish();
                 let image = renderer.render_scene_to_image(&scene, device_size(110, 110))?;
-                let sample = rgba_pixel(&image, 52, 28)[0];
-                assert!(
-                    sample.abs_diff((255. * (1. - alpha)) as u8) < 3,
-                    "got {sample} at {alpha}"
-                );
+                // Both pixels are inside the short arm's miter. The second
+                // also intersects the returning arm's antialiased edge.
+                for (x, y) in [(52, 28), (53, 33)] {
+                    let sample = rgba_pixel(&image, x, y)[0];
+                    assert!(
+                        sample.abs_diff((255. * (1. - alpha)) as u8) < 3,
+                        "({x}, {y}) was {sample} at {alpha}"
+                    );
+                }
                 points.reverse();
             }
         }

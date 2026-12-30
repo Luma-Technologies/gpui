@@ -2018,7 +2018,7 @@ StrokeVertex stroke_segment(uint vertex_id, constant StrokePoint *points,
     is_cut_back = false;
     // The inset edges of an uncut miter meet on the same bisector. Give
     // its solid tip priority over the fringe of an overlapping join.
-    bool inset_miter = !is_flat && !is_inside && ending == STROKE_END_JOIN_MITER &&
+    bool inset_miter = !is_flat && !is_inside && end == STROKE_END_JOIN_MITER &&
                        cosine < 0.0 && radius >= 2.0 * STROKE_PIXEL_REACH;
     offset = middle * (side * ((is_outer || inset_miter) ? across / (1.0 + cosine)
                                                          : covered / sqrt(2.0 + 2.0 * cosine)));
@@ -2814,9 +2814,12 @@ StrokeOwned stroke_owned(StrokeInput input, float4 turns, float2 local, float2 c
   bool2 on_tip = corner && limits == uint2(STROKE_LIMIT_NONE) &&
                  local.y * turns.xy < 0.0 && float2(-local.x, local_end.x) > STROKE_UNSURE;
   float2 across_others = abs(local.y * turns.zw + float2(local.x, -local_end.x) * turns.xy);
+  // Flat strokes must keep the tip through the other arm's fringe.
+  // With depth, the winning edge still needs the turn until it clears it.
+  float side_limit = is_alone ? reach + STROKE_UNSURE : radius - STROKE_PIXEL_REACH - STROKE_UNSURE;
   owned.keep_tip = is_own_cut && on_tip.yx &&
                    (beside_others > input.others + STROKE_UNSURE ||
-                    across_others > reach + STROKE_UNSURE);
+                    across_others > side_limit);
   float within = STROKE_PIXEL_REACH + STROKE_UNSURE;
   bool is_within = local.x > within && local_end.x < -within;
   if (is_unsure.x && !owned.keep_tip.x) {

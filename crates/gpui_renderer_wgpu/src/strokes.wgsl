@@ -1202,9 +1202,13 @@ fn stroke_owned(input: StrokeInput, turns: vec4f, local: vec2f, cuts: vec2f, rad
                  (local.y * turns.xy < vec2f(0.0)) &
                  (vec2f(-local.x, local_end.x) > vec2f(STROKE_UNSURE));
     let across_others = abs(local.y * turns.zw + vec2f(local.x, -local_end.x) * turns.xy);
+    // Flat strokes must keep the tip through the other arm's fringe.
+    // With depth, the winning edge still needs the turn until it clears it.
+    let side_limit = select(radius - STROKE_PIXEL_REACH - STROKE_UNSURE,
+                            reach + STROKE_UNSURE, is_alone);
     owned.keep_tip = is_own_cut & on_tip.yx &
                      ((beside_others > input.others + vec2f(STROKE_UNSURE)) |
-                      (across_others > vec2f(reach + STROKE_UNSURE)));
+                      (across_others > vec2f(side_limit)));
     let within: f32 = STROKE_PIXEL_REACH + STROKE_UNSURE;
     let is_within: bool = local.x > within && local_end.x < -within;
     if (is_unsure.x && !owned.keep_tip.x) {
