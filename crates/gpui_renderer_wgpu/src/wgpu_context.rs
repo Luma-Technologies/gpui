@@ -204,8 +204,26 @@ impl WgpuContext {
 
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
-        let instance = Self::instance(None);
         let device_id_filter = Self::device_id_filter();
+        // As for window surfaces, avoid loading EGL when it cannot affect
+        // adapter selection. A virtual or software Vulkan adapter may lose to
+        // GL, and a device override may name an adapter missing from Vulkan.
+        #[cfg(target_os = "linux")]
+        if let Ok(result) = Self::try_headless(wgpu::Backends::VULKAN, device_id_filter) {
+            return Ok(result);
+        }
+        Self::try_headless(
+            wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            device_id_filter,
+        )
+    }
+
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+    fn try_headless(
+        backends: wgpu::Backends,
+        device_id_filter: Option<u32>,
+    ) -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+        let instance = Self::instance_with_backends(None, backends);
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
             gpui::block_on(async {
                 let mut adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
@@ -213,6 +231,11 @@ impl WgpuContext {
 
                 for adapter in adapters {
                     let adapter_info = adapter.get_info();
+                    if backends == wgpu::Backends::VULKAN
+                        && !vulkan_choice_is_final(&adapter_info, None, device_id_filter)
+                    {
+                        anyhow::bail!("GL may provide a preferred adapter");
+                    }
                     let Some(target_format) = Self::headless_target_format(&adapter) else {
                         log::warn!(
                             "Adapter {:?} has no supported headless render target format",
@@ -519,11 +542,10 @@ impl WgpuContext {
     /// has the Vulkan backend only, and keeps it when adapter selection on it settles on the
     /// adapter that selection on a `VULKAN | GL` instance would have picked:
     ///
-    /// - `GPUI_DEVICE_ID` isn't set, because it can name an adapter only the GL backend lists.
-    /// - The adapter is a discrete, integrated or "other" GPU. [`Self::sort_adapters`] ranks
-    ///   those ahead of or level with a GL adapter, but ranks a virtual GPU behind GL's "other".
-    /// - The adapter is the compositor's GPU, when the compositor's GPU is known. GL adapters
-    ///   report no device ID, so they never match it.
+    /// - If `GPUI_DEVICE_ID` is set, the selected Vulkan adapter must match it.
+    /// - Otherwise a discrete or integrated GPU wins over GL. When the compositor's GPU
+    ///   is known we require a match as well. GL can report an integrated GPU but never
+    ///   reports a device ID.
     ///
     /// Otherwise it drops that instance and creates the `VULKAN | GL` one. `create_surface`
     /// creates the window's surface on the instance it is given, since a surface can only be
@@ -539,7 +561,8 @@ impl WgpuContext {
     where
         W: raw_window_handle::HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        if Self::device_id_filter().is_none() {
+        let device_id_filter = Self::device_id_filter();
+        if cfg!(target_os = "linux") || device_id_filter.is_none() {
             let vulkan = Self::instance_with_backends(
                 Some(Box::new(window.clone())),
                 wgpu::Backends::VULKAN,
@@ -554,6 +577,7 @@ impl WgpuContext {
                     if vulkan_choice_is_final(
                         &context.adapter.get_info(),
                         compositor_gpu.as_ref(),
+                        device_id_filter,
                     ) =>
                 {
                     return Ok((surface, context));
@@ -910,10 +934,16 @@ fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
 fn vulkan_choice_is_final(
     info: &wgpu::AdapterInfo,
     compositor_gpu: Option<&CompositorGpuHint>,
+    device_id_filter: Option<u32>,
 ) -> bool {
+    if let Some(id) = device_id_filter {
+        // A nonzero matching ID takes precedence over the compositor and
+        // device type. GL adapters report zero and cannot match.
+        return id != 0 && info.device == id;
+    }
     let outranks_gl = matches!(
         info.device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Other
+        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
     );
     let is_compositor_gpu = compositor_gpu.is_none_or(|hint| {
         info.device != 0 && info.vendor == hint.vendor_id && info.device == hint.device_id
@@ -1007,17 +1037,27 @@ mod tests {
             device_id: 0x15bf,
         };
         let integrated = adapter_info(wgpu::DeviceType::IntegratedGpu, 0x1002, 0x15bf);
-        assert!(vulkan_choice_is_final(&integrated, None));
-        assert!(vulkan_choice_is_final(&integrated, Some(&hint)));
+        assert!(vulkan_choice_is_final(&integrated, None, None));
+        assert!(vulkan_choice_is_final(&integrated, Some(&hint), None));
 
         // Another GPU than the compositor's: the hint ranks the compositor's GPU first.
         let other_gpu = adapter_info(wgpu::DeviceType::DiscreteGpu, 0x10de, 0x2684);
-        assert!(vulkan_choice_is_final(&other_gpu, None));
-        assert!(!vulkan_choice_is_final(&other_gpu, Some(&hint)));
+        assert!(vulkan_choice_is_final(&other_gpu, None, None));
+        assert!(!vulkan_choice_is_final(&other_gpu, Some(&hint), None));
 
+        assert!(vulkan_choice_is_final(
+            &other_gpu,
+            Some(&hint),
+            Some(0x2684)
+        ));
+        assert!(!vulkan_choice_is_final(&other_gpu, None, Some(0x15bf)));
+        assert!(!vulkan_choice_is_final(&other_gpu, None, Some(0)));
+        let unknown = adapter_info(wgpu::DeviceType::Other, 0, 0);
+        assert!(!vulkan_choice_is_final(&unknown, None, None));
+        assert!(!vulkan_choice_is_final(&unknown, None, Some(0)));
         // GL reports no device ID, so a virtual GPU behind GL's "other" type loses to it.
         let virtual_gpu = adapter_info(wgpu::DeviceType::VirtualGpu, 0x1af4, 0x1050);
-        assert!(!vulkan_choice_is_final(&virtual_gpu, None));
+        assert!(!vulkan_choice_is_final(&virtual_gpu, None, None));
     }
 
     /// An instance with only wgpu's no-op backend. When enabled, the backend lists one software
