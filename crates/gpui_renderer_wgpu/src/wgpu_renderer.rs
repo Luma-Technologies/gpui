@@ -3709,6 +3709,26 @@ mod tests {
         let (context, format) = WgpuContext::create_headless()?;
         let cache = PipelineCache::for_context(&context, &context.adapter.get_info());
         let mut generation = context.errors().current_generation();
+        // Isolate a worker error from the invalid target below, which also
+        // causes validation errors on the caller. A caller-side error scope
+        // should not swallow a worker's device-wide diagnostic.
+        let mut batch = PipelineBatch::default();
+        let device = context.device.clone();
+        let finish = batch.queue(move || {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("invalid worker shader"),
+                source: wgpu::ShaderSource::Wgsl("invalid".into()),
+            })
+        });
+        let scope = context
+            .device
+            .push_error_scope(wgpu::ErrorFilter::Validation);
+        let job = batch.jobs.pop().unwrap();
+        gpui::block_on(blocking::unblock(job));
+        drop(finish());
+        assert!(gpui::block_on(scope.pop()).is_none());
+        assert!(context.errors().observe_error(&mut generation).is_some());
+
         cache.get(
             wgpu::TextureFormat::Depth32Float,
             wgpu::CompositeAlphaMode::Opaque,

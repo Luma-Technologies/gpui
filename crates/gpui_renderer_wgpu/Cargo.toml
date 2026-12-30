@@ -64,7 +64,9 @@ web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
 wgpu = { workspace = true, features = ["webgl"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-blocking.workspace = true
+# 1.7.0 wakes idle compiler threads every 500 ms instead of releasing them.
+# Restore the workspace requirement once https://github.com/smol-rs/blocking/issues/83 ships.
+blocking = ">=1.6.2, <1.7.0"
 
 [build-dependencies]
 naga = { workspace = true, optional = true, features = ["wgsl-in", "serialize"] }
