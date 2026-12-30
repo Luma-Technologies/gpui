@@ -1,3 +1,4 @@
+mod sources;
 mod strokes;
 
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
@@ -37,15 +38,6 @@ const WEBGL_SHADERS: &str = concat!(
     include_str!("shaders_common.wgsl"),
     include_str!("shaders.wgsl"),
     include_str!("shaders_webgl.wgsl"),
-);
-
-/// Subpixel text rendering requires dual-source blending, so it gets its own variants.
-const SUBPIXEL_STORAGE_BUFFER_SHADERS: &str = concat!(
-    "enable dual_source_blending;\n",
-    include_str!("shaders_common.wgsl"),
-    include_str!("shaders.wgsl"),
-    include_str!("shaders_storage.wgsl"),
-    include_str!("shaders_subpixel.wgsl"),
 );
 
 const SUBPIXEL_WEBGL_SHADERS: &str = concat!(
@@ -267,6 +259,54 @@ pub(crate) struct PipelineCache {
     uses_texture_instance_data: bool,
     depth_format: wgpu::TextureFormat,
     sets: parking_lot::Mutex<FxHashMap<(wgpu::TextureFormat, bool), Arc<WgpuPipelines>>>,
+}
+
+#[cfg(prepared_shaders)]
+include!(concat!(env!("OUT_DIR"), "/prepared.rs"));
+
+/// On Vulkan, wgpu specializes a multi-entry module for each pipeline stage.
+/// Give it a single entry point at a time and reuse its validated module
+/// across pipelines that share that stage.
+enum ShaderModules {
+    Wgsl(wgpu::ShaderModule),
+    #[cfg(prepared_shaders)]
+    Prepared(FxHashMap<&'static str, wgpu::ShaderModule>),
+}
+
+impl ShaderModules {
+    fn storage(device: &wgpu::Device, label: &str, source: &'static str) -> Self {
+        #[cfg(prepared_shaders)]
+        // Keep the WGSL source and spans for diagnostics in debug builds.
+        if !cfg!(debug_assertions) && device.adapter_info().backend == wgpu::Backend::Vulkan {
+            return Self::Prepared(Default::default());
+        }
+        Self::wgsl(device, label, source)
+    }
+
+    fn wgsl(device: &wgpu::Device, label: &str, source: &'static str) -> Self {
+        Self::Wgsl(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        }))
+    }
+
+    fn entry(&mut self, _device: &wgpu::Device, _name: &'static str) -> wgpu::ShaderModule {
+        match self {
+            Self::Wgsl(module) => module.clone(),
+            #[cfg(prepared_shaders)]
+            Self::Prepared(modules) => modules
+                .entry(_name)
+                .or_insert_with(|| {
+                    let stage: naga::Module = postcard::from_bytes(prepared_bytes(_name))
+                        .expect("shader embedded by the build script");
+                    _device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(_name),
+                        source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(stage)),
+                    })
+                })
+                .clone(),
+        }
+    }
 }
 
 impl PipelineCache {
@@ -999,14 +1039,15 @@ impl WgpuRendererCore {
         // Parse and validate just one module, even when drawing subpixel text.
         let shader_source = match (uses_texture_instance_data, dual_source_blending) {
             (false, false) => STORAGE_BUFFER_SHADERS,
-            (false, true) => SUBPIXEL_STORAGE_BUFFER_SHADERS,
+            (false, true) => sources::SUBPIXEL_STORAGE,
             (true, false) => WEBGL_SHADERS,
             (true, true) => SUBPIXEL_WEBGL_SHADERS,
         };
-        let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("gpui_shaders"),
-            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
-        });
+        let mut shaders = if uses_texture_instance_data {
+            ShaderModules::wgsl(device, "gpui_shaders", shader_source)
+        } else {
+            ShaderModules::storage(device, "gpui_shaders", shader_source)
+        };
 
         let premultiplied_alpha = alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
         let blend_mode = if premultiplied_alpha {
@@ -1021,15 +1062,15 @@ impl WgpuRendererCore {
             write_mask: wgpu::ColorWrites::ALL,
         };
 
-        let create_pipeline = |name: &str,
-                               vs_entry: &str,
-                               fs_entry: &str,
-                               globals_layout: &wgpu::BindGroupLayout,
-                               data_layout: &wgpu::BindGroupLayout,
-                               texture_layout: Option<&wgpu::BindGroupLayout>,
-                               topology: wgpu::PrimitiveTopology,
-                               color_targets: &[Option<wgpu::ColorTargetState>],
-                               depth_write_enabled: bool| {
+        let mut create_pipeline = |name: &str,
+                                   vs_entry: &'static str,
+                                   fs_entry: &'static str,
+                                   globals_layout: &wgpu::BindGroupLayout,
+                                   data_layout: &wgpu::BindGroupLayout,
+                                   texture_layout: Option<&wgpu::BindGroupLayout>,
+                                   topology: wgpu::PrimitiveTopology,
+                                   color_targets: &[Option<wgpu::ColorTargetState>],
+                                   depth_write_enabled: bool| {
             let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
             bind_group_layouts.extend(texture_layout.map(Some));
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1042,13 +1083,13 @@ impl WgpuRendererCore {
                 label: Some(name),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
-                    module: &shader_module,
+                    module: &shaders.entry(device, vs_entry),
                     entry_point: Some(vs_entry),
                     buffers: &[],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &shader_module,
+                    module: &shaders.entry(device, fs_entry),
                     entry_point: Some(fs_entry),
                     targets: color_targets,
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -1220,7 +1261,7 @@ impl WgpuRendererCore {
             false,
         );
 
-        let create_composite_pipeline = |name, blend, write_mask| {
+        let mut create_composite_pipeline = |name, blend, write_mask| {
             create_pipeline(
                 name,
                 "vs_composite",
@@ -3683,8 +3724,8 @@ mod tests {
 
     #[test]
     fn stroke_shader_is_valid_wgsl() {
-        validate_wgsl(strokes::SHADERS, naga::valid::Capabilities::empty());
-        let module = naga::front::wgsl::parse_str(strokes::SHADERS).unwrap();
+        validate_wgsl(sources::STROKES, naga::valid::Capabilities::empty());
+        let module = naga::front::wgsl::parse_str(sources::STROKES).unwrap();
         for (name, size) in [
             ("points", size_of::<gpui::StrokePoint>()),
             ("paints", size_of::<gpui::StrokePaint>()),
@@ -3701,6 +3742,46 @@ mod tests {
         }
     }
 
+    #[cfg(prepared_shaders)]
+    #[test]
+    fn prepared_stages_match_wgsl() {
+        use naga::{
+            back::{pipeline_constants, spv},
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+        for (source, capabilities) in [
+            (STORAGE_BUFFER_SHADERS, Capabilities::empty()),
+            (
+                sources::SUBPIXEL_STORAGE,
+                Capabilities::DUAL_SOURCE_BLENDING,
+            ),
+            (sources::STROKES, Capabilities::empty()),
+        ] {
+            let mut validator = Validator::new(ValidationFlags::all(), capabilities);
+            let module = naga::front::wgsl::parse_str(source).unwrap();
+            let info = validator.validate(&module).unwrap();
+            for entry in &module.entry_points {
+                let stage: naga::Module =
+                    postcard::from_bytes(prepared_bytes(&entry.name)).unwrap();
+                assert_eq!(stage.entry_points.len(), 1);
+                assert_eq!(stage.entry_points[0].name, entry.name);
+                let stage_info = validator.validate(&stage).unwrap();
+                // Compare with wgpu's normal per-pipeline specialization.
+                let (expected, expected_info) = pipeline_constants::process_overrides(
+                    &module,
+                    &info,
+                    Some((entry.stage, &entry.name)),
+                    &Default::default(),
+                )
+                .unwrap();
+                let options = spv::Options::default();
+                let actual = spv::write_vec(&stage, &stage_info, &options, None).unwrap();
+                let reference = spv::write_vec(&expected, &expected_info, &options, None).unwrap();
+                assert!(actual == reference, "SPIR-V differs for {}", entry.name);
+            }
+        }
+    }
+
     #[test]
     fn storage_buffer_shader_is_valid_wgsl() {
         validate_wgsl(STORAGE_BUFFER_SHADERS, naga::valid::Capabilities::empty());
@@ -3709,7 +3790,7 @@ mod tests {
     #[test]
     fn subpixel_storage_buffer_shader_is_valid_wgsl() {
         validate_wgsl(
-            SUBPIXEL_STORAGE_BUFFER_SHADERS,
+            sources::SUBPIXEL_STORAGE,
             naga::valid::Capabilities::DUAL_SOURCE_BLENDING,
         );
     }

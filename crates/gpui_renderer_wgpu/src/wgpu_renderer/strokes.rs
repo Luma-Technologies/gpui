@@ -9,11 +9,6 @@ use gpui::{DevicePixels, Scene, Size, StrokeGroup, StrokeGroupKind, StrokePaint,
 use std::ops::Range;
 use wgpu::util::DeviceExt as _;
 
-pub(super) const SHADERS: &str = concat!(
-    include_str!("../shaders_common.wgsl"),
-    include_str!("../strokes.wgsl"),
-);
-
 const _: () = assert!(size_of::<StrokePoint>() == 28 && size_of::<StrokePaint>() == 108);
 
 pub(super) struct Bindings {
@@ -306,12 +301,8 @@ impl Pipelines {
         layouts: &WgpuBindGroupLayouts,
         color: &wgpu::ColorTargetState,
     ) -> Self {
-        // Keep the segment entry points out of the other pipelines. On Vulkan
-        // the shader module is processed again for every pipeline stage.
-        let module = &device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("stroke_shaders"),
-            source: wgpu::ShaderSource::Wgsl(SHADERS.into()),
-        });
+        let mut shaders =
+            super::ShaderModules::storage(device, "stroke_shaders", super::sources::STROKES);
         let layout = |data| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("stroke_layout"),
@@ -326,7 +317,7 @@ impl Pipelines {
             blend: None,
             write_mask: wgpu::ColorWrites::empty(),
         };
-        let pipeline = |vertex, fragment, target: &wgpu::ColorTargetState, step: Step| {
+        let mut pipeline = |vertex, fragment, target: &wgpu::ColorTargetState, step: Step| {
             let (layout, topology) = match step {
                 Step::Reset => (&reset_layout, wgpu::PrimitiveTopology::TriangleStrip),
                 Step::Write | Step::WriteMarked | Step::Test | Step::Edge => {
@@ -337,13 +328,13 @@ impl Pipelines {
                 label: Some(fragment),
                 layout: Some(layout),
                 vertex: wgpu::VertexState {
-                    module,
+                    module: &shaders.entry(device, vertex),
                     entry_point: Some(vertex),
                     buffers: &[],
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module,
+                    module: &shaders.entry(device, fragment),
                     entry_point: Some(fragment),
                     targets: &[Some(target.clone())],
                     compilation_options: Default::default(),
