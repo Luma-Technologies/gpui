@@ -297,11 +297,12 @@ impl Indices {
 }
 
 impl Pipelines {
-    pub(super) fn new(
-        device: &wgpu::Device,
+    pub(super) fn prepare<'a>(
+        device: &'a wgpu::Device,
         layouts: &WgpuBindGroupLayouts,
-        color: &wgpu::ColorTargetState,
-    ) -> Self {
+        color: &'a wgpu::ColorTargetState,
+        batch: &mut super::PipelineBatch,
+    ) -> impl FnOnce() -> Self + use<'a> {
         let mut shaders =
             super::ShaderModules::storage(device, "stroke_shaders", super::sources::STROKES);
         let layout = |data| {
@@ -318,37 +319,23 @@ impl Pipelines {
             blend: None,
             write_mask: wgpu::ColorWrites::empty(),
         };
-        let mut pipeline = |vertex, fragment, target: &wgpu::ColorTargetState, step: Step| {
+        let mut pipeline = move |vertex, fragment, target: &wgpu::ColorTargetState, step: Step| {
             let (layout, topology) = match step {
                 Step::Reset => (&reset_layout, wgpu::PrimitiveTopology::TriangleStrip),
                 Step::Write | Step::WriteMarked | Step::Test | Step::Edge => {
                     (&stroke_layout, wgpu::PrimitiveTopology::TriangleList)
                 }
             };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(fragment),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &shaders.entry(device, vertex),
-                    entry_point: Some(vertex),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shaders.entry(device, fragment),
-                    entry_point: Some(fragment),
-                    targets: &[Some(target.clone())],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology,
-                    ..Default::default()
-                },
-                depth_stencil: Some(step.state()),
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+            super::Pipeline {
+                device: device.clone(),
+                label: fragment,
+                layout: layout.clone(),
+                vertex: (vertex, shaders.entry(device, vertex)),
+                fragment: (fragment, shaders.entry(device, fragment)),
+                target: target.clone(),
+                topology,
+                depth: step.state(),
+            }
         };
         let opaque = wgpu::ColorTargetState {
             blend: None,
@@ -365,30 +352,40 @@ impl Pipelines {
         } else {
             "vs_stroke_mark"
         };
-        Self {
-            reset: pipeline("vs_stroke_reset", "fs_stroke_depth", &depth, Step::Reset),
-            edge_depth: pipeline(mark, "fs_stroke_depth", &depth, Step::Write),
-            marked_edge_depth: pipeline(mark, "fs_stroke_depth", &depth, Step::WriteMarked),
-            marked_translucent_middle: pipeline(mark, "fs_stroke_mark", color, Step::WriteMarked),
-            blended_middle: pipeline("vs_stroke_middle", "fs_stroke_middle", color, Step::Test),
-            translucent_middle: pipeline(mark, "fs_stroke_mark", color, Step::Write),
-            opaque_middle: pipeline("vs_stroke_middle", "fs_stroke_middle", &opaque, Step::Write),
+        let alone = pipeline(mark, "fs_stroke_alone", color, Step::Edge).queue(batch);
+        let edge = pipeline("vs_stroke_edge", "fs_stroke_edge", color, Step::Test).queue(batch);
+        let simple_alone = pipeline(mark, "fs_stroke_simple_alone", color, Step::Edge).queue(batch);
+        let wide_alone = prefetch
+            .then(|| pipeline(mark, "fs_stroke_painted_alone", color, Step::Edge).queue(batch));
+        let narrow_edge =
+            pipeline("vs_stroke_edge", "fs_stroke_narrow", color, Step::Test).queue(batch);
+        move || Self {
+            reset: pipeline("vs_stroke_reset", "fs_stroke_depth", &depth, Step::Reset).build(),
+            edge_depth: pipeline(mark, "fs_stroke_depth", &depth, Step::Write).build(),
+            marked_edge_depth: pipeline(mark, "fs_stroke_depth", &depth, Step::WriteMarked).build(),
+            marked_translucent_middle: pipeline(mark, "fs_stroke_mark", color, Step::WriteMarked)
+                .build(),
+            blended_middle: pipeline("vs_stroke_middle", "fs_stroke_middle", color, Step::Test)
+                .build(),
+            translucent_middle: pipeline(mark, "fs_stroke_mark", color, Step::Write).build(),
+            opaque_middle: pipeline("vs_stroke_middle", "fs_stroke_middle", &opaque, Step::Write)
+                .build(),
             marked_opaque_middle: pipeline(
                 "vs_stroke_middle",
                 "fs_stroke_middle",
                 &opaque,
                 Step::WriteMarked,
-            ),
-            narrow_edge: pipeline("vs_stroke_edge", "fs_stroke_narrow", color, Step::Test),
-            simple_alone: pipeline(mark, "fs_stroke_simple_alone", color, Step::Edge),
-            wide_alone: prefetch
-                .then(|| pipeline(mark, "fs_stroke_painted_alone", color, Step::Edge)),
+            )
+            .build(),
+            narrow_edge: narrow_edge(),
+            simple_alone: simple_alone(),
+            wide_alone: wide_alone.map(|finish| finish()),
             narrow: Indices::new(
                 device,
                 &[0, 1, 4, 4, 1, 5, 1, 3, 5, 5, 3, 7, 0, 3, 1, 4, 5, 7],
             ),
-            edge: pipeline("vs_stroke_edge", "fs_stroke_edge", color, Step::Test),
-            alone: pipeline(mark, "fs_stroke_alone", color, Step::Edge),
+            edge: edge(),
+            alone: alone(),
             front_to_back: Indices::build(device, &[1, 2, 5, 5, 2, 6], Order::FrontToBack),
             middles: Indices::new(device, &[1, 2, 5, 5, 2, 6]),
             sides: Indices::new(device, &[0, 1, 4, 4, 1, 5, 2, 3, 6, 6, 3, 7]),

@@ -2565,6 +2565,7 @@ name = "gpui_renderer_wgpu"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "blocking",
  "bytemuck",
  "cosmic-text",
  "criterion",

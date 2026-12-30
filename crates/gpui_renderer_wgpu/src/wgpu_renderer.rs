@@ -299,6 +299,116 @@ impl ShaderModules {
     }
 }
 
+struct Pipeline {
+    device: wgpu::Device,
+    label: &'static str,
+    layout: wgpu::PipelineLayout,
+    vertex: (&'static str, wgpu::ShaderModule),
+    fragment: (&'static str, wgpu::ShaderModule),
+    target: wgpu::ColorTargetState,
+    topology: wgpu::PrimitiveTopology,
+    depth: wgpu::DepthStencilState,
+}
+
+impl Pipeline {
+    fn build(self) -> wgpu::RenderPipeline {
+        self.device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(self.label),
+                layout: Some(&self.layout),
+                vertex: wgpu::VertexState {
+                    module: &self.vertex.1,
+                    entry_point: Some(self.vertex.0),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.fragment.1,
+                    entry_point: Some(self.fragment.0),
+                    targets: &[Some(self.target)],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: self.topology,
+                    ..Default::default()
+                },
+                depth_stencil: Some(self.depth),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+    }
+
+    fn queue(self, batch: &mut PipelineBatch) -> impl FnOnce() -> wgpu::RenderPipeline + use<> {
+        #[cfg(target_os = "linux")]
+        {
+            batch.queue(move || self.build())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = batch;
+            let pipeline = self.build();
+            move || pipeline
+        }
+    }
+}
+
+/// Compile the expensive, independent tile and edge shaders while the caller
+/// creates the remaining pipelines. Every job is joined during construction.
+/// Keep variants sharing shader stages together on the caller so the driver
+/// can reuse them even with an empty disk cache.
+#[derive(Default)]
+struct PipelineBatch {
+    #[cfg(target_os = "linux")]
+    jobs: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl PipelineBatch {
+    #[cfg(target_os = "linux")]
+    fn queue<T: Clone + Send + Sync + 'static, F: FnOnce() -> T + Send + Sync + 'static>(
+        &mut self,
+        build: F,
+    ) -> impl FnOnce() -> T + use<T, F> {
+        // The cache lock is held until all pipelines are ready. Always let
+        // the caller claim queued work in case every worker is busy, even
+        // waiting on this very cache. Late helpers need not retain a device.
+        let job = Arc::new(std::sync::LazyLock::new(build));
+        let pending = Arc::downgrade(&job);
+        self.jobs.push(Box::new(move || {
+            if let Some(job) = pending.upgrade() {
+                std::sync::LazyLock::force(&job);
+            }
+        }));
+        move || std::sync::LazyLock::force(&job).clone()
+    }
+
+    fn start(self, device: &wgpu::Device) {
+        #[cfg(target_os = "linux")]
+        if device.adapter_info().backend == wgpu::Backend::Vulkan {
+            // No application dispatcher exists for standalone headless
+            // renderers. Use the native blocking pool shared with GPUI's
+            // PlatformDispatcher. Bound concurrent driver memory use.
+            let workers = std::thread::available_parallelism()
+                .map_or(0, |n| n.get() - 1)
+                .min(5)
+                .min(self.jobs.len());
+            let jobs = Arc::new(parking_lot::Mutex::new(self.jobs.into_iter()));
+            for _ in 0..workers {
+                let jobs = jobs.clone();
+                blocking::unblock(move || {
+                    loop {
+                        let Some(job) = jobs.lock().next() else { break };
+                        job();
+                    }
+                })
+                .detach();
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = device;
+    }
+}
+
 impl PipelineCache {
     fn for_context(context: &WgpuContext, adapter: &wgpu::AdapterInfo) -> Arc<Self> {
         let mut shared = context.pipelines.lock();
@@ -348,6 +458,8 @@ impl PipelineCache {
             self.uses_texture_instance_data,
             self.depth_format,
         ));
+        // Worker errors go to the device-wide handler before the jobs
+        // finish. A thread-local wgpu error scope here would miss them.
         // A failed creation can still return handles. Let a later rebuild
         // retry it instead of sharing them with another window.
         if self.errors.current_generation() == generation {
@@ -1007,14 +1119,14 @@ impl WgpuRendererCore {
             write_mask: wgpu::ColorWrites::ALL,
         };
 
-        let mut create_pipeline = |name: &str,
+        let mut create_pipeline = |name: &'static str,
                                    vs_entry: &'static str,
                                    fs_entry: &'static str,
                                    globals_layout: &wgpu::BindGroupLayout,
                                    data_layout: &wgpu::BindGroupLayout,
                                    texture_layout: Option<&wgpu::BindGroupLayout>,
                                    topology: wgpu::PrimitiveTopology,
-                                   color_targets: &[Option<wgpu::ColorTargetState>],
+                                   target: wgpu::ColorTargetState,
                                    depth_write_enabled: bool| {
             let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
             bind_group_layouts.extend(texture_layout.map(Some));
@@ -1024,82 +1136,37 @@ impl WgpuRendererCore {
                 immediate_size: 0,
             });
 
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(name),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shaders.entry(device, vs_entry),
-                    entry_point: Some(vs_entry),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shaders.entry(device, fs_entry),
-                    entry_point: Some(fs_entry),
-                    targets: color_targets,
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    unclipped_depth: false,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
+            Pipeline {
+                device: device.clone(),
+                label: name,
+                layout: pipeline_layout,
+                vertex: (vs_entry, shaders.entry(device, vs_entry)),
+                fragment: (fs_entry, shaders.entry(device, fs_entry)),
+                topology,
+                target,
+                depth: wgpu::DepthStencilState {
                     format: depth_format,
                     depth_write_enabled: Some(depth_write_enabled),
                     depth_compare: Some(wgpu::CompareFunction::Greater),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+                },
+            }
         };
 
-        let quads = create_pipeline(
-            "quads",
-            "vs_quad",
-            "fs_quad",
+        let mut batch = PipelineBatch::default();
+        let shaped_path_tiles = create_pipeline(
+            "shaped_path_tiles",
+            "vs_path_tile",
+            "fs_shaped_path_tile",
             &layouts.globals,
-            &layouts.instances,
+            &layouts.path_tiles,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            color_target.clone(),
             false,
-        );
-
-        let opaque_quads = create_pipeline(
-            "opaque_quads",
-            "vs_opaque_quad",
-            "fs_opaque_quad",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(wgpu::ColorTargetState {
-                format: surface_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            true,
-        );
-
-        let shadows = create_pipeline(
-            "shadows",
-            "vs_shadow",
-            "fs_shadow",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-        );
+        )
+        .queue(&mut batch);
 
         let path_tiles = create_pipeline(
             "path_tiles",
@@ -1109,21 +1176,58 @@ impl WgpuRendererCore {
             &layouts.path_tiles,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            color_target.clone(),
             false,
-        );
+        )
+        .queue(&mut batch);
 
-        let shaped_path_tiles = create_pipeline(
-            "shaped_path_tiles",
-            "vs_path_tile",
-            "fs_shaped_path_tile",
+        let strokes = depth_format
+            .has_stencil_aspect()
+            .then(|| strokes::Pipelines::prepare(device, layouts, &color_target, &mut batch));
+        batch.start(device);
+
+        let quads = create_pipeline(
+            "quads",
+            "vs_quad",
+            "fs_quad",
             &layouts.globals,
-            &layouts.path_tiles,
+            &layouts.instances,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            color_target.clone(),
             false,
-        );
+        )
+        .build();
+
+        let opaque_quads = create_pipeline(
+            "opaque_quads",
+            "vs_opaque_quad",
+            "fs_opaque_quad",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            wgpu::ColorTargetState {
+                format: surface_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            },
+            true,
+        )
+        .build();
+
+        let shadows = create_pipeline(
+            "shadows",
+            "vs_shadow",
+            "fs_shadow",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            color_target.clone(),
+            false,
+        )
+        .build();
 
         let underlines = create_pipeline(
             "underlines",
@@ -1133,9 +1237,10 @@ impl WgpuRendererCore {
             &layouts.instances,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            color_target.clone(),
             false,
-        );
+        )
+        .build();
 
         let mono_sprites = create_pipeline(
             "mono_sprites",
@@ -1145,9 +1250,10 @@ impl WgpuRendererCore {
             &layouts.instances,
             Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            color_target.clone(),
             false,
-        );
+        )
+        .build();
 
         let subpixel_sprites = if dual_source_blending {
             let subpixel_blend = wgpu::BlendState {
@@ -1163,21 +1269,24 @@ impl WgpuRendererCore {
                 },
             };
 
-            Some(create_pipeline(
-                "subpixel_sprites",
-                "vs_mono_sprite",
-                "fs_subpixel_sprite",
-                &layouts.globals,
-                &layouts.instances,
-                Some(&layouts.texture),
-                wgpu::PrimitiveTopology::TriangleStrip,
-                &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(subpixel_blend),
-                    write_mask: wgpu::ColorWrites::COLOR,
-                })],
-                false,
-            ))
+            Some(
+                create_pipeline(
+                    "subpixel_sprites",
+                    "vs_mono_sprite",
+                    "fs_subpixel_sprite",
+                    &layouts.globals,
+                    &layouts.instances,
+                    Some(&layouts.texture),
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: Some(subpixel_blend),
+                        write_mask: wgpu::ColorWrites::COLOR,
+                    },
+                    false,
+                )
+                .build(),
+            )
         } else {
             None
         };
@@ -1190,9 +1299,10 @@ impl WgpuRendererCore {
             &layouts.instances,
             Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            color_target.clone(),
             false,
-        );
+        )
+        .build();
 
         let mut create_composite_pipeline = |name, blend, write_mask| {
             create_pipeline(
@@ -1203,13 +1313,14 @@ impl WgpuRendererCore {
                 &layouts.instances,
                 Some(&layouts.texture),
                 wgpu::PrimitiveTopology::TriangleStrip,
-                &[Some(wgpu::ColorTargetState {
+                wgpu::ColorTargetState {
                     format: surface_format,
                     blend: Some(blend),
                     write_mask,
-                })],
+                },
                 false,
             )
+            .build()
         };
         let composites = create_composite_pipeline(
             "composites",
@@ -1231,14 +1342,12 @@ impl WgpuRendererCore {
         ];
 
         WgpuPipelines {
-            strokes: depth_format
-                .has_stencil_aspect()
-                .then(|| strokes::Pipelines::new(device, layouts, &color_target)),
+            strokes: strokes.map(|finish| finish()),
             quads,
             opaque_quads,
             shadows,
-            path_tiles,
-            shaped_path_tiles,
+            path_tiles: path_tiles(),
+            shaped_path_tiles: shaped_path_tiles(),
             underlines,
             mono_sprites,
             subpixel_sprites,
@@ -3568,6 +3677,47 @@ mod tests {
 
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(target_texture(&renderer), first);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipeline_jobs_can_finish_on_the_worker_or_the_caller() {
+        let mut batch = PipelineBatch::default();
+        let helper = batch.queue(|| std::thread::current().id());
+        let caller = batch.queue(|| Arc::new(()));
+        let mut jobs = batch.jobs.into_iter();
+        let first = jobs.next().unwrap();
+        let worker = gpui::block_on(blocking::unblock(move || {
+            first();
+            std::thread::current().id()
+        }));
+        assert_eq!(helper(), worker);
+
+        // No worker has taken the second job. The caller must be able
+        // to finish it before the queue drains and release its result.
+        let result = caller();
+        assert_eq!(Arc::strong_count(&result), 1);
+        jobs.next().unwrap()();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalid_targets_are_not_shared_with_later_renderers() -> anyhow::Result<()> {
+        // Use a private device so the intentional validation errors never
+        // reach renderers under test on the shared headless context.
+        let (context, format) = WgpuContext::create_headless()?;
+        let cache = PipelineCache::for_context(&context, &context.adapter.get_info());
+        let mut generation = context.errors().current_generation();
+        cache.get(
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::CompositeAlphaMode::Opaque,
+        );
+        assert!(context.errors().observe_error(&mut generation).is_some());
+        assert!(cache.sets.lock().is_empty());
+        cache.get(format, wgpu::CompositeAlphaMode::Opaque);
+        assert_eq!(context.errors().observe_error(&mut generation), None);
+        assert_eq!(cache.sets.lock().len(), 1);
         Ok(())
     }
 

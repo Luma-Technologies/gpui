@@ -203,7 +203,7 @@ impl WgpuContext {
     }
 
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
-    fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+    pub(super) fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         let device_id_filter = Self::device_id_filter();
         // As for window surfaces, avoid loading EGL when it cannot affect
         // adapter selection. A virtual or software Vulkan adapter may lose to

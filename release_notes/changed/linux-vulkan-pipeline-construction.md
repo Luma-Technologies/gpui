@@ -1,0 +1,1 @@
+gpui_renderer_wgpu: On Linux, GPUI now compiles independent Vulkan pipelines in parallel to shorten startup, especially when the driver shader cache is empty. This can use more CPU cores and memory during renderer construction.
