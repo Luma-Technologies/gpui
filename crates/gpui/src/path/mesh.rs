@@ -177,6 +177,33 @@ const MAX_SEGMENTS: usize = 32 * MAX_EVEN_SEGMENTS;
 /// rounding prevents that.
 const MAX_DEPTH: u32 = 64;
 
+/// The smallest positive n with sideways bend / (4 n²) <= FLATNESS.
+/// Compare squared bends directly for common counts. Within a few ulps
+/// of each threshold use the original roots to keep the same rounding.
+#[inline]
+fn quadratic_segments(sideways_squared: f64) -> Option<usize> {
+    const ONE: f64 = (4. * FLATNESS) * (4. * FLATNESS);
+    const TWO: f64 = 16. * ONE;
+    const THREE: f64 = 81. * ONE;
+    const SLACK: f64 = 16. * f64::EPSILON;
+    if sideways_squared < ONE {
+        return Some(1);
+    }
+    if sideways_squared > ONE * (1. + SLACK) && sideways_squared < TWO * (1. - SLACK) {
+        return Some(2);
+    }
+    if sideways_squared > TWO * (1. + SLACK) && sideways_squared < THREE * (1. - SLACK) {
+        return Some(3);
+    }
+    let count = (sideways_squared.sqrt() / (4. * FLATNESS)).sqrt();
+    if count.is_nan() || count > MAX_EVEN_SEGMENTS as f64 {
+        return None;
+    }
+    // Round a positive, bounded count up without a libm call.
+    let whole = count as usize;
+    Some(whole + usize::from(count > whole as f64))
+}
+
 /// How far outside of the visible area segments can end. With ends that are much farther away, the
 /// GPU could not tell neighboring pixels apart, because it calculates in `f32`.
 const NEARBY: f64 = 4096.;
@@ -1033,13 +1060,7 @@ impl Mesher<'_> {
                 sideways_squared = turn * turn / slowest_squared;
             }
         }
-        // The common unsplit case needs neither square root.
-        if sideways_squared < (4. * FLATNESS).powi(2) {
-            self.push(to, kind, is_end, true);
-            return;
-        }
-        let count = (sideways_squared.sqrt() / (4. * FLATNESS)).sqrt();
-        if count.is_nan() || count > MAX_EVEN_SEGMENTS as f64 {
+        let Some(count) = quadratic_segments(sideways_squared) else {
             let two_thirds = |p: Point<f64>| p + (ctrl - p) * (2. / 3.);
             self.remaining = MAX_SEGMENTS;
             self.add_cubic(
@@ -1049,8 +1070,8 @@ impl Mesher<'_> {
                 MAX_DEPTH,
             );
             return;
-        }
-        if count <= 1. {
+        };
+        if count == 1 {
             self.push(to, kind, is_end, true);
             return;
         }
@@ -1059,17 +1080,23 @@ impl Mesher<'_> {
         if let Some(pending) = self.pending.take() {
             self.keep(pending);
         }
-        // Round a positive, bounded count up without a libm call.
-        let whole = count as usize;
-        let count = whole + usize::from(count > whole as f64);
-        let step = 1. / count as f64;
-        for index in 1..count {
-            let t = index as f64 * step;
+        let mut split = |t: f64| {
             let position = (bend * t + first * 2.) * t + from;
             self.keep(Vertex {
                 position,
                 kind: SMOOTH,
             });
+        };
+        if count == 2 {
+            split(0.5);
+        } else if count == 3 {
+            split(1. / 3.);
+            split(2. / 3.);
+        } else {
+            let step = 1. / count as f64;
+            for index in 1..count {
+                split(index as f64 * step);
+            }
         }
         self.keep(Vertex { position: to, kind });
         self.keeps_next = kind == JOIN && self.shows_joins && !is_end;
@@ -1462,5 +1489,26 @@ impl Mesher<'_> {
             }
         }
         self.end_run(&mut is_open);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quadratic_subdivision_matches_the_roots_at_rounding_boundaries() {
+        for n in [1, 2, 3, 4, MAX_EVEN_SEGMENTS] {
+            let threshold = (4. * FLATNESS * (n * n) as f64).powi(2);
+            for bits in threshold.to_bits() - 64..=threshold.to_bits() + 64 {
+                let squared = f64::from_bits(bits);
+                let count = (squared.sqrt() / (4. * FLATNESS)).sqrt().ceil() as usize;
+                let expected = (count <= MAX_EVEN_SEGMENTS).then_some(count);
+                assert_eq!(quadratic_segments(squared), expected, "{squared:?}");
+            }
+        }
+        assert_eq!(quadratic_segments(0.), Some(1));
+        assert_eq!(quadratic_segments(f64::INFINITY), None);
+        assert_eq!(quadratic_segments(f64::NAN), None);
     }
 }
