@@ -1798,14 +1798,23 @@ fn strokes_are_drawn_the_same_among_many_quads() -> Result<()> {
             for index in 0..24 {
                 // Crosses itself.
                 let (x, y) = (index as f32 * 0.7, index as f32 * 0.4);
-                let points = [
+                let mut points = vec![
                     (20. + x, 40. + y),
                     (100. + x, 40. + y),
                     (100. + x, 94. + y),
                     (40. + x, 94. + y),
                     (40. + x, 16. + y),
                 ];
-                let color = [gpui::red(), gpui::blue()][index % 2].opacity(0.3);
+                // Extend an opaque stroke and one after the first depth
+                // reset into a region that no other stroke has marked.
+                if index == 6 || index == 8 {
+                    points.extend([(40. + x, 7.), (100., 7.)]);
+                }
+                let color = if index == 6 {
+                    gpui::green()
+                } else {
+                    [gpui::red(), gpui::blue()][index % 2].opacity(0.3)
+                };
                 let path = if index % 3 == 0 {
                     PathBuilder::stroke(px(10.))
                 } else {
@@ -2090,6 +2099,38 @@ fn dense_strokes_preserve_color_and_quad_order() -> Result<()> {
         assert_pixel(&image, 32, 32, if overlay { BLACK } else { intersection });
     }
     Ok(())
+}
+
+/// Marking one edge as drawn must not suppress a later stroke when the
+/// renderer runs out of distinct stencil references. All strokes overlap on
+/// the left, but only the first and last pass through the sample on the right.
+#[test]
+fn translucent_edges_survive_many_intervening_groups() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        for count in [2, 255, 256, 257, 258, 512] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 64., 32., gpui::white()));
+            for index in 0..count {
+                let (end, color) = if index == 0 {
+                    (56., gpui::red())
+                } else if index == count - 1 {
+                    (56., gpui::blue())
+                } else {
+                    (20., gpui::green())
+                };
+                scene.insert_primitive(round_stroke(
+                    1.,
+                    &[(8., 16.5), (end, 16.5)],
+                    color.opacity(0.5),
+                )?);
+            }
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+            assert_pixel(&image, 44, 16, [128, 64, 192, 255]);
+        }
+        Ok(())
+    })
 }
 
 #[test]

@@ -133,13 +133,15 @@ impl WgpuRendererCore {
     }
 }
 
-// The two low stencil bits distinguish depths left by strokes from those of
-// opaque quads, and let just one edge blend at any given winning depth.
+// When reusing stencil values, the depth pass marks winning pixels and
+// the first edge at that depth replaces the mark. Both values carry the
+// bit that lets a reset clear stroke depths without touching opaque quads.
 const DEPTH_MARK: u32 = 2;
-const EDGE_MARK: u32 = 1;
+const EDGE_MARK: u32 = DEPTH_MARK | 1;
 
 enum Step {
     Write,
+    WriteMarked,
     Test,
     Edge,
     Reset,
@@ -148,13 +150,14 @@ enum Step {
 impl Step {
     fn state(self) -> wgpu::DepthStencilState {
         use wgpu::{
-            CompareFunction::{Always, Equal, Greater},
-            StencilOperation::{IncrementClamp, Keep, Replace, Zero},
+            CompareFunction::{Always, Equal, Greater, NotEqual},
+            StencilOperation::{Keep, Replace, Zero},
         };
         let (depth, write, stencil, mask, pass_op) = match self {
-            Self::Write => (Greater, true, Always, 0xff, Replace),
+            Self::Write => (Greater, true, Always, 0, Keep),
+            Self::WriteMarked => (Greater, true, Always, 0xff, Replace),
             Self::Test => (Greater, false, Always, 0, Keep),
-            Self::Edge => (Equal, false, Equal, EDGE_MARK, IncrementClamp),
+            Self::Edge => (Equal, false, NotEqual, 0xff, Replace),
             Self::Reset => (Always, true, Equal, DEPTH_MARK, Zero),
         };
         let face = wgpu::StencilFaceState {
@@ -179,10 +182,13 @@ impl Step {
 
 pub(super) struct Pipelines {
     reset: wgpu::RenderPipeline,
+    marked_edge_depth: wgpu::RenderPipeline,
     edge_depth: wgpu::RenderPipeline,
-    translucent_write: wgpu::RenderPipeline,
+    marked_translucent_middle: wgpu::RenderPipeline,
     blended_middle: wgpu::RenderPipeline,
     opaque_middle: wgpu::RenderPipeline,
+    marked_opaque_middle: wgpu::RenderPipeline,
+    translucent_middle: wgpu::RenderPipeline,
     narrow_edge: wgpu::RenderPipeline,
     simple_alone: wgpu::RenderPipeline,
     narrow: Indices,
@@ -292,7 +298,7 @@ impl Pipelines {
         let pipeline = |vertex, fragment, target: &wgpu::ColorTargetState, step: Step| {
             let (layout, topology) = match step {
                 Step::Reset => (&reset_layout, wgpu::PrimitiveTopology::TriangleStrip),
-                Step::Write | Step::Test | Step::Edge => {
+                Step::Write | Step::WriteMarked | Step::Test | Step::Edge => {
                     (&stroke_layout, wgpu::PrimitiveTopology::TriangleList)
                 }
             };
@@ -321,19 +327,33 @@ impl Pipelines {
                 cache: None,
             })
         };
+        let opaque = wgpu::ColorTargetState {
+            blend: None,
+            ..color.clone()
+        };
         Self {
             reset: pipeline("vs_stroke_reset", "fs_stroke_depth", &depth, Step::Reset),
             edge_depth: pipeline("vs_stroke_mark", "fs_stroke_depth", &depth, Step::Write),
-            translucent_write: pipeline("vs_stroke_mark", "fs_stroke_mark", color, Step::Write),
+            marked_edge_depth: pipeline(
+                "vs_stroke_mark",
+                "fs_stroke_depth",
+                &depth,
+                Step::WriteMarked,
+            ),
+            marked_translucent_middle: pipeline(
+                "vs_stroke_mark",
+                "fs_stroke_mark",
+                color,
+                Step::WriteMarked,
+            ),
             blended_middle: pipeline("vs_stroke_middle", "fs_stroke_middle", color, Step::Test),
-            opaque_middle: pipeline(
+            translucent_middle: pipeline("vs_stroke_mark", "fs_stroke_mark", color, Step::Write),
+            opaque_middle: pipeline("vs_stroke_middle", "fs_stroke_middle", &opaque, Step::Write),
+            marked_opaque_middle: pipeline(
                 "vs_stroke_middle",
                 "fs_stroke_middle",
-                &wgpu::ColorTargetState {
-                    blend: None,
-                    ..color.clone()
-                },
-                Step::Write,
+                &opaque,
+                Step::WriteMarked,
             ),
             narrow_edge: pipeline("vs_stroke_edge", "fs_stroke_narrow", color, Step::Test),
             simple_alone: pipeline(
@@ -367,10 +387,21 @@ impl Pipelines {
         pass: &mut wgpu::RenderPass<'_>,
         bindings: &Bindings,
         group: &StrokeGroup,
+        index: usize,
         size: Size<DevicePixels>,
         device_type: wgpu::DeviceType,
     ) {
-        pass.set_stencil_reference(DEPTH_MARK);
+        // Stencil starts at zero. Give each group its own nonzero value
+        // until the byte is full. Only the edge color pass needs to write
+        // it, and the first fragment at the winning depth excludes all ties.
+        // After that, overwrite old marks in the edge depth pass before
+        // reusing EDGE_MARK. If the scene has any depth resets, mark every
+        // depth from the start, including interiors drawn before a reset.
+        let resets = bindings.resets.is_some();
+        let unique = !resets && index < u8::MAX as usize;
+        if !unique {
+            pass.set_stencil_reference(DEPTH_MARK);
+        }
         // Reset before clipping. The depths belong to earlier groups and their
         // masks can extend beyond this group's mask.
         if !group.resets.is_empty() {
@@ -385,13 +416,28 @@ impl Pipelines {
         pass.set_scissor_rect(x, y, width, height);
         pass.set_bind_group(1, &bindings.data, &[]);
         let has_middle = !group.middles.is_empty() || !group.middle_joints.is_empty();
+        // Keeping the interior pipeline bound saves a state change at the
+        // expense of blending transparent black. On discrete RADV this helps
+        // small groups, while larger groups benefit from disabling color writes.
+        const DEPTH_ONLY_POINTS: usize = 1024;
+        let separate_depth = !has_middle
+            || device_type != wgpu::DeviceType::DiscreteGpu
+            || group.points.len() >= DEPTH_ONLY_POINTS;
         if has_middle {
             let (pipeline, indices) = match group.kind {
                 // Every overlapping opaque stroke has a greater depth than the
                 // previous one. Reject hidden interiors early. The edges still
                 // blend in paint order against the resulting depth buffer.
+                StrokeGroupKind::Opaque if resets => {
+                    (&self.marked_opaque_middle, &self.front_to_back)
+                }
                 StrokeGroupKind::Opaque => (&self.opaque_middle, &self.front_to_back),
-                StrokeGroupKind::Translucent => (&self.translucent_write, &self.middles),
+                // When the same pipeline also draws edges, use the
+                // stencil state required by the edge depth pass.
+                StrokeGroupKind::Translucent if !resets && (unique || separate_depth) => {
+                    (&self.translucent_middle, &self.middles)
+                }
+                StrokeGroupKind::Translucent => (&self.marked_translucent_middle, &self.middles),
                 StrokeGroupKind::Blended => (&self.blended_middle, &self.middles),
             };
             pass.set_pipeline(pipeline);
@@ -417,21 +463,18 @@ impl Pipelines {
                 } else {
                     &self.alone
                 };
-                // Keeping the interior pipeline bound saves a state change at
-                // the expense of blending transparent black. On discrete RADV
-                // this helps small groups on layered boards, but larger groups
-                // and integrated RADV benefit from disabling color writes.
-                const DEPTH_ONLY_POINTS: usize = 1024;
-                if !has_middle
-                    || device_type != wgpu::DeviceType::DiscreteGpu
-                    || group.points.len() >= DEPTH_ONLY_POINTS
-                {
-                    pass.set_pipeline(&self.edge_depth);
+                if separate_depth {
+                    pass.set_pipeline(if unique {
+                        &self.edge_depth
+                    } else {
+                        &self.marked_edge_depth
+                    });
                 }
                 // Equality needs identical vertex positions and depths. Both
                 // passes use the same entry point, indices and instances.
                 self.sides.draw(pass, &group.points, 2);
                 self.fan_edges.draw(pass, &group.joints, 3);
+                pass.set_stencil_reference(if unique { index as u32 + 1 } else { EDGE_MARK });
                 pass.set_pipeline(color);
                 self.sides.draw(pass, &group.points, 2);
                 self.fan_edges.draw(pass, &group.joints, 3);

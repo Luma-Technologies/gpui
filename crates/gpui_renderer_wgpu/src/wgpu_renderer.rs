@@ -1858,6 +1858,7 @@ impl WgpuRendererCore {
                 .strokes
                 .iter()
                 .flat_map(|bindings| &bindings.groups)
+                .enumerate()
                 .peekable();
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
@@ -1907,13 +1908,14 @@ impl WgpuRendererCore {
                             .strokes
                             .as_ref()
                             .context("missing stroke data")?;
-                        while let Some(group) =
-                            stroke_groups.next_if(|group| group.strokes.start < range.end)
+                        while let Some((index, group)) =
+                            stroke_groups.next_if(|(_, group)| group.strokes.start < range.end)
                         {
                             strokes.draw(
                                 &mut pass,
                                 bindings,
                                 group,
+                                index,
                                 size,
                                 self.adapter_info.device_type,
                             );
