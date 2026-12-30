@@ -147,7 +147,7 @@ impl StrokeMesh {
                     StrokePoint::END_JOIN_ROUND => {
                         let sine = before.x * after.y - before.y * after.x;
                         let cosine = before.x * after.x + before.y * after.y;
-                        (sine.abs().atan2(cosine) / widest_part).ceil()
+                        round_fan_parts(sine, cosine, widest_part)
                     }
                     // A short butt-capped segment can leave the next segment's end
                     // exposed on the inside of a turn. Add the strip across that end.
@@ -188,6 +188,23 @@ fn stroke_reach(radius: f32) -> f32 {
 /// the circle.
 fn widest_fan_part(radius: f32) -> f32 {
     2. * (1. - FAN_FLATNESS / stroke_reach(radius)).max(0.).acos()
+}
+
+/// Many fanned joins need just two parts. For an acute turn with tangent
+/// t, integrating 1/(1+x²) from zero to t bounds the angle between
+/// t/(1+t²) and t. Compare without dividing by the cosine. Near either
+/// subdivision boundary keep the original rounding, with a margin of
+/// one hundredth of a part on each side.
+fn round_fan_parts(sine: f32, cosine: f32, widest: f32) -> f32 {
+    let sine = sine.abs();
+    if cosine > 0.
+        && sine < 1.99 * widest * cosine
+        && sine * cosine > 1.01 * widest * (sine * sine + cosine * cosine)
+    {
+        2.
+    } else {
+        (sine.atan2(cosine) / widest).ceil()
+    }
 }
 
 /// How far a segment may be from the curve it replaces, in device pixels. Pixels at edges are off
@@ -1551,6 +1568,32 @@ impl Mesher<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round_fan_parts_match_the_angle_at_subdivision_boundaries() {
+        use std::f32::consts::PI;
+
+        for radius in [0.01, 0.75, 2.5, 5., 15., 64., 1024., 65536.] {
+            let widest = widest_fan_part(radius);
+            let check = |angle: f32| {
+                let (sine, cosine) = angle.sin_cos();
+                let exact = (sine.abs().atan2(cosine) / widest).ceil();
+                assert_eq!(
+                    round_fan_parts(sine, cosine, widest),
+                    exact,
+                    "{radius} {angle}"
+                );
+            };
+            for boundary in [widest, 2. * widest] {
+                for bits in boundary.to_bits() - 64..=boundary.to_bits() + 64 {
+                    check(f32::from_bits(bits));
+                }
+            }
+            for i in -1024..=1024 {
+                check(i as f32 * (PI / 1024.));
+            }
+        }
+    }
 
     #[test]
     fn quadratic_subdivision_matches_the_roots_at_rounding_boundaries() {
