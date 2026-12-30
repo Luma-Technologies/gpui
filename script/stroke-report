@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Verify a complete stroke-rounds campaign and render one offline comparison."""
+import argparse
+import csv
+import json
+import math
+import random
+from pathlib import Path
+import runpy
+import statistics
+
+HERE = Path(__file__).resolve().parent
+RUNNER = runpy.run_path(str(HERE / "stroke-rounds"))
+BUDGET = RUNNER["BOARD"]["BUDGET"]
+PHASES = RUNNER["PHASES"]
+SLICES = {"all": lambda f: True, "first": lambda f: f == 0,
+          "transition": lambda f: 1 <= f <= 2, "warm": lambda f: f >= 3}
+LAUNCH = {"construction", "startup", "ready", "first_three", "period"}
+METRICS = ("wall", "build", "submission", "thread", "gpu", "sync", "interval",
+           "period", "construction", "startup", "ready", "first_three")
+CASE = ("style", "shape", "alpha", "zoom", "width", "scene")
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def read_phase(root, phase, arms):
+    rows = []
+    with (root / f"{phase}.csv").open() as stream:
+        reader = csv.DictReader(stream)
+        for run, case, frames, order in RUNNER["schedule"](phase, arms):
+            for slot, arm in enumerate(order):
+                launch = []
+                for frame in range(frames):
+                    r = next(reader, None)
+                    key = arm, run, slot, frame, *case
+                    check(r and tuple(r[k] for k in ("arm", "run", "slot", "frame", *CASE))
+                          == tuple(map(str, key)), (phase, key))
+                    expected = 0 if arm in RUNNER["TILES"] or phase == "tiles" or case[-1] == "quads" else 5000
+                    check(int(r["meshes"]) == expected, "wrong stroke route")
+                    check((int(r["vertices"]) > 0 and int(r["fragments"]) > 0)
+                          == phase.endswith(("quick", "smoke")), "counter mode mismatch")
+                    check((phase != "resume" or r["power"] == "suspended")
+                          and r["started_utc"], "invalid power or launch time")
+                    for k in ("build", "wall", "thread", "gpu", "sync", "interval", "construction", "total"):
+                        r[k] = int(r[k]) if r[k] else None
+                    pipeline = phase.endswith("pipeline")
+                    check(bool(r["interval"]) == (pipeline and frame > 0)
+                          and bool(r["sync"]) != pipeline, "timing mode mismatch")
+                    r["submission"] = r["wall"] - r["build"]
+                    r["startup"] = r["construction"] + r["wall"]
+                    r["period"] = r["total"] / frames
+                    check(all(r[k] > 0 for k in METRICS if r.get(k) is not None), "invalid timing")
+                    check(bool(r["image"]) == (frame == frames - 1 and
+                          (phase.endswith("quick") or phase in ("grid", "mixed", "igpu"))),
+                          "missing or unexpected image")
+                    r.update(frame=frame, run=run, case="/".join(map(str, case)))
+                    r["ready"] = r["construction"] + r["sync"] if r["sync"] else None
+                    r["first_three"] = None
+                    launch.append(r)
+                if not pipeline and len(launch) >= 3:
+                    launch[0]["first_three"] = sum(r["sync"] for r in launch[:3])
+                for k in ("construction", "total", "power", "started_utc"):
+                    check(len({r[k] for r in launch}) == 1, "inconsistent launch")
+                rows.extend(launch)
+        check(next(reader, None) is None, f"extra frames in {phase}")
+    return rows
+
+
+def stats(values):
+    ordered = sorted(values)
+    n = len(ordered)
+    return [round(v/1e6, 6) for v in (statistics.median(ordered),
+            ordered[math.ceil(.95*n)-1], ordered[-1])] + [sum(v > BUDGET for v in ordered), n]
+
+
+def summarize(phase, rows, arms, writer):
+    # A single launch contributes one construction, startup and period.
+    result = {}
+    selections = {"all": rows}
+    if phase.startswith("igpu"):
+        selections["wide-curves"] = [r for r in rows if r["scene"] == "grid"
+                                     and r["shape"] == "curve" and r["width"] == "12"
+                                     and r["alpha"] == "191"]
+    for r in rows:
+        selections.setdefault(r["case"], []).append(r)
+    for case, subset in selections.items():
+        by_arm = [[r for r in subset if r["arm"] == arm] for arm in arms]
+        for stage, include in SLICES.items():
+            groups = [[r for r in group if include(r["frame"])] for group in by_arm]
+            for metric in METRICS:
+                if metric in LAUNCH and stage != "all":
+                    continue
+                samples = [[r for r in group if r[metric] is not None and
+                            (metric not in LAUNCH or r["frame"] == 0)] for group in groups]
+                if not samples[0]:
+                    continue
+                sizes = {len(sample) for sample in samples}
+                check(len(sizes) == 1, "unbalanced samples")
+                values = []
+                for arm, sample in zip(arms, samples):
+                    summary = stats([r[metric] for r in sample])
+                    if metric in LAUNCH:
+                        summary[3] = None
+                    medians = [round(statistics.median(r[metric] for r in sample
+                               if r["run"] == run)/1e6, 6) for run in range(PHASES[phase][1])]
+                    writer.writerow([phase, case, stage, metric, arm, *summary, *medians,
+                                     *([""] * (max(s[1] for s in PHASES.values()) - len(medians)))])
+                    values.append([*summary, medians])
+                result.setdefault(case, {}).setdefault(stage, {})[metric] = values
+    return result
+
+
+def paired(result, stages, arms, writer, phase):
+    """Compare launch medians within each case. Weight configurations equally."""
+    rng = random.Random(7301)
+    cases = [key for key in result if "/" in key]
+    output = {}
+    for stage, metric in stages:
+        if stage not in result["all"] or metric not in result["all"][stage]:
+            continue
+        bucket = []
+        for i, arm in enumerate(arms):
+            entries = {}
+            for j in range(len(arms)):
+                if j == i:
+                    continue
+                per_case = []
+                for case in cases:
+                    values = result[case][stage][metric]
+                    pairs = list(zip(values[i][5], values[j][5]))
+                    changes = [math.log(x/y) for x, y in pairs]
+                    per_case.append(statistics.mean(changes))
+                    for r, (x, y) in enumerate(pairs):
+                        writer.writerow([phase, case, stage, metric, arm, arms[j], r, x, y,
+                                         round(100*(x/y-1), 5)])
+                estimate = math.exp(statistics.mean(per_case))
+                if len(per_case) == 24:
+                    # Resample cases, preserving all matched launches for each.
+                    draws = sorted(math.exp(sum(rng.choices(per_case, k=24))/24)
+                                   for _ in range(4000))
+                    entries[j] = [estimate, draws[99], draws[3899]]
+                else:
+                    entries[j] = [estimate]
+            bucket.append(entries)
+        output[stage+"-"+metric] = bucket
+    return output
+
+
+
+def generate(root):
+    manifest = json.loads((root/"build.json").read_text())
+    arms = [m["arm"] for m in manifest]
+    check(len(arms) == len(set(arms)) and len(arms) >= 8, "missing or duplicate revisions")
+    for line in (root/"protocol.sha256").read_text().splitlines():
+        digest, script = line.split()
+        check(digest == RUNNER["digest"](HERE/Path(script).name), "use matching runner scripts")
+    for m in manifest:
+        tree = root / (m["arm"] + ".tree")
+        check(RUNNER["digest"](tree) == m["tree"] and 'feature "test-support"' not in tree.read_text(),
+              "invalid benchmark features")
+    data, validation = {}, {}
+    devices = [(root/f"{gpu}.adapter").read_text().strip() for gpu in ("discrete", "integrated")]
+    for device, kind in zip(devices, ("DiscreteGpu", "IntegratedGpu")):
+        check("backend: Vulkan" in device and "device_type: "+kind in device, "wrong device type")
+    with (root/"summary.csv").open("w") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        repeats = max(spec[1] for spec in PHASES.values())
+        writer.writerow(["phase", "case", "slice", "metric", "arm", "median_ms", "p95_ms",
+                         "max_ms", "misses", "n", *(f"run_{i}_median_ms" for i in range(repeats))])
+        for phase in PHASES:
+            rows = read_phase(root, phase, arms)
+            images = {}
+            for r in rows:
+                if r["image"] and r["arm"] not in RUNNER["TILES"]:
+                    images.setdefault(r["case"], set()).add(r["image"])
+            mismatches = [k for k, hashes in images.items() if len(hashes) != 1]
+            validation[phase] = dict(rows=len(rows), images=len(images), mismatches=mismatches,
+                power={a: [r["power"] for r in rows if r["frame"] == 0 and r["arm"] == a]
+                       for a in arms},
+                interrupted=(root/f"{phase}-interrupted.csv").exists())
+            if not phase.endswith(("smoke", "quick")):
+                data[phase] = summarize(phase, rows, arms, writer)
+    comparisons = {}
+    with (root/"paired.csv").open("w") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(["phase","case","slice","metric","candidate","reference",
+                         "run","candidate_ms","reference_ms","change_pct"])
+        for phase, result in data.items():
+            stages = [(stage, metric) for stage, values in result["all"].items()
+                      for metric in values]
+            comparisons[phase] = paired(result, stages, arms, writer, phase)
+    (root/"validation.json").write_text(json.dumps(validation, indent=2)+"\n")
+    findings = root / "findings.json"
+    notes = json.loads(findings.read_text()) if findings.is_file() else None
+    payload = json.dumps(dict(arms=manifest, notes=notes, devices=devices, phases=data, validation=validation, comparisons=comparisons),
+                         separators=(",", ":")).replace("<", "\\u003c")
+    template = (HERE/"stroke-report.html").read_text()
+    (root/"report.html").write_text(template.replace("/*DATA*/", payload))
+    print("Verified", len(manifest), "revisions and", sum(v["rows"] for v in validation.values()),
+          "rows. Image mismatches by phase", {k:v["mismatches"] for k,v in validation.items()
+                                             if v["mismatches"]})
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path, nargs="?", default=RUNNER["OUT"])
+    generate(parser.parse_args().directory)

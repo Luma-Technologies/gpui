@@ -24,9 +24,9 @@ FIELDS = ("arm,run,style,shape,alpha,zoom,width,scene,frame,construction,build,w
 BUDGET = 16_667_000
 
 
-def baseline(path):
+def baseline(path, revision=BASE):
     """Use the same fixture and profiler accessors with main's tile-only API."""
-    archive = subprocess.check_output(["git", "archive", BASE], cwd=ROOT)
+    archive = subprocess.check_output(["git", "archive", revision], cwd=ROOT)
     subprocess.run(["tar", "-xf", "-"], cwd=path, input=archive, check=True)
     platform = Path("crates/gpui_platform")
     fixture = platform / "benches/stroke_board/linux.rs"
@@ -77,22 +77,27 @@ required-features = ["bench-support"]
     (path / renderer).write_text(code.replace(marker, marker + methods))
 
 
-def build(arm, path):
+def build(arm, path, output=OUT, *, require_rebuild=False):
     target = OUT / "base-target" if arm == "base" else ROOT / "target"
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     flags = ["--locked", "-p", "gpui_platform", "--features", "bench-support"]
     tree = subprocess.check_output(["cargo", "tree", *flags, "-e", "normal,build,dev,features"],
                                    cwd=path, env=env, text=True)
-    (OUT / f"{arm}.tree").write_text(tree)
+    (output / f"{arm}.tree").write_text(tree)
     if 'feature "test-support"' in tree:
         raise RuntimeError("test-support in benchmark graph")
     messages = subprocess.check_output(
         ["cargo", "build", "--release", *flags, "--bench", "stroke_board",
          "--message-format=json-render-diagnostics"], cwd=path, env=env, text=True)
-    artifacts = (json.loads(line) for line in messages.splitlines())
+    artifacts = [json.loads(line) for line in messages.splitlines()]
+    if require_rebuild:
+        stale = {a["target"]["name"] for a in artifacts
+                 if a.get("fresh") and Path(a["manifest_path"]).is_relative_to(path)}
+        if stale:
+            raise RuntimeError(f"workspace artifacts reused in {arm}: {sorted(stale)}")
     binary, = (a["executable"] for a in artifacts
                if a.get("executable") and a["target"]["name"] == "stroke_board")
-    shutil.copy(binary, OUT / f"{arm}.bin")
+    shutil.copy(binary, output / f"{arm}.bin")
 
 
 def runs(phase):

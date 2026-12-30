@@ -86,3 +86,88 @@ renderer outside that timer.
 STROKE_BOARD=default,curve,191,1.25,12,grid,1 BOARD_SECOND_RENDERER=shared \
     timeout 60 target/strokes/candidate.bin
 ```
+
+## Compare Linux stroke milestones
+
+Use `script/stroke-rounds` and `script/stroke-report` for a complete comparison.
+Each campaign rebuilds main, the last Metal-only revision on Linux and the six
+Linux milestones. The numbers come from a single interleaved campaign. Keep
+results from other campaigns separate.
+
+Run on a quiet Linux host with Python 3.10+, the GPUI development
+dependencies, Vulkan, GPU timestamps and pipeline statistics. The example below
+uses two Mesa RADV devices. Supply the actual GPU IDs, PCI addresses and
+environment variables for this machine. The example's device addresses are
+illustrative. Keep other builds, tests and measurements stopped throughout.
+Use a fresh output directory for each campaign.
+
+```bash
+export STROKE_OUT=target/rounds
+python3 script/stroke-rounds build --output "$STROKE_OUT"
+```
+
+For each phase, select the matching adapter before launching the runner. This
+example assumes Mesa, supports resuming between launches and keeps each
+measurement command under five minutes. A return code of 75 means that the
+runner saved its progress. Other errors stop the campaign.
+
+```bash
+set -euo pipefail
+for phase in smoke quick grid cold mixed pipeline mixed-pipeline quads uncached tiles \
+             igpu-smoke igpu-quick igpu igpu-pipeline resume; do
+    pci=0000:03:00.0
+    if [[ "$phase" == igpu* ]]; then pci=0000:0f:00.0; fi
+    export GPUI_DEVICE_ID="$(cat "/sys/bus/pci/devices/$pci/device")"
+    export DRI_PRIME="pci-${pci//:/_}!"
+    if [[ -e "$STROKE_OUT/$phase.csv" ]]; then continue; fi
+    while true; do
+        timeout 295 python3 script/stroke-rounds "$phase" \
+            --pci "$pci" --output "$STROKE_OUT" && break
+        code=$?
+        if [[ $code != 75 ]]; then exit "$code"; fi
+    done
+done
+python3 script/stroke-report "$STROKE_OUT"
+```
+
+For another iteration, append `--add COMMIT` to both the build and each
+measurement command. Repeat the option in chronological order for additional
+commits. Rerun all revisions using the same fixture. The milestone runner
+uses source exports, requires a release build with `bench-support` and
+rejects `test-support`. Main and the Metal-only starting revision need the
+same compatibility edits to supply profiling accessors and select the tile
+API. Neither gets the segment implementation.
+
+The runner rotates revision order across cases and reverses each case on the
+second pass. For eight revisions each slot occurs equally often in the grid.
+Smaller subsets or an extra revision can leave an imbalance. The raw rows
+record slots, UTC launch times and device power. A guard repeats individual
+launches that overlap a detected Rust build and preserves those rows separately.
+It cannot catch all background work. No slow frame is removed based on timing.
+
+- **Smoke and quick** check the route, invocations and images on each GPU.
+  All timed phases use timestamps without pipeline statistics.
+- **Grid** uses the 24 configurations above. **Cold** uses 40 fresh processes
+  per wide translucent case with frames 0–2. **Resume** uses eight launches
+  of the default wide translucent curve after PCI runtime suspension. The
+  resume phase needs a discrete GPU capable of runtime suspend.
+- **Mixed, pipeline and mixed-pipeline** use four wide translucent cases.
+  **Tiles** forces those four through the fallback renderer. **Quads** is a
+  control with no strokes. **Uncached** disables Mesa's shader cache before
+  constructing the renderer.
+- **Integrated** repeats two wide translucent curves, four mixed cases, two
+  opaque wide curves and a translucent hairline curve, with and without
+  pipelining. Compare only matching cases across GPUs.
+- The runner saves final-frame image hashes after the timed sequence for the
+  grid, mixed and integrated sets. Quick saves frame-zero pixels in `pixels/`
+  for inspection. Keep stimulus validation and benchmark data together.
+  A hash discrepancy requires pixel analysis before accepting a speedup.
+
+Open `report.html` for the comparison. The report can be regenerated without
+a GPU from the CSVs, build manifest, feature trees, protocol hashes, adapter
+records and the same scripts. `summary.csv` includes the raw sample count,
+median, nearest-rank p95, maximum and exact misses over 16.667 ms. Process
+metrics have no frame budget. `paired.csv` compares launch medians within
+the same case and repetition. The grid interval estimate resamples cases,
+not individual frames. A change in the set of revisions, workload, driver,
+device or metric needs a new campaign.

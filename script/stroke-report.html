@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPUI · Linux stroke performance</title>
+<style>
+:root {color-scheme:light dark; --ink:#182530; --muted:#506374; --rule:#d9e1e6; --paper:#fbfcfd; --soft:#edf3f6; --better:#00715b; --worse:#aa4313; --bar:#207873; --accent:#3855a5}
+@media(prefers-color-scheme:dark){:root{--ink:#e6edf5;--muted:#afc0d0;--rule:#36434f;--paper:#11191f;--soft:#1b2831;--better:#66d6b6;--worse:#ffac86;--bar:#50b3a9;--accent:#a4b7ff}}
+*{box-sizing:border-box} body{margin:0 auto;padding:30px 24px 56px;max-width:1240px;background:var(--paper);color:var(--ink);font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+h1,h2,h3,p{margin:0 0 10px}h1{font-size:30px;line-height:1.15;letter-spacing:-.04em}h2{font-size:20px;letter-spacing:-.025em}h3{font-size:15px}p{max-width:94ch}
+small,.sub,.note{font-size:13px;color:var(--muted)}small{display:block;font-weight:400}
+.cap{font-weight:700;color:var(--accent);letter-spacing:.12em;font-size:11px;text-transform:uppercase;margin-bottom:10px}
+section{margin-top:26px;border-top:1px solid var(--rule);padding-top:22px}
+.controls,.line{display:flex;gap:10px 18px;flex-wrap:wrap;align-items:end;justify-content:space-between;margin:0 0 12px}.controls{justify-content:start}
+label{font-size:12px;font-weight:600;color:var(--muted);max-width:100%}
+select{display:block;border:1px solid var(--rule);background:var(--paper);color:var(--ink);border-radius:6px;padding:7px 8px;margin-top:3px;font:14px system-ui;max-width:100%}
+.scroll{overflow:auto;margin:10px 0 12px}table{border-collapse:separate;border-spacing:0;width:100%;font-size:14px;white-space:nowrap}
+th,td{padding:9px 11px;text-align:right;border-bottom:1px solid var(--rule);vertical-align:middle}
+th{background:var(--soft);color:var(--muted);font-size:12px;font-weight:600}
+td:first-child,th:first-child{position:sticky;left:0;text-align:left;z-index:2}
+td:first-child{background:var(--paper);font-weight:600}tr:last-child td{background:var(--soft)}
+td small{font-size:11.5px}code{font-size:12px;color:var(--muted)}
+.better{color:var(--better)}.worse{color:var(--worse)}
+.bar{width:100%;position:relative;height:12px;background:var(--soft);min-width:110px}tr:last-child .bar{background:var(--rule)}
+.bar i{position:absolute;inset:0 auto 0 0;background:var(--bar);border-radius:2px}
+.bar b{position:absolute;top:-3px;bottom:-3px;border-left:2px solid var(--ink)}
+.badge{font-size:11px;margin-right:6px;color:var(--accent);display:inline-block;min-width:32px}
+#detail td:first-child{width:15%}#detail td:nth-child(2){width:27%}
+details{padding:12px 0;border-top:1px solid var(--rule)}summary{cursor:pointer;font-weight:600;margin-bottom:6px}
+#cases td:first-child{font-weight:400}.cases{max-height:36em}thead th{position:sticky;top:0;z-index:1}thead th:first-child{z-index:3}
+@media(max-width:730px){body{padding:18px 12px}h1{font-size:24px}td,th{padding:7px 8px}td:first-child{white-space:normal;min-width:110px}.badge{display:block}table{font-size:13px}}
+@media print{body{padding:0}.scroll{overflow:visible}table{font-size:10px}th,td{padding:4px}section{break-inside:avoid}}
+</style>
+</head>
+<body>
+<header>
+<div class="cap">GPUI / Linux Vulkan &nbsp;·&nbsp; 5,000 strokes &nbsp;·&nbsp; 60 Hz</div>
+<h1>Stroke performance by revision</h1>
+<p class="sub" id="hardware"></p>
+<div id="lead"></div>
+</header>
+<section>
+<div class="line"><h2>What changed each round?</h2><label>Compare with<select id="reference"></select></label></div>
+<p class="note">Medians in milliseconds. Lower is faster. Each percentage compares the same workload with the selected reference. Small changes can reflect run variation.</p>
+<div class="scroll" id="overview"></div>
+<p class="note">CPU and GPU use all 1,920 grid frames. Cold CPU covers 160 fresh-process first submissions. Pacing measures intervals between GPU pass ends on the four wide translucent boards. Construction covers the first headless renderer. Integrated GPU shows 160 wide translucent curve frames, both styles pooled. Other columns use the discrete GPU.</p>
+</section>
+<div id="rounds"></div>
+<section>
+<h2>Inspect one workload</h2>
+<div class="controls">
+<label>Device and workload<select id="phase"></select></label>
+<label>Configuration<select id="case"></select></label>
+<label>Frames<select id="stage"></select></label>
+<label>Metric<select id="metric"></select></label>
+</div>
+<p id="explain" class="note"></p>
+<div class="scroll" id="detail"></div>
+<p id="legend" class="note"></p>
+</section>
+<section>
+<div class="line"><h2>Which configurations improved?</h2><label>Revision<select id="candidate"></select></label></div>
+<p id="wins"></p><p id="paired" class="note"></p>
+<p class="note">Uses the workload, frames, metric and reference above. The table covers every configuration, sorted by largest slowdown. Agreement counts launch pairs where the candidate median was lower. A small difference in both runs can still be noise.</p>
+<div class="scroll cases" id="cases"></div>
+</section>
+<div id="limits"></div>
+<section>
+<h2>How to read the measurements</h2>
+<p id="checks"></p>
+<details open><summary>Scope and limits</summary>
+<p>Each build draws the same 5,000 independent strokes on a 1280 × 800 viewport at 2× scale. The grid crosses cap and join style, curves or lines, two alphas and three zoom and width pairs. Each configuration runs twice for 40 frames. The same 0.1% zoom step is applied per frame. Mixed scenes add overlays, layers, width changes and sharp corners. The control with only quads uses no strokes.</p>
+<p>All frames are retained. The first frame is 0, transition is 1–2 and warm is 3–39. CPU wall includes scene clearing, rebuilding, encoding and submission. GPU timestamps exclude uploads. A missed budget is strictly over 16.667 ms. CPU and GPU may overlap. The offscreen interval measures pacing including idle time, not presentation at the display.</p>
+<p>Headline values pool the selected samples. The matched change uses the geometric mean of candidate-to-reference ratios of medians within the same case and repetition. On the grid we resample the 24 configurations with replacement 4,000 times, keeping the two repetitions together. The range describes variation across this case mix. It cannot measure machine drift or prove that a small change will repeat. Per-launch ratios are in paired.csv.</p>
+<p>Cold means a new process with normal driver caching. The uncached phase disables Mesa’s shader cache. The resume phase waits for PCI runtime suspension of the discrete device before each launch. Idle CPU clocks also affect this case. Construction includes device selection. Earlier headless versions loaded EGL on this machine while ordinary application windows could already skip it.</p>
+</details>
+<details><summary>Revisions, validation and devices</summary><div id="provenance" style="overflow-wrap:anywhere"></div></details>
+</section>
+<script>
+const data=/*DATA*/;
+const {arms, phases, validation}=data;
+const el=id=>document.getElementById(id), value=id=>el(id).value;
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const labels={grid:'Discrete · full grid',cold:'Discrete · fresh processes',mixed:'Discrete · mixed scenes',pipeline:'Discrete · wide pipelined','mixed-pipeline':'Discrete · mixed pipelined',tiles:'Discrete · forced wide tiles',quads:'Discrete · quads only',uncached:'Discrete · Mesa cache disabled',resume:'Discrete · after suspension',igpu:'Integrated · nine cases','igpu-pipeline':'Integrated · pipelined'};
+const metrics={wall:'CPU wall',build:'Scene build',submission:'Render and submit',thread:'CPU thread',gpu:'GPU pass',sync:'Synchronous completion',interval:'Pass-end interval',period:'Time per frame',construction:'Construction',startup:'Construction + first CPU',ready:'Construction + first sync',first_three:'First 3 sync times added'};
+const notes={wall:'Scene clear through queue submission.',build:'Scene clear through scene.finish.',submission:'CPU wall after scene.finish, including staging, encoding and any driver waits.',thread:'CPU time on the submitting thread only.',gpu:'Timestamped render passes. Upload copies are outside these timestamps.',sync:'CPU wall through GPU query readback. This forces a wait every frame.',interval:'Time between consecutive GPU pass ends, including idle time. Frame zero has no previous pass.',period:'Sequence duration through final drain divided by frame count. Includes frame zero.',construction:'First headless renderer per process, including device setup.',startup:'Construction and the first CPU submission in the same process.',ready:'Construction plus the first frame through synchronous query readback.',first_three:'Sum of synchronous frame times for frames 0, 1 and 2, excluding construction.'};
+const slices={all:'All frames',first:'First draw',transition:'Transition',warm:'Warm'};
+const num=x=>x.toFixed(3), pct=x=>Math.abs(x)<.05?'0.0%':(x>0?'+':'')+x.toFixed(1)+'%';
+function select(id,items,preferred=value(id)){
+ const node=el(id);node.replaceChildren(...Object.entries(items).map(([k,v])=>new Option(v,k)));
+ if(Object.hasOwn(items,preferred))node.value=preferred;
+}
+function table(id,head,rows){
+ el(id).innerHTML='<table><thead><tr>'+head.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+}
+function arm(i){const a=arms[i];return '<span class="badge">'+esc(a.arm)+'</span>'+esc(a.label)+'<small>'+a.commit.slice(0,8)+'</small>'}
+const ref=i=>value('reference')==='previous'?i-1:Number(value('reference'));
+function change(x,y){
+ if(y==null)return '—';
+ const percent=100*(x/y-1);
+ return '<span class="'+(Math.abs(percent)<.05?'':percent>0?'worse':'better')+'">'+pct(percent)+'</span>';
+}
+function config(k){
+ if(k==='all')return 'All configurations';
+ if(k==='wide-curves')return 'Wide translucent curves · both styles';
+ const [style,shape,alpha,zoom,width,scene]=k.split('/');
+ return [style,shape,alpha==='255'?'opaque':'translucent',zoom+'×','w'+width,scene].join(' · ');
+}
+function overview(){
+ const columns=[['CPU','grid','wall'],['GPU','grid','gpu'],['Cold CPU','cold','wall','first'],['Pacing','pipeline','interval'],['Mixed CPU','mixed','wall'],['Construction','grid','construction'],['iGPU curves','igpu','gpu','all','wide-curves']];
+ table('overview',['Milestone',...columns.map(c=>c[0])],arms.map((a,i)=>[arm(i),...columns.map(([title,p,m,s='all',k='all'])=>{
+   const list=phases[p][k][s][m], j=ref(i), x=list[i][0];
+   return num(x)+'<small>'+(i===j?'reference':change(x,list[j]?.[0]))+'</small>';
+ })]));
+}
+function update(){
+ const phase=value('phase'), options=phases[phase];
+ select('case',Object.fromEntries(Object.keys(options).map(k=>[k,config(k)])));
+ const group=options[value('case')];
+ select('stage',Object.fromEntries(Object.keys(group).map(k=>[k,slices[k]])));
+ const stage=value('stage'),matrix=group[stage];
+ select('metric',Object.fromEntries(Object.keys(matrix).map(k=>[k,metrics[k]])));
+ const metric=value('metric'), values=matrix[metric], max=Math.max(...values.map(v=>v[0]));
+ const timed=values[0][3]!==null, limit=timed?Math.max(17.7,max*1.05):max*1.05;
+ el('explain').textContent=notes[metric]+' '+values[0][4].toLocaleString('en-US')+' observations per revision.'+(stage==='all'?'':' Select all frames for process-level metrics.');
+ table('detail',['Revision','Median, ms','Median','Change','p95','Maximum','Misses'],values.map(([x,p95,top,miss,n],i)=>{
+   const j=ref(i), b='<div class="bar"><i style="width:'+100*x/limit+'%"></i>'+(timed?'<b style="left:'+1666.7/limit+'%"></b>':'')+'</div>';
+   return [arm(i),b,num(x),i===j?'reference':change(x,values[j]?.[0]),num(p95),num(top),miss===null?'—':miss+' / '+n];
+ }));
+ el('legend').textContent=timed?'The marker is 16.667 ms. Miss counts include every sample strictly above budget.':'Process-level measurements have no per-frame miss count.';
+ const i=Number(value('candidate')), j=ref(i);
+ overview();
+ el('paired').textContent='';
+ if(j<0 || j===i){el('wins').textContent='Choose two different revisions to compare.';el('cases').replaceChildren();return}
+ const [ratio,lo,hi]=data.comparisons[phase][stage+'-'+metric][i][j];
+ el('paired').textContent='Matched change '+pct(100*(ratio-1))+(lo?' · 95% case bootstrap '+pct(100*(lo-1))+' to '+pct(100*(hi-1)):'')+'. Each configuration has the same weight. See method below.';
+ const list=Object.keys(options).filter(k=>k.includes('/')).map(k=>{
+   const v=options[k][stage][metric], x=v[i], y=v[j];
+   return {k,x,y,ratio:x[0]/y[0],wins:x[5].filter((t,n)=>t<y[5][n]).length};
+ }).sort((a,b)=>b.ratio-a.ratio);
+ const better=list.filter(v=>v.ratio<1).length, consistent=list.filter(v=>v.wins===v.x[5].length).length;
+ el('wins').textContent=arms[i].arm+' vs '+arms[j].arm+' · '+metrics[metric]+' · '+slices[stage]+'. Lower median in '+better+' of '+list.length+' configurations. Lower in every repetition for '+consistent+'.';
+ table('cases',['Configuration',arms[j].arm+' ms',arms[i].arm+' ms','Change','Faster pairs','Misses'],list.map(({k,x,y,wins})=>
+   [config(k),num(y[0]),num(x[0]),change(x[0],y[0]),wins+' / '+x[5].length,x[3]===null?'—':y[3]+' → '+x[3]]));
+}
+if(data.notes){
+ const {title,summary,rounds,limits}=data.notes;
+ el('lead').innerHTML='<h3>'+esc(title)+'</h3><p>'+esc(summary)+'</p>';
+ el('rounds').innerHTML='<details open><summary>Round by round</summary>'+rounds.map(([id,s])=>'<p><strong class="badge">'+esc(id)+'</strong>'+esc(s)+'</p>').join('')+'</details>';
+ el('limits').innerHTML='<section><h2>Regressions and limits</h2>'+limits.map(s=>'<p>'+esc(s)+'</p>').join('')+'</section>';
+}
+const name=d=>d.match(/name: "([^"]+)"/)?.[1]||d;
+el('hardware').textContent=data.devices.map(name).join('  /  ');
+const choices=Object.fromEntries(arms.map((a,i)=>[i,a.arm+' · '+a.label]));
+select('candidate',choices,String(arms.length-1));
+select('reference',{previous:'Prior row',...choices},'previous');
+select('phase',labels,'grid');
+document.querySelectorAll('select').forEach(node=>node.onchange=update);
+const mismatches=Object.entries(validation).filter(([k,v])=>v.mismatches.length);
+const interrupted=Object.entries(validation).filter(([k,v])=>v.interrupted).map(([k])=>k);
+el('checks').textContent='Checked frame counts, route and timestamp availability for every revision. '+(mismatches.length?'Image differences between segment builds in '+mismatches.map(([k,v])=>k+' ('+v.mismatches.length+')').join(', ')+'.':'Image hashes match across all segment builds at the sampled endpoints.')+' Tile builds are separate references. '+(interrupted.length?'Interrupted launches were saved separately and repeated in '+interrupted.join(', ')+'.':'No interrupted launches were recorded.');
+el('provenance').innerHTML=data.devices.map(s=>'<p><code>'+esc(s)+'</code></p>').join('')+arms.map(a=>'<p>'+esc(a.arm+' · '+a.label)+'<small>'+a.commit+'<br>Binary SHA-256 '+a.binary+'</small></p>').join('');
+update();
+</script></body></html>
