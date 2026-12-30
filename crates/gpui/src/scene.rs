@@ -713,6 +713,9 @@ impl Scene {
         // depth. Bound the cost of searching a long run by combining only the tail.
         const MAX_LAYER_BOUNDS: usize = 128;
         let mut layer_bounds: Vec<Bounds<ScaledPixels>> = Vec::new();
+        // A stroke uses at most one translucent span. Skip recording
+        // reset rectangles if even the whole scene fits between two quads.
+        let may_reset = self.strokes.len() > (steps / STROKE_DEPTH_SPAN) as usize;
         // The bounds of the strokes since the last quad whose depths weren't set back yet, and
         // those in `resets` that the next group has to set back.
         let mut drawn: Vec<Bounds<ScaledPixels>> = Vec::new();
@@ -752,15 +755,23 @@ impl Scene {
                 let is_opaque = stroke.is_opaque();
                 let offset = stroke.offset;
                 let mask = stroke.paint.content_mask.bounds;
-                // All that the points reach, wherever the stroke was moved to since.
-                let mut bounds = mesh.painted_bounds();
-                bounds.origin += offset.map(ScaledPixels);
-                let bounds = bounds.intersect(&mask);
+                let layered = self
+                    .layered_stroke_orders
+                    .binary_search(&stroke.order)
+                    .is_ok();
+                // Only layer overlap and depth resets need clipped bounds.
+                let bounds = (layered || may_reset).then(|| {
+                    let mut bounds = mesh.painted_bounds();
+                    bounds.origin += offset.map(ScaledPixels);
+                    bounds.intersect(&mask)
+                });
                 // Strokes with the same draw order share their depths, as they don't overlap:
                 // except for those of a layer, which may. One that does is above the others.
                 let (shares, overlaps) = match span {
                     Some((order, falls)) if order == stroke.order => {
-                        let overlaps = layer_bounds.iter().any(|prior| prior.intersects(&bounds));
+                        let overlaps = bounds.is_some_and(|bounds| {
+                            layer_bounds.iter().any(|prior| prior.intersects(&bounds))
+                        });
                         (!overlaps && (is_opaque || falls), overlaps)
                     }
                     Some(_) | None => (false, false),
@@ -792,11 +803,7 @@ impl Scene {
                         u32::MAX
                     };
                 }
-                if self
-                    .layered_stroke_orders
-                    .binary_search(&stroke.order)
-                    .is_ok()
-                {
+                if layered && let Some(bounds) = bounds {
                     if let Some(tail) = layer_bounds.get_mut(MAX_LAYER_BOUNDS - 1) {
                         *tail = tail.join(&bounds);
                     } else {
@@ -854,7 +861,11 @@ impl Scene {
                     StrokeGroupKind::Opaque | StrokeGroupKind::Blended => {}
                 }
                 match kind {
-                    StrokeGroupKind::Opaque | StrokeGroupKind::Translucent => drawn.push(bounds),
+                    StrokeGroupKind::Opaque | StrokeGroupKind::Translucent => {
+                        if may_reset && let Some(bounds) = bounds {
+                            drawn.push(bounds);
+                        }
+                    }
                     // Leaves the depths as they are.
                     StrokeGroupKind::Blended => {}
                 }
