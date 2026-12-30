@@ -1267,6 +1267,47 @@ fn two_short_legs_cover_the_flat_edge_only_once() -> Result<()> {
 }
 
 #[test]
+fn a_stroke_keeps_its_miter_beside_a_hairpin() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let mut points = [
+            (8., 65.),
+            (46.75, 52.312),
+            (49.25, 51.525),
+            (50.5, 74.048),
+            (51.75, 51.85),
+            (54.25, 53.262),
+            (85., 70.),
+        ];
+        for alpha in [1., 0.75] {
+            for _ in 0..2 {
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 100., 100., gpui::white()));
+                scene.insert_primitive(stroke_through(
+                    PathBuilder::stroke(px(30.)),
+                    &points,
+                    gpui::black().opacity(alpha),
+                )?);
+                scene.finish();
+                let image = renderer.render_scene_to_image(&scene, device_size(100, 100))?;
+                // The outer edges at (49.25, 51.525) meet at (63.16, 31.42).
+                // This pixel lies wholly inside their miter and outside the segment bodies.
+                let sample = rgba_pixel(&image, 62, 37)[0];
+                if STROKES.get() == Strokes::Segments {
+                    assert_eq!(scene.strokes.len(), 1);
+                }
+                assert!(
+                    sample.abs_diff((255. * (1. - alpha)) as u8) < 3,
+                    "{sample} at {alpha}"
+                );
+                points.reverse();
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn a_flat_reversal_next_to_a_tight_turn_stops_at_the_turn() -> Result<()> {
     for_each_stroke_route(|| {
         let mut renderer = headless_renderer()?;

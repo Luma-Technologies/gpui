@@ -2800,13 +2800,17 @@ StrokeOwned stroke_owned(StrokeInput input, float4 turns, float2 local, float2 c
   float2 reaches = float2((uint2(input.ends, input.ends >> 8u) >> STROKE_ENDS_FAR_SHIFT) & 255u);
   float2 cuts_far = select(float2(-1.0), (radius * STROKE_ENDS_FAR_SCALE) * reaches * reaches,
                            reaches < float(STROKE_ENDS_FAR_CUT));
-  bool2 is_own_cut =
-      ((uint2(input.ends, input.ends >> 2u) >> STROKE_ENDS_LIMIT_SHIFT) & 3u) ==
-          uint2(STROKE_LIMIT_BEVEL) &&
-      turns.zw < STROKE_WIDEST_CUT_NEAR;
+  uint2 limits = (uint2(input.ends, input.ends >> 2u) >> STROKE_ENDS_LIMIT_SHIFT) & 3u;
+  bool2 is_own_cut = limits == uint2(STROKE_LIMIT_BEVEL) && turns.zw < STROKE_WIDEST_CUT_NEAR;
+  // Beyond both arms of a hairpin, the closer endpoint need not cover
+  // the other arm's outer miter. Keep that tip for its own join to shade.
+  bool2 corner = bool2((flags & STROKE_CORNER_START) != 0u, (flags & STROKE_CORNER_END) != 0u);
+  bool2 on_tip = corner && limits == uint2(STROKE_LIMIT_NONE) &&
+                 local.y * turns.xy < 0.0 && float2(-local.x, local_end.x) > STROKE_UNSURE;
+  bool2 keep_tip = is_own_cut && on_tip.yx && beside_others > input.others + STROKE_UNSURE;
   float within = STROKE_PIXEL_REACH + STROKE_UNSURE;
   bool is_within = local.x > within && local_end.x < -within;
-  if (is_unsure.x) {
+  if (is_unsure.x && !keep_tip.x) {
     float nearer = stroke_nearer(local, -turns.x, turns.z,
                                  float2(-input.others.x, 0.0), caps.x,
                                  length(float2(outside, local.y)), cuts.x, reach, is_within,
@@ -2816,7 +2820,7 @@ StrokeOwned stroke_owned(StrokeInput input, float4 turns, float2 local, float2 c
       return owned;
     }
   }
-  if (is_unsure.y) {
+  if (is_unsure.y && !keep_tip.y) {
     float nearer = stroke_nearer(local_end, turns.y, turns.w,
                                  float2(0.0, input.others.y), caps.y,
                                  length(float2(outside, local_end.y)), cuts.y, reach, is_within,

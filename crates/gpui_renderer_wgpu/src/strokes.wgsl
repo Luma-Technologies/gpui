@@ -1185,13 +1185,18 @@ fn stroke_owned(input: StrokeInput, turns: vec4f, local: vec2f, cuts: vec2f, rad
     let reaches: vec2f = vec2f((vec2u(input.ends, input.ends >> 8u) >> vec2u(STROKE_ENDS_FAR_SHIFT)) & vec2u(255u));
     let cuts_far: vec2f = select(vec2f(-1.0), (radius * STROKE_ENDS_FAR_SCALE) * reaches * reaches,
                              reaches < vec2f(f32(STROKE_ENDS_FAR_CUT)));
-    let is_own_cut: vec2<bool> =
-        ((vec2u(input.ends, input.ends >> 2u) >> vec2u(STROKE_ENDS_LIMIT_SHIFT)) & vec2u(3u)) ==
-            vec2u(STROKE_LIMIT_BEVEL) &
-        turns.zw < vec2f(STROKE_WIDEST_CUT_NEAR);
+    let limits = (vec2u(input.ends, input.ends >> 2u) >> vec2u(STROKE_ENDS_LIMIT_SHIFT)) & vec2u(3u);
+    let is_own_cut = (limits == vec2u(STROKE_LIMIT_BEVEL)) & (turns.zw < vec2f(STROKE_WIDEST_CUT_NEAR));
+    // Beyond both arms of a hairpin, the closer endpoint need not cover
+    // the other arm's outer miter. Keep that tip for its own join to shade.
+    let corner = vec2<bool>((flags & STROKE_CORNER_START) != 0u, (flags & STROKE_CORNER_END) != 0u);
+    let on_tip = corner & (limits == vec2u(STROKE_LIMIT_NONE)) &
+                 (local.y * turns.xy < vec2f(0.0)) &
+                 (vec2f(-local.x, local_end.x) > vec2f(STROKE_UNSURE));
+    let keep_tip = is_own_cut & on_tip.yx & (beside_others > input.others + vec2f(STROKE_UNSURE));
     let within: f32 = STROKE_PIXEL_REACH + STROKE_UNSURE;
     let is_within: bool = local.x > within && local_end.x < -within;
-    if (is_unsure.x) {
+    if (is_unsure.x && !keep_tip.x) {
         let nearer: f32 = stroke_nearer(
             local, -turns.x, turns.z, vec2f(-input.others.x, 0.0), caps.x, length(vec2f(outside, local.y)),
             cuts.x, reach, is_within, is_ending.y, local_end.x, -local.x, select(0.0, -1.0, is_reversed.x),
@@ -1200,7 +1205,7 @@ fn stroke_owned(input: StrokeInput, turns: vec4f, local: vec2f, cuts: vec2f, rad
             return owned;
         }
     }
-    if (is_unsure.y) {
+    if (is_unsure.y && !keep_tip.y) {
         let nearer: f32 = stroke_nearer(
             local_end, turns.y, turns.w, vec2f(0.0, input.others.y), caps.y, length(vec2f(outside,
             local_end.y)), cuts.y, reach, is_within, is_ending.x, -local.x, local_end.x, select(0.0, 1.0,
