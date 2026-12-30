@@ -2061,13 +2061,14 @@ fn dense_strokes_preserve_color_and_quad_order() -> Result<()> {
     if !renderer.draws_stroke_segments() {
         return Ok(());
     }
-    // Start the blue stroke on a u16 index page boundary. In the last
-    // case it also starts in a new staging view on discrete Vulkan GPUs.
+    // Exercise partial u16 index pages in both draw orders. In the last
+    // case the blue stroke crosses the 96K-point staging boundary on
+    // discrete Vulkan GPUs, so its final segment needs both uploads.
     for (alpha, overlay, contours) in [
         (0.5, false, 4096),
         (0.5, true, 4096),
         (1., false, 4096),
-        (1., true, 49152),
+        (1., true, 49_151),
     ] {
         let mut scene = Scene::default();
         scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
@@ -2088,6 +2089,7 @@ fn dense_strokes_preserve_color_and_quad_order() -> Result<()> {
         ));
         let mut across = round_stroke_path(10.);
         across.move_to(point(px(32.), px(8.)));
+        across.line_to(point(px(34.), px(32.)));
         across.line_to(point(px(32.), px(56.)));
         scene.insert_primitive(PaintedPath::with_stroke_segments(
             across.build()?,
@@ -2099,7 +2101,7 @@ fn dense_strokes_preserve_color_and_quad_order() -> Result<()> {
             scene.insert_primitive(solid_quad(26., 26., 12., 12., gpui::black()));
         }
         scene.finish();
-        assert_eq!(scene.stroke_point_count(), 2 * contours + 3);
+        assert_eq!(scene.stroke_point_count(), 2 * contours + 4);
         let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
         assert_pixel(&image, 1, 1, WHITE);
         let (red, blue, intersection) = if alpha == 1. {
@@ -2113,6 +2115,7 @@ fn dense_strokes_preserve_color_and_quad_order() -> Result<()> {
         };
         assert_pixel(&image, 16, 32, red);
         assert_pixel(&image, 32, 16, blue);
+        assert_pixel(&image, 32, 48, blue);
         assert_pixel(&image, 32, 32, if overlay { BLACK } else { intersection });
     }
     Ok(())
