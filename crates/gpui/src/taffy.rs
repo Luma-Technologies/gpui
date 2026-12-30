@@ -1800,6 +1800,40 @@ mod tests {
         }
     }
 
+    // GAIA PATCH: A half-logical-pixel difference shifts adjacent controls.
+    #[crate::test]
+    fn text_width_at_double_scale(cx: &mut TestAppContext) {
+        let label = frame(|window| {
+            window.set_scale_factor(2.);
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(
+                    div()
+                        .debug_selector(|| "label".into())
+                        .text_size(px(18.75))
+                        .line_height(px(40.))
+                        .child("15"),
+                )
+                .into_any_element()
+        });
+        assert_frames_match_uncached_with(
+            cx,
+            vec![label],
+            |_| {},
+            |window| {
+                let bounds = window.rendered_frame.debug_bounds["label"];
+                let width = if cfg!(feature = "gaia-text-widths") {
+                    23.
+                } else {
+                    22.5
+                };
+                assert_eq!(bounds.size, size(px(width), px(40.)));
+            },
+        );
+    }
+
     #[crate::test]
     fn text_fits_its_measured_width_at_fractional_scale(cx: &mut TestAppContext) {
         // The test font advances each digit by 0.6 em. At 1.2x the two

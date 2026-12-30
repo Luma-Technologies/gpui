@@ -21,6 +21,8 @@ links = "gpui"
 workspace = true
 
 [features]
+# GAIA PATCH: Keep Gaia’s existing text widths at integer display scales.
+gaia-text-widths = []
 default = ["font-kit", "wayland", "x11", "image"]
 image = [
     "dep:image", "image/bmp", "image/dds", "image/exr", "image/ff",

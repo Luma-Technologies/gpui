@@ -806,6 +806,11 @@ impl TextMeasure {
             size.height += line_size.height;
             size.width = size.width.max(line_size.width);
         }
+        // GAIA PATCH: Preserve the spacing of existing controls on integer-scale displays.
+        // Fractional scales need device-pixel rounding to avoid wrapping measured text.
+        if cfg!(feature = "gaia-text-widths") && self.scale_factor.fract() == 0. {
+            size.width = size.width.ceil();
+        }
         let first_baseline = first_baseline(&lines, line_height);
         if final_layout || element_state.0.borrow().is_none() {
             element_state.0.borrow_mut().replace(TextLayoutInner {
