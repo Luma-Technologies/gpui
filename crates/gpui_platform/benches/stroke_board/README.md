@@ -24,6 +24,13 @@ to the newer stroke APIs. Cargo builds separate release artifacts with
 checkout for a reproducible candidate. A phase overwrites its own files in
 `target/strokes`. Save those files before comparing another revision.
 
+Construction measures the headless renderer, including driver loading.
+Main loads both Vulkan and GL here. The Linux candidate can skip EGL when
+Vulkan provides the preferred GPU, including a matching device override.
+Ordinary windows without an override already tried Vulkan first on main.
+The construction difference therefore includes a headless startup saving
+that those windows already had. It does not isolate stroke pipeline cost.
+
 Each process starts with 5,000 independently built paths. It samples and
 simplifies the center lines once, then rebuilds the zoomed scene on each frame.
 The render target is 2560 × 1600 at scale 2. Each pair uses the same inputs.

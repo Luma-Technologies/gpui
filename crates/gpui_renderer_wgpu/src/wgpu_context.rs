@@ -207,10 +207,11 @@ impl WgpuContext {
         let device_id_filter = Self::device_id_filter();
         // As for window surfaces, avoid loading EGL when it cannot affect
         // adapter selection. A virtual or software Vulkan adapter may lose to
-        // GL, and a device override may name an adapter missing from Vulkan.
+        // GL. Keep full selection when a requested device was not found.
         #[cfg(target_os = "linux")]
-        if let Ok(result) = Self::try_headless(wgpu::Backends::VULKAN, device_id_filter) {
-            return Ok(result);
+        match Self::try_headless(wgpu::Backends::VULKAN, device_id_filter) {
+            Ok(result) => return Ok(result),
+            Err(error) => log::debug!("Retrying headless selection with GL enabled: {error:#}"),
         }
         Self::try_headless(
             wgpu::Backends::VULKAN | wgpu::Backends::GL,
@@ -562,6 +563,8 @@ impl WgpuContext {
         W: raw_window_handle::HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
         let device_id_filter = Self::device_id_filter();
+        // Keep the existing override path on systems where Vulkan-only
+        // selection with a requested device hasn't been validated.
         if cfg!(target_os = "linux") || device_id_filter.is_none() {
             let vulkan = Self::instance_with_backends(
                 Some(Box::new(window.clone())),
