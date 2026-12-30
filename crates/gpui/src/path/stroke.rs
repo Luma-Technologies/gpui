@@ -39,11 +39,12 @@ impl CenterCurve {
         }
     }
 
+    const NEARLY_ZERO: f32 = 1. / 4096.;
+
     /// If the curve is about straight, moves control points to the ends that they are very close to.
     /// Most likely, only rounding put them elsewhere, and then the direction of the caps would depend
     /// on that. tiny-skia draws such curves as lines, too.
     fn settled(self) -> Self {
-        const NEARLY_ZERO: f32 = 1. / 4096.;
         // Tiny curves can be scaled up, so this must be tiny compared to them as well.
         const RELATIVELY_ZERO: f32 = 1. / 65536.;
         // Most curves aren't nearly straight, which this tells without a square root.
@@ -52,7 +53,7 @@ impl CenterCurve {
             let is_curved = |ctrl: Point<f32>| {
                 let offset = ctrl.map(f64::from) - self.start().map(f64::from);
                 let sideways = ends.x * offset.y - ends.y * offset.x;
-                let limit = f64::from(NEARLY_ZERO);
+                let limit = f64::from(Self::NEARLY_ZERO);
                 sideways * sideways > limit * limit * (ends.x * ends.x + ends.y * ends.y)
             };
             let is_curved = match self {
@@ -77,7 +78,7 @@ impl CenterCurve {
                 .max(distance(from, ctrl2))
                 .max(distance(from, to)),
         };
-        let nearby = NEARLY_ZERO.min(size * RELATIVELY_ZERO);
+        let nearby = Self::NEARLY_ZERO.min(size * RELATIVELY_ZERO);
         let ends = self.end().map(f64::from) - self.start().map(f64::from);
         let is_straight = |ctrl: Point<f32>| {
             let offset = ctrl.map(f64::from) - self.start().map(f64::from);
@@ -360,7 +361,7 @@ pub(super) fn center_line(
     let mut from = start;
     let mut is_empty = true;
     for step in steps {
-        match step {
+        let to = match step {
             LineStep::MoveTo(to) => {
                 start = to;
                 from = start;
@@ -369,10 +370,22 @@ pub(super) fn center_line(
             }
             LineStep::LineTo(to) => {
                 line.push(CenterCurve::Line { from, to });
+                to
             }
             LineStep::QuadTo(ctrl, to) => {
                 let curve = CenterCurve::Quadratic { from, ctrl, to };
-                line.push(curve.settled());
+                // Only controls close to an endpoint can move. Most
+                // quadratics need no straightness or distance tests.
+                let far = |p: Point<f32>| {
+                    let d = ctrl - p;
+                    d.x.abs() > CenterCurve::NEARLY_ZERO || d.y.abs() > CenterCurve::NEARLY_ZERO
+                };
+                if far(from) && far(to) {
+                    line.push(curve);
+                } else {
+                    line.push(curve.settled());
+                }
+                to
             }
             LineStep::CubicTo(ctrl1, ctrl2, to) => {
                 let curve = CenterCurve::Cubic {
@@ -382,6 +395,7 @@ pub(super) fn center_line(
                     to,
                 };
                 line.push(curve.settled());
+                to
             }
             // Closing a contour without length draws a dot.
             LineStep::Close => {
@@ -392,27 +406,32 @@ pub(super) fn center_line(
                     }
                 }
                 line.push(CenterCurve::Line { from, to: start });
+                start
             }
-        }
-        // Points on a line would look like it ends there.
-        if !is_empty && let [.., before, last] = &line[..] {
-            if last.is_point() {
-                line.pop();
-            } else if before.is_point() {
-                line.swap_remove(line.len() - 2);
-            }
-        }
+        };
+
+        // A point is drawable only on its own. The previous curve can
+        // still be a point only if it was the first one in this contour.
         if is_empty {
             contours.push(Contour {
-                end: 0,
+                end: line.len(),
                 closed: false,
             });
-        }
-        if let Some(contour) = contours.last_mut() {
+            is_empty = false;
+        } else if let Some(contour) = contours.last_mut() {
+            if from == to && line.last().is_some_and(CenterCurve::is_point) {
+                line.pop();
+                continue;
+            }
+            if from == start
+                && let [.., before, _] = &line[..]
+                && before.is_point()
+            {
+                line.swap_remove(line.len() - 2);
+            }
             contour.end = line.len();
         }
-        is_empty = false;
-        from = line.last().map_or(start, CenterCurve::end);
+        from = to;
     }
 }
 
@@ -2025,6 +2044,55 @@ pub(super) mod tests {
                 assert!((actual - expected).abs() < 0.2, "{name} at {center:?}");
             }
         }
+    }
+
+    #[test]
+    fn center_line_keeps_dots_and_returning_curves_separate() {
+        let a = point(0., 0.);
+        let b = point(32., 0.);
+        let near_a = point(0.0001, 0.);
+        let steps = [
+            LineStep::MoveTo(a),
+            LineStep::LineTo(a),
+            LineStep::QuadTo(near_a, b),
+            LineStep::LineTo(b),
+            LineStep::QuadTo(a, b),
+            LineStep::MoveTo(b),
+            LineStep::LineTo(b),
+            LineStep::Close,
+        ];
+        let mut line = Vec::new();
+        let mut contours = Vec::new();
+        center_line(steps.into_iter(), 1., &mut line, &mut contours);
+        assert_eq!(
+            line,
+            [
+                CenterCurve::Quadratic {
+                    from: a,
+                    ctrl: a,
+                    to: b
+                },
+                CenterCurve::Quadratic {
+                    from: b,
+                    ctrl: a,
+                    to: b
+                },
+                CenterCurve::Line { from: b, to: b },
+            ]
+        );
+        assert_eq!(
+            contours,
+            [
+                Contour {
+                    end: 2,
+                    closed: false
+                },
+                Contour {
+                    end: 3,
+                    closed: true
+                },
+            ]
+        );
     }
 
     /// Such as in a drawing whose coordinates go from zero to one.
