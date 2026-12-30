@@ -30,7 +30,7 @@ def sample(pid):
     for name in (proc / "task").glob("*/comm"):
         try:
             workers += name.read_text().startswith("blocking-")
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             pass  # A pool thread just exited.
     return fields["Rss"], fields["Anonymous"], fields["VmHWM"], workers
 
@@ -101,7 +101,15 @@ def main():
             raise ValueError(f"invalid artifacts for {arm}")
 
     reference = None
-    with (root / f"{args.gpu}-retention.csv").open("x") as output:
+    target = root / f"{args.gpu}-retention.csv"
+    if target.exists():
+        parser.error(f"{target} already exists")
+    pending = target.with_suffix(".partial")
+    # Preserve unsuccessful attempts separately. Only complete series
+    # receive the final filename, and the runner lock excludes other writers.
+    if pending.exists():
+        pending.rename(pending.with_suffix(f".partial-{time.time_ns()}"))
+    with pending.open("x") as output:
         writer = csv.writer(output)
         metrics = ["rss_kib", "anonymous_kib", "peak_kib", "workers"]
         writer.writerow(["run", "cache", "slot", "arm", *metrics,
@@ -110,14 +118,20 @@ def main():
             caches = ("normal", "disabled")
             for cache in (reversed(caches) if run % 2 else caches):
                 for slot, arm in enumerate(order):
-                    if ROUNDS["busy"]():
-                        raise RuntimeError("competing build before sample")
-                    result = measure(root / f"{arm}.bin", adapter, cache)
-                    if ROUNDS["busy"]() or (reference and result[-1] != reference):
-                        raise RuntimeError("competing build or unequal pixels")
+                    while True:
+                        while ROUNDS["busy"]():
+                            time.sleep(1)
+                        result = measure(root / f"{arm}.bin", adapter, cache)
+                        if reference and result[-1] != reference:
+                            raise RuntimeError("unequal pixels")
+                        if not ROUNDS["busy"]():
+                            break
+                        with target.with_suffix(".interrupted").open("a") as log:
+                            csv.writer(log).writerow((run, cache, slot, arm, *result))
                     reference = result[-1]
                     writer.writerow((run, cache, slot, arm, *result))
                     output.flush()
+    pending.rename(target)
 
 
 if __name__ == "__main__":
