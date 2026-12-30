@@ -29,11 +29,24 @@ impl CompilerMemory {
         self.bytes.fetch_add(bytes.min(LARGE_COMPILE), Relaxed);
     }
 
-    fn take_request(&self, released: &AtomicBool) -> bool {
+    fn take_request(
+        &self,
+        released: &AtomicBool,
+        peak_kib: impl FnOnce() -> Option<usize>,
+    ) -> bool {
         // Combine startup sets (e.g. surface and composite). Don't accumulate
         // small compilations over unrelated frames or devices.
-        self.bytes.load(Relaxed) != 0
-            && self.bytes.swap(0, Relaxed) >= LARGE_COMPILE
+        if self.bytes.load(Relaxed) == 0 {
+            return false;
+        }
+        let bytes = self.bytes.swap(0, Relaxed);
+        // Avoid walking a large unrelated heap. In a fragmented process the
+        // allocator lock can stall the foreground thread for a frame. Only
+        // consider a trim when helpers account for roughly half the peak
+        // resident set or more. Linux reports ru_maxrss in KiB.
+        bytes >= LARGE_COMPILE
+            && !released.load(Relaxed)
+            && peak_kib().is_some_and(|peak| peak != 0 && peak.div_ceil(2) <= bytes / 1024)
             && !released.swap(true, Relaxed)
     }
 
@@ -42,7 +55,9 @@ impl CompilerMemory {
         // once, off the caller, after the first frame using the pipelines.
         // Trimming earlier can stall construction or the first scene build.
         static RELEASED: AtomicBool = AtomicBool::new(false);
-        if self.take_request(&RELEASED) {
+        if self.take_request(&RELEASED, || {
+            usize::try_from(usage(libc::RUSAGE_SELF)?.ru_maxrss).ok()
+        }) {
             blocking::unblock(|| {
                 // SAFETY: glibc's thread-safe malloc_trim takes a padding
                 // size, has no caller-owned inputs and leaves live data intact.
@@ -54,14 +69,18 @@ impl CompilerMemory {
 }
 
 fn minor_faults() -> Option<usize> {
+    usize::try_from(usage(libc::RUSAGE_THREAD)?.ru_minflt).ok()
+}
+
+fn usage(who: libc::c_int) -> Option<libc::rusage> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: usage points to writable storage for one rusage. Only a
     // successful getrusage initializes it.
     unsafe {
-        if libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) != 0 {
+        if libc::getrusage(who, usage.as_mut_ptr()) != 0 {
             return None;
         }
-        usize::try_from(usage.assume_init().ru_minflt).ok()
+        Some(usage.assume_init())
     }
 }
 
@@ -70,22 +89,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn skip_process_wide_cleanup_when_the_heap_may_be_mostly_unrelated() {
+        let released = AtomicBool::new(false);
+        let memory = CompilerMemory::default();
+        let twice = 2 * LARGE_COMPILE / 1024;
+        for peak in [None, Some(0), Some(twice + 1)] {
+            memory.record(LARGE_COMPILE);
+            assert!(!memory.take_request(&released, || peak));
+        }
+        memory.record(LARGE_COMPILE);
+        assert!(memory.take_request(&released, || Some(twice)));
+    }
+
+    #[test]
     fn only_large_compilations_between_draws_request_a_single_trim() {
         let released = AtomicBool::new(false);
         let first = CompilerMemory::default();
         let second = CompilerMemory::default();
 
         first.record(LARGE_COMPILE - 1);
-        assert!(!first.take_request(&released));
+        assert!(!first.take_request(&released, || Some(60 * 1024)));
         first.record(1);
-        assert!(!first.take_request(&released));
+        assert!(!first.take_request(&released, || Some(60 * 1024)));
 
         first.record(LARGE_COMPILE / 2);
         second.record(LARGE_COMPILE / 2);
-        assert!(!second.take_request(&released));
+        assert!(!second.take_request(&released, || Some(60 * 1024)));
         first.record(LARGE_COMPILE / 2);
-        assert!(first.take_request(&released));
+        assert!(first.take_request(&released, || Some(60 * 1024)));
         second.record(LARGE_COMPILE);
-        assert!(!second.take_request(&released));
+        assert!(!second.take_request(&released, || Some(60 * 1024)));
     }
 }
