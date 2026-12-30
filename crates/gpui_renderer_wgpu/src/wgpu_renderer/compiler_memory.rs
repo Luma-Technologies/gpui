@@ -26,28 +26,18 @@ impl CompilerMemory {
     }
 
     fn record(&self, bytes: usize) {
-        self.bytes.fetch_add(bytes.min(LARGE_COMPILE), Relaxed);
+        self.bytes
+            .update(Relaxed, Relaxed, |total| total.saturating_add(bytes));
     }
 
-    fn take_request(
-        &self,
-        released: &AtomicBool,
-        peak_kib: impl FnOnce() -> Option<usize>,
-    ) -> bool {
+    fn take_request(&self) -> Option<usize> {
         // Combine startup sets (e.g. surface and composite). Don't accumulate
         // small compilations over unrelated frames or devices.
         if self.bytes.load(Relaxed) == 0 {
-            return false;
+            return None;
         }
         let bytes = self.bytes.swap(0, Relaxed);
-        // Avoid walking a large unrelated heap. In a fragmented process the
-        // allocator lock can stall the foreground thread for a frame. Only
-        // consider a trim when helpers account for roughly half the peak
-        // resident set or more. Linux reports ru_maxrss in KiB.
-        bytes >= LARGE_COMPILE
-            && !released.load(Relaxed)
-            && peak_kib().is_some_and(|peak| peak != 0 && peak.div_ceil(2) <= bytes / 1024)
-            && !released.swap(true, Relaxed)
+        (bytes >= LARGE_COMPILE).then_some(bytes)
     }
 
     pub(super) fn after_draw(&self) {
@@ -55,32 +45,48 @@ impl CompilerMemory {
         // once, off the caller, after the first frame using the pipelines.
         // Trimming earlier can stall construction or the first scene build.
         static RELEASED: AtomicBool = AtomicBool::new(false);
-        if self.take_request(&RELEASED, || {
-            usize::try_from(usage(libc::RUSAGE_SELF)?.ru_maxrss).ok()
-        }) {
-            blocking::unblock(|| {
-                // SAFETY: glibc's thread-safe malloc_trim takes a padding
-                // size, has no caller-owned inputs and leaves live data intact.
-                unsafe { libc::malloc_trim(0) };
+        if let Some(bytes) = self.take_request()
+            && !RELEASED.load(Relaxed)
+        {
+            blocking::unblock(move || {
+                // Unlike getrusage's ru_maxrss, VmHWM excludes memory
+                // inherited from a launcher before exec.
+                if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+                    && claim_trim(bytes, &status, &RELEASED)
+                {
+                    // SAFETY: glibc's thread-safe malloc_trim takes a padding
+                    // size and leaves live allocations intact.
+                    unsafe { libc::malloc_trim(0) };
+                }
             })
             .detach();
         }
     }
 }
 
-fn minor_faults() -> Option<usize> {
-    usize::try_from(usage(libc::RUSAGE_THREAD)?.ru_minflt).ok()
+// Avoid walking a large unrelated heap. In a fragmented process the
+// allocator lock can stall the foreground thread for a frame. Only
+// consider a trim when helper faults suggest compilation accounts for
+// roughly half the peak resident set or more.
+fn claim_trim(bytes: usize, status: &str, released: &AtomicBool) -> bool {
+    let peak_kib = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.trim().strip_suffix(" kB"))
+        .and_then(|value| value.parse::<usize>().ok());
+    peak_kib.is_some_and(|peak| peak != 0 && peak.div_ceil(2) <= bytes / 1024)
+        && !released.swap(true, Relaxed)
 }
 
-fn usage(who: libc::c_int) -> Option<libc::rusage> {
+fn minor_faults() -> Option<usize> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: usage points to writable storage for one rusage. Only a
     // successful getrusage initializes it.
     unsafe {
-        if libc::getrusage(who, usage.as_mut_ptr()) != 0 {
+        if libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) != 0 {
             return None;
         }
-        Some(usage.assume_init())
+        usize::try_from(usage.assume_init().ru_minflt).ok()
     }
 }
 
@@ -91,33 +97,40 @@ mod tests {
     #[test]
     fn skip_process_wide_cleanup_when_the_heap_may_be_mostly_unrelated() {
         let released = AtomicBool::new(false);
-        let memory = CompilerMemory::default();
-        let twice = 2 * LARGE_COMPILE / 1024;
-        for peak in [None, Some(0), Some(twice + 1)] {
-            memory.record(LARGE_COMPILE);
-            assert!(!memory.take_request(&released, || peak));
+        for status in [
+            "",
+            "VmRSS: 1024 kB",
+            "VmHWM: 42 MB",
+            "VmHWM: 0 kB",
+            "VmHWM: 65537 kB",
+        ] {
+            assert!(!claim_trim(LARGE_COMPILE, status, &released));
         }
-        memory.record(LARGE_COMPILE);
-        assert!(memory.take_request(&released, || Some(twice)));
+        let status = "Name:\ttest\nVmHWM:\t   65536 kB\nVmRSS:\t   32000 kB";
+        assert!(claim_trim(LARGE_COMPILE, status, &released));
+        assert!(!claim_trim(LARGE_COMPILE, status, &released));
     }
 
     #[test]
-    fn only_large_compilations_between_draws_request_a_single_trim() {
-        let released = AtomicBool::new(false);
+    fn combine_whole_worker_counts_between_draws_only() {
         let first = CompilerMemory::default();
         let second = CompilerMemory::default();
 
         first.record(LARGE_COMPILE - 1);
-        assert!(!first.take_request(&released, || Some(60 * 1024)));
+        assert_eq!(first.take_request(), None);
         first.record(1);
-        assert!(!first.take_request(&released, || Some(60 * 1024)));
-
+        assert_eq!(first.take_request(), None);
         first.record(LARGE_COMPILE / 2);
         second.record(LARGE_COMPILE / 2);
-        assert!(!second.take_request(&released, || Some(60 * 1024)));
+        assert_eq!(second.take_request(), None);
         first.record(LARGE_COMPILE / 2);
-        assert!(first.take_request(&released, || Some(60 * 1024)));
-        second.record(LARGE_COMPILE);
-        assert!(!second.take_request(&released, || Some(60 * 1024)));
+        assert_eq!(first.take_request(), Some(LARGE_COMPILE));
+        second.record(3 * LARGE_COMPILE);
+        let bytes = second.take_request().unwrap();
+        assert!(claim_trim(
+            bytes,
+            "VmHWM: 131072 kB",
+            &AtomicBool::new(false)
+        ));
     }
 }
