@@ -1830,6 +1830,17 @@ fn strokes_are_drawn_the_same_among_many_quads() -> Result<()> {
             }
             scene.insert_primitive(solid_quad(60., 30., 20., 90., gpui::yellow()));
             scene.finish();
+            if quad_count == 6000 && matches!(STROKES.get(), Strokes::Segments) {
+                let groups = scene.stroke_points(
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                );
+                assert!(groups.iter().any(|group| {
+                    (7..=8).contains(&group.strokes.start) && !group.resets.is_empty()
+                }));
+            }
             images.push(renderer.render_scene_to_image(&scene, device_size(128, 128))?);
         }
         for (x, y) in (0..128 * 128).map(|index| (index % 128, index / 128)) {
@@ -2101,33 +2112,55 @@ fn dense_strokes_preserve_color_and_quad_order() -> Result<()> {
     Ok(())
 }
 
-/// Marking one edge as drawn must not suppress a later stroke when the
-/// renderer runs out of distinct stencil references. All strokes overlap on
-/// the left, but only the first and last pass through the sample on the right.
+/// Only two strokes reach the sample on the right. On the left every
+/// stroke overlaps, so even a renderer with one stencil value per group
+/// runs out. Check collisions with an early mark and between reused marks,
+/// with and without solid interiors.
 #[test]
 fn translucent_edges_survive_many_intervening_groups() -> Result<()> {
     for_each_stroke_route(|| {
         let mut renderer = headless_renderer()?;
-        for count in [2, 255, 256, 257, 258, 512] {
-            let mut scene = Scene::default();
-            scene.insert_primitive(solid_quad(0., 0., 64., 32., gpui::white()));
-            for index in 0..count {
-                let (end, color) = if index == 0 {
-                    (56., gpui::red())
-                } else if index == count - 1 {
-                    (56., gpui::blue())
-                } else {
-                    (20., gpui::green())
-                };
-                scene.insert_primitive(round_stroke(
-                    1.,
-                    &[(8., 16.5), (end, 16.5)],
-                    color.opacity(0.5),
-                )?);
+        for (width, row) in [(1., 16), (4., 14)] {
+            let mut sample = |first, last| -> Result<_> {
+                let mut scene = Scene::default();
+                scene.insert_primitive(solid_quad(0., 0., 64., 32., gpui::white()));
+                for index in 0..=last {
+                    let (end, color) = if index == first {
+                        (56., gpui::red())
+                    } else if index == last {
+                        (56., gpui::blue())
+                    } else {
+                        (20., gpui::green())
+                    };
+                    scene.insert_primitive(round_stroke(
+                        width,
+                        &[(8., 16.5), (end, 16.5)],
+                        color.opacity(0.5),
+                    )?);
+                }
+                scene.finish();
+                if matches!(STROKES.get(), Strokes::Segments) {
+                    let groups = scene.stroke_points(
+                        &mut Vec::new(),
+                        &mut Vec::new(),
+                        &mut Vec::new(),
+                        &mut Vec::new(),
+                    );
+                    assert_eq!(groups.len(), last + 1);
+                    assert!(groups.iter().all(|group| group.resets.is_empty()));
+                }
+                let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+                Ok(rgba_pixel(&image, 44, row))
+            };
+            let expected = sample(0, 1)?;
+            assert!(expected[2] > expected[0] && expected[0] > expected[1]);
+            for (first, last) in [(0, 255), (2, 255), (2, 511), (255, 256), (255, 511)] {
+                let actual = sample(first, last)?;
+                assert!(
+                    colors_match(actual, expected),
+                    "{width}px groups {first} and {last} gave {actual:?}, expected {expected:?}"
+                );
             }
-            scene.finish();
-            let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
-            assert_pixel(&image, 44, 16, [128, 64, 192, 255]);
         }
         Ok(())
     })

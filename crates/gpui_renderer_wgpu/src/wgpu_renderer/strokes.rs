@@ -1,5 +1,5 @@
 //! Indexed triangles generated from the scene's center lines. See gpui::StrokeGroupKind
-//! for the depth and stencil protocol shared with Metal.
+//! for the drawing order and depth tests shared with Metal.
 
 use super::{
     InstanceBinding, InstanceData, WgpuBindGroupLayouts, WgpuRendererCore, instance_range,

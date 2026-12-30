@@ -1938,11 +1938,10 @@ pub enum StrokeGroupKind {
     /// The strokes show what is below them, so no pixel may be drawn twice.
     ///
     /// Draw the middles, blended, writing depth. They are all at the same depth, so the depth
-    /// test leaves out what was drawn before. Then draw the edges twice. First only their
-    /// depths, which leaves the greatest one in each pixel, and clears its stencil. Then their
-    /// colors, blended, where the depth is equal to theirs and the stencil is clear, and set the
-    /// stencil. Where edges of a stroke overlap, that draws the one that is deepest inside of
-    /// the stroke, and only one of those that are equally deep.
+    /// test leaves out what was drawn before. Draw the edges twice. First keep the
+    /// greatest depth in each pixel. Then blend only at that depth and mark the pixel
+    /// in the stencil so ties blend only once. The group needs a fresh stencil mark
+    /// or the depth pass must clear the old mark where it writes.
     Translucent,
     /// There are too few depths between two quads for a stroke, or it has more points than fans
     /// can tell apart, so all of it is at [`StrokePaint::depth`]. Draw the middles and then the

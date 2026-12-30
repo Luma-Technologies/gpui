@@ -434,9 +434,9 @@ fn needs_round_tip(sine: f32, cosine: f32, radius: f32) -> bool {
 /// Returns nothing if segments can't draw the stroke: where its line turns back by more than
 /// [`WIDEST_SHARED_TURN`] at a corner with a tip, neither of the two segments there could tell
 /// what the tip covers. A butt cap too close to a turn also needs tiles to antialias its edge.
-/// Returns whether the edge shader can skip clipped corners, reversals
-/// and overlap with a cap near a tight turn. Narrow opaque strokes
-/// can then also skip clipping to the neighboring segment's far cap.
+/// Otherwise returns which edge shaders can draw the stroke. Simple edges
+/// skip clipped corners, reversals and overlap with caps near tight turns.
+/// Wide uncut edges also need no exact integration of small round caps.
 fn finish(points: &mut [MeshPoint], options: &StrokeOptions, radius: f32) -> Option<EdgeFlags> {
     let mut simple_edges = true;
     // Match STROKE_WIDEST_EXACT_CAP in Metal. Check actual joins because
