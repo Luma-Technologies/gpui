@@ -190,3 +190,9 @@ anonymous memory from `smaps_rollup`, the process high-water mark from
 later. All launches must produce identical image hashes. Compare the idle
 samples in the resulting retention CSV. They include the live renderer
 and its readback image. Use the regular campaign to compare timing.
+
+The five-minute limit includes time spent waiting for competing builds.
+An interrupted attempt leaves a `.partial` file. Rerunning preserves that
+file with a timestamp and restarts the six orders. Samples that overlap
+a detected build go to `.interrupted` and are retried. Those rows use the
+same columns as the completed CSV, without a header.
