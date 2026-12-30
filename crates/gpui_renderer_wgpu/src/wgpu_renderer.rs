@@ -1,3 +1,5 @@
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod compiler_memory;
 mod sources;
 mod strokes;
 
@@ -241,6 +243,8 @@ struct WgpuBindGroupLayouts {
 /// layouts. The context holds a weak reference so closing the last window
 /// releases them. A replacement device always starts with an empty cache.
 pub(crate) struct PipelineCache {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    compiler_memory: Arc<compiler_memory::CompilerMemory>,
     device: Arc<wgpu::Device>,
     generation: u64,
     errors: Arc<DeviceErrorState>,
@@ -382,9 +386,9 @@ impl PipelineBatch {
         move || std::sync::LazyLock::force(&job).clone()
     }
 
-    fn start(self, device: &wgpu::Device) {
+    fn start(self, cache: &PipelineCache) {
         #[cfg(target_os = "linux")]
-        if device.adapter_info().backend == wgpu::Backend::Vulkan {
+        if cache.device.adapter_info().backend == wgpu::Backend::Vulkan {
             // No application dispatcher exists for standalone headless
             // renderers. Use the native blocking pool shared with GPUI's
             // PlatformDispatcher. Bound concurrent driver memory use.
@@ -393,19 +397,31 @@ impl PipelineBatch {
                 .min(5)
                 .min(self.jobs.len());
             let jobs = Arc::new(parking_lot::Mutex::new(self.jobs.into_iter()));
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            let memory =
+                (cache.device.adapter_info().driver == "radv").then_some(&cache.compiler_memory);
             for _ in 0..workers {
                 let jobs = jobs.clone();
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                let memory = memory.cloned();
                 blocking::unblock(move || {
-                    loop {
-                        let Some(job) = jobs.lock().next() else { break };
-                        job();
+                    let compile = || {
+                        loop {
+                            let Some(job) = jobs.lock().next() else { break };
+                            job();
+                        }
+                    };
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    if let Some(memory) = memory {
+                        return memory.measure(compile);
                     }
+                    compile();
                 })
                 .detach();
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = device;
+        let _ = cache;
     }
 }
 
@@ -421,6 +437,8 @@ impl PipelineCache {
         }
         let uses_texture_instance_data = context.uses_texture_instance_data();
         let cache = Arc::new(Self {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            compiler_memory: Default::default(),
             device: context.device.clone(),
             generation,
             errors: context.errors().clone(),
@@ -449,15 +467,7 @@ impl PipelineCache {
             return pipelines.clone();
         }
         let generation = self.errors.current_generation();
-        let pipelines = Arc::new(WgpuRendererCore::create_pipelines(
-            &self.device,
-            &self.layouts,
-            format,
-            alpha_mode,
-            self.dual_source_blending,
-            self.uses_texture_instance_data,
-            self.depth_format,
-        ));
+        let pipelines = Arc::new(WgpuRendererCore::create_pipelines(self, format, alpha_mode));
         // Worker errors go to the device-wide handler before the jobs
         // finish. A thread-local wgpu error scope here would miss them.
         // A failed creation can still return handles. Let a later rebuild
@@ -1062,14 +1072,15 @@ impl WgpuRendererCore {
     }
 
     fn create_pipelines(
-        device: &wgpu::Device,
-        layouts: &WgpuBindGroupLayouts,
+        cache: &PipelineCache,
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
-        dual_source_blending: bool,
-        uses_texture_instance_data: bool,
-        depth_format: wgpu::TextureFormat,
     ) -> WgpuPipelines {
+        let device = &*cache.device;
+        let layouts = &cache.layouts;
+        let dual_source_blending = cache.dual_source_blending;
+        let uses_texture_instance_data = cache.uses_texture_instance_data;
+        let depth_format = cache.depth_format;
         // Diagnostic guard: verify the device actually has
         // DUAL_SOURCE_BLENDING. We have a crash report (ZED-5G1) where a
         // feature mismatch caused a wgpu-hal abort, but we haven't
@@ -1184,7 +1195,7 @@ impl WgpuRendererCore {
         let strokes = depth_format
             .has_stencil_aspect()
             .then(|| strokes::Pipelines::prepare(device, layouts, &color_target, &mut batch));
-        batch.start(device);
+        batch.start(cache);
 
         let quads = create_pipeline(
             "quads",
@@ -1594,6 +1605,8 @@ impl WgpuRenderer {
         }
 
         core.resources.queue.present(frame);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        core.resources.pipeline_cache.compiler_memory.after_draw();
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();
@@ -3419,6 +3432,12 @@ impl WgpuHeadlessRenderer {
             }
         }
         result?;
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        self.core
+            .resources
+            .pipeline_cache
+            .compiler_memory
+            .after_draw();
         Ok(())
     }
 

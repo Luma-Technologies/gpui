@@ -63,6 +63,9 @@ js-sys.workspace = true
 web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
 wgpu = { workspace = true, features = ["webgl"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # 1.7.0 wakes idle compiler threads every 500 ms instead of releasing them.
 # Restore the workspace requirement once https://github.com/smol-rs/blocking/issues/83 ships.
