@@ -793,6 +793,7 @@ impl Scene {
                     } else if taken <= steps {
                         // They ran out, so this stroke starts over, in a group that first sets
                         // back the depths of all that was drawn with them.
+                        debug_assert!(may_reset);
                         resets.append(&mut drawn);
                         reset.end = resets.len();
                         first_group = groups.len();

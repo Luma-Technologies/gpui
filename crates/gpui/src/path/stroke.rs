@@ -2060,6 +2060,11 @@ pub(super) mod tests {
             LineStep::MoveTo(b),
             LineStep::LineTo(b),
             LineStep::Close,
+            // Crossing the start of an open contour keeps both segments.
+            LineStep::MoveTo(a),
+            LineStep::LineTo(b),
+            LineStep::LineTo(a),
+            LineStep::LineTo(point(2., 4.)),
         ];
         let mut line = Vec::new();
         let mut contours = Vec::new();
@@ -2078,6 +2083,12 @@ pub(super) mod tests {
                     to: b
                 },
                 CenterCurve::Line { from: b, to: b },
+                CenterCurve::Line { from: a, to: b },
+                CenterCurve::Line { from: b, to: a },
+                CenterCurve::Line {
+                    from: a,
+                    to: point(2., 4.)
+                },
             ]
         );
         assert_eq!(
@@ -2090,6 +2101,10 @@ pub(super) mod tests {
                 Contour {
                     end: 3,
                     closed: true
+                },
+                Contour {
+                    end: 6,
+                    closed: false
                 },
             ]
         );
