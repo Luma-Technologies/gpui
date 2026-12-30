@@ -557,6 +557,7 @@ impl StrokePaint {
     /// The edges are at `edge_depth` everywhere: nothing shows through the stroke, or the depths
     /// ran out. See [`StrokeGroupKind::Opaque`](crate::StrokeGroupKind::Opaque) and
     /// [`StrokeGroupKind::Blended`](crate::StrokeGroupKind::Blended).
+    /// Metal reads this bit. WGSL selects the same mode through its vertex entry point.
     pub const FLAT: u32 = 1 << 4;
     /// How many levels the depths of the edges of a stroke have room for, between where it
     /// covers a pixel entirely and where it ends.

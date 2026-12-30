@@ -40,11 +40,19 @@ use std::cell::RefCell;
 /// Centerline data cached with the path. The paint index belongs to a
 /// particular draw and is added only when streaming points to the GPU.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct MeshPoint {
-    pub(crate) position: Point<f32>,
-    pub(crate) direction: Point<f32>,
-    pub(crate) length: f32,
-    pub(crate) kind: u32,
+struct MeshPoint {
+    position: Point<f32>,
+    direction: Point<f32>,
+    length: f32,
+    kind: u32,
+}
+
+/// Which edge shaders can draw the joins that the mesh actually uses.
+#[derive(Debug, Default)]
+#[cfg_attr(test, derive(PartialEq))]
+struct EdgeFlags {
+    simple: bool,
+    wide_uncut: bool,
 }
 
 /// A stroke's points for one display scale.
@@ -58,7 +66,7 @@ pub(crate) struct StrokeMesh {
     miter_limit: f32,
     /// The cap and the join, as in [`StrokePaint::shape`].
     shape: u32,
-    simple_edges: bool,
+    edges: EdgeFlags,
 }
 
 impl StrokeMesh {
@@ -66,13 +74,46 @@ impl StrokeMesh {
         self.painted_bounds
     }
 
-    /// The points, without the index of their stroke.
-    pub(crate) fn points(&self) -> &[MeshPoint] {
-        &self.points
+    pub(crate) fn point_count(&self) -> usize {
+        self.points.len()
+    }
+
+    pub(crate) fn segment_count(&self) -> usize {
+        self.points
+            .iter()
+            .filter(|point| point.kind & StrokePoint::SKIPPED == 0)
+            .count()
+    }
+
+    pub(crate) fn write_points(
+        &self,
+        offset: Point<f32>,
+        stroke: u32,
+        mut write: impl FnMut(StrokePoint),
+    ) {
+        for &MeshPoint {
+            position,
+            direction,
+            length,
+            kind,
+        } in &self.points
+        {
+            write(StrokePoint {
+                position: position + offset,
+                direction,
+                length,
+                kind,
+                stroke,
+            });
+        }
     }
 
     pub(crate) fn simple_edges(&self) -> bool {
-        self.simple_edges
+        self.edges.simple
+    }
+
+    pub(crate) fn wide_uncut(&self) -> bool {
+        self.edges.wide_uncut
     }
 
     pub(crate) fn radius(&self) -> f32 {
@@ -177,12 +218,15 @@ const MAX_SEGMENTS: usize = 32 * MAX_EVEN_SEGMENTS;
 /// rounding prevents that.
 const MAX_DEPTH: u32 = 64;
 
+/// Maximum squared bend for a single segment.
+const FLAT_BEND_SQUARED: f64 = (4. * FLATNESS) * (4. * FLATNESS);
+
 /// The smallest positive n with sideways bend / (4 n²) <= FLATNESS.
 /// Compare squared bends directly for common counts. Within a few ulps
 /// of each threshold use the original roots to keep the same rounding.
 #[inline]
 fn quadratic_segments(sideways_squared: f64) -> Option<usize> {
-    const ONE: f64 = (4. * FLATNESS) * (4. * FLATNESS);
+    const ONE: f64 = FLAT_BEND_SQUARED;
     const TWO: f64 = 16. * ONE;
     const THREE: f64 = 81. * ONE;
     const SLACK: f64 = 16. * f64::EPSILON;
@@ -298,7 +342,7 @@ pub(super) fn mesh_stroke(
         return Some(StrokeMesh::default());
     }
 
-    let simple_edges = finish(&mut points, options, radius)?;
+    let edges = finish(&mut points, options, radius)?;
 
     let corner = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
     let painted_bounds = if points.is_empty() {
@@ -308,7 +352,7 @@ pub(super) fn mesh_stroke(
         // Even at a miter the outer edge is at most 1/cos(30°) times the
         // padded radius from the joint. Avoid using the full miter limit
         // when scheduling these strokes against their neighbors.
-        let reach = if simple_edges {
+        let reach = if edges.simple {
             (reach as f32).min(1.16 * (radius + 1.))
         } else {
             reach as f32
@@ -330,7 +374,7 @@ pub(super) fn mesh_stroke(
         LineJoin::MiterClip => StrokePaint::JOIN_MITER_CLIP,
     };
     Some(StrokeMesh {
-        simple_edges,
+        edges,
         painted_bounds,
         points,
         radius,
@@ -393,8 +437,11 @@ fn needs_round_tip(sine: f32, cosine: f32, radius: f32) -> bool {
 /// Returns whether the edge shader can skip clipped corners, reversals
 /// and overlap with a cap near a tight turn. Narrow opaque strokes
 /// can then also skip clipping to the neighboring segment's far cap.
-fn finish(points: &mut [MeshPoint], options: &StrokeOptions, radius: f32) -> Option<bool> {
+fn finish(points: &mut [MeshPoint], options: &StrokeOptions, radius: f32) -> Option<EdgeFlags> {
     let mut simple_edges = true;
+    // Match STROKE_WIDEST_EXACT_CAP in Metal. Check actual joins because
+    // a miter can turn into a bevel at its limit. The fast path is round.
+    let mut wide_uncut = radius >= 2.5;
     let narrow = radius < StrokePaint::NARROW;
     // Fixed-size groups let the compiler normalize four directions at once.
     // The last point of each group starts the next one.
@@ -532,6 +579,10 @@ fn finish(points: &mut [MeshPoint], options: &StrokeOptions, radius: f32) -> Opt
                 ),
             },
         };
+        wide_uncut &= !matches!(
+            end,
+            StrokePoint::END_JOIN_BEVEL | StrokePoint::END_JOIN_MITER_CLIP
+        );
         let is_round_join = end == StrokePoint::END_JOIN_ROUND;
         let is_rounded = is_shared && is_round_join && needs_round_tip(sine, cosine, radius);
         let has_tip = matches!(
@@ -628,8 +679,12 @@ fn finish(points: &mut [MeshPoint], options: &StrokeOptions, radius: f32) -> Opt
         before = after;
         length_before = length;
     }
+    let edges = EdgeFlags {
+        simple: simple_edges,
+        wide_uncut,
+    };
     if simple_edges {
-        return Some(true);
+        return Some(edges);
     }
     // A reversal can expose a neighboring corner or be hidden by a later segment.
     for index in 1..points.len().saturating_sub(1) {
@@ -664,7 +719,7 @@ fn finish(points: &mut [MeshPoint], options: &StrokeOptions, radius: f32) -> Opt
             points[index].kind |= StrokePoint::COVERED;
         }
     }
-    Some(false)
+    Some(edges)
 }
 
 /// A point of a line, and what is there: [`CAP`], [`JOIN`] or [`SMOOTH`].
@@ -1037,11 +1092,6 @@ impl Mesher<'_> {
     /// Adds the segments along a quadratic curve whose direction doesn't show at its ends. It
     /// ends in a point of the given kind, which the contour may end at.
     fn add_quadratic(&mut self, [from, ctrl, to]: [Point<f64>; 3], (kind, is_end): (u32, bool)) {
-        // It stays between its control points, and so does a segment between its ends.
-        if self.is_hidden(&[from, ctrl, to]) {
-            self.push(to, kind, is_end, true);
-            return;
-        }
         // The curve is `from + 2 * first * t + bend * t²`. Splitting it evenly into `n` segments
         // leaves them at most `bend / 4n²` away, but only by what of the bend is sideways. That
         // is the most where the curve is slowest. If it turns back, the segments would also be
@@ -1051,6 +1101,12 @@ impl Mesher<'_> {
         let bend = last - first;
         let along = to - from;
         let bend_squared = dot(bend, bend);
+        // A flat curve needs one segment even if its entire bend is
+        // sideways. A hidden curve also keeps just its endpoint.
+        if bend_squared < FLAT_BEND_SQUARED || self.is_hidden(&[from, ctrl, to]) {
+            self.push(to, kind, is_end, true);
+            return;
+        }
         let mut sideways_squared = bend_squared;
         if dot(first, along) > 0. && dot(last, along) > 0. {
             let slowest = first + bend * (-dot(first, bend) / bend_squared).clamp(0., 1.);

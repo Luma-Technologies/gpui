@@ -675,7 +675,7 @@ impl Scene {
             .strokes
             .iter()
             .filter_map(|stroke| match &stroke.geometry {
-                PathGeometry::Mesh(mesh) => Some(mesh.points().len()),
+                PathGeometry::Mesh(mesh) => Some(mesh.point_count()),
                 PathGeometry::Tiles(_) => None,
             })
             .take(1 << StrokePoint::STROKE_BITS)
@@ -824,8 +824,7 @@ impl Scene {
                 }
                 // The index of the point is all that there is room for below the part of a fan,
                 // and such a stroke isn't drawn right without its fans.
-                let has_fans =
-                    point_count + mesh.points().len() <= 1 << StrokePoint::FAN_PART_SHIFT;
+                let has_fans = point_count + mesh.point_count() <= 1 << StrokePoint::FAN_PART_SHIFT;
                 let (kind, edge_depth) = match kind {
                     StrokeGroupKind::Translucent if !has_fans => (StrokeGroupKind::Blended, depth),
                     StrokeGroupKind::Opaque
@@ -847,26 +846,8 @@ impl Scene {
                         },
                 });
                 let first = point_count;
-                // Match STROKE_WIDEST_EXACT_CAP in Metal. Check actual joins
-                // because a miter can turn into a bevel at its limit.
-                let wide_uncut = radius >= 2.5
-                    && (mesh.simple_edges()
-                        || mesh.points().iter().all(|point| {
-                            !matches!(
-                                point.kind & StrokePoint::END_MASK,
-                                StrokePoint::END_JOIN_BEVEL | StrokePoint::END_JOIN_MITER_CLIP
-                            )
-                        }));
-                for point in mesh.points() {
-                    write(StrokePoint {
-                        position: point.position + offset,
-                        direction: point.direction,
-                        length: point.length,
-                        kind: point.kind,
-                        stroke: paint,
-                    });
-                }
-                point_count += mesh.points().len();
+                mesh.write_points(offset, paint, &mut write);
+                point_count += mesh.point_count();
                 let first_joint = joints.len();
                 match kind {
                     StrokeGroupKind::Translucent => mesh.fans(first as u32, joints),
@@ -941,7 +922,7 @@ impl Scene {
                 let Some(group) = groups.last_mut() else {
                     continue;
                 };
-                group.wide_uncut &= wide_uncut;
+                group.wide_uncut &= mesh.wide_uncut();
                 group.simple_edges &= simple_edges;
                 group.strokes.end = index + 1;
                 group.points.end = point_count;
@@ -2122,11 +2103,7 @@ impl PaintedPath {
     pub fn segment_count(&self) -> usize {
         match &self.geometry {
             PathGeometry::Tiles(_) => 0,
-            PathGeometry::Mesh(mesh) => mesh
-                .points()
-                .iter()
-                .filter(|point| point.kind & StrokePoint::SKIPPED == 0)
-                .count(),
+            PathGeometry::Mesh(mesh) => mesh.segment_count(),
         }
     }
 
