@@ -37,13 +37,23 @@ use crate::{Bounds, Point, ScaledPixels, StrokePaint, StrokePoint, point};
 use lyon_path::{LineCap, LineJoin};
 use std::cell::RefCell;
 
+/// Centerline data cached with the path. The paint index belongs to a
+/// particular draw and is added only when streaming points to the GPU.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MeshPoint {
+    pub(crate) position: Point<f32>,
+    pub(crate) direction: Point<f32>,
+    pub(crate) length: f32,
+    pub(crate) kind: u32,
+}
+
 /// A stroke's points for one display scale.
 #[derive(Debug, Default)]
 #[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct StrokeMesh {
     /// The box around what its segments cover.
     painted_bounds: Bounds<ScaledPixels>,
-    points: Vec<StrokePoint>,
+    points: Vec<MeshPoint>,
     radius: f32,
     miter_limit: f32,
     /// The cap and the join, as in [`StrokePaint::shape`].
@@ -57,7 +67,7 @@ impl StrokeMesh {
     }
 
     /// The points, without the index of their stroke.
-    pub(crate) fn points(&self) -> &[StrokePoint] {
+    pub(crate) fn points(&self) -> &[MeshPoint] {
         &self.points
     }
 
@@ -356,7 +366,7 @@ fn needs_round_tip(sine: f32, cosine: f32, radius: f32) -> bool {
 /// Returns whether the edge shader can skip clipped corners, reversals
 /// and overlap with a cap near a tight turn. Narrow opaque strokes
 /// can then also skip clipping to the neighboring segment's far cap.
-fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> Option<bool> {
+fn finish(points: &mut [MeshPoint], options: &StrokeOptions, radius: f32) -> Option<bool> {
     let mut simple_edges = true;
     let narrow = radius < StrokePaint::NARROW;
     // Fixed-size groups let the compiler normalize four directions at once.
@@ -400,12 +410,11 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
     let mut before = point(1., 0.);
     let mut length_before = 0_f32;
     for index in 0..points.len() {
-        let StrokePoint {
+        let MeshPoint {
             position: _,
             direction: after,
             length,
             kind,
-            stroke: _,
         } = points[index];
         let is_skipped = kind & SKIPPED != 0;
         let (sine, cosine) = (
@@ -597,7 +606,7 @@ fn finish(points: &mut [StrokePoint], options: &StrokeOptions, radius: f32) -> O
     }
     // A reversal can expose a neighboring corner or be hidden by a later segment.
     for index in 1..points.len().saturating_sub(1) {
-        let is_back = |point: &StrokePoint| {
+        let is_back = |point: &MeshPoint| {
             point.kind & (StrokePoint::REVERSED | StrokePoint::SKIPPED) == StrokePoint::REVERSED
         };
         let (way_back, pass) = (&points[index], &points[index + 1]);
@@ -680,7 +689,7 @@ struct Mesher<'a> {
     keeps_next: bool,
     /// The corners of the box around `points`.
     covered: [Point<f32>; 2],
-    points: &'a mut Vec<StrokePoint>,
+    points: &'a mut Vec<MeshPoint>,
 }
 
 fn cross(a: Point<f64>, b: Point<f64>) -> f64 {
@@ -1148,12 +1157,11 @@ impl Mesher<'_> {
         if position.y > max.y {
             max.y = position.y;
         }
-        self.points.push(StrokePoint {
+        self.points.push(MeshPoint {
             position,
             direction: point(1., 0.),
             length: 0.,
             kind,
-            stroke: 0,
         });
     }
 

@@ -849,16 +849,21 @@ impl Scene {
                 let first = point_count;
                 // Match STROKE_WIDEST_EXACT_CAP in Metal. Check actual joins
                 // because a miter can turn into a bevel at its limit.
-                let mut wide_uncut = radius >= 2.5;
+                let wide_uncut = radius >= 2.5
+                    && (mesh.simple_edges()
+                        || mesh.points().iter().all(|point| {
+                            !matches!(
+                                point.kind & StrokePoint::END_MASK,
+                                StrokePoint::END_JOIN_BEVEL | StrokePoint::END_JOIN_MITER_CLIP
+                            )
+                        }));
                 for point in mesh.points() {
-                    wide_uncut &= !matches!(
-                        point.kind & StrokePoint::END_MASK,
-                        StrokePoint::END_JOIN_BEVEL | StrokePoint::END_JOIN_MITER_CLIP
-                    );
                     write(StrokePoint {
                         position: point.position + offset,
+                        direction: point.direction,
+                        length: point.length,
+                        kind: point.kind,
                         stroke: paint,
-                        ..*point
                     });
                 }
                 point_count += mesh.points().len();
