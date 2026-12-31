@@ -323,7 +323,7 @@ impl Scene {
                 for stroke in run.iter_mut() {
                     stroke.order = tree.insert(stroke.bounds, kind, kind.max_shared_kind());
                 }
-                sort_independent_strokes(run);
+                sort_independent_strokes(run, &[]);
                 for stroke in run {
                     stroke.order = order;
                 }
@@ -511,16 +511,13 @@ impl Scene {
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
         self.paths.sort_by_key(|path| path.order);
-        // A layer can introduce tile boundaries even with just one
-        // stroke. Preserve its local ordering when merging layers.
-        if self.path_group == 0 && self.layered_stroke_orders.is_empty() && self.strokes.len() >= 64
-        {
-            sort_independent_strokes(&mut self.strokes);
+        self.layered_stroke_orders.sort_unstable();
+        self.layered_stroke_orders.dedup();
+        if self.strokes.len() >= 64 {
+            sort_independent_strokes(&mut self.strokes, &self.layered_stroke_orders);
         } else if !self.strokes.is_sorted_by_key(|stroke| stroke.order) {
             self.strokes.sort_by_cached_key(|stroke| stroke.order);
         }
-        self.layered_stroke_orders.sort_unstable();
-        self.layered_stroke_orders.dedup();
         sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
         sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
@@ -601,11 +598,14 @@ impl Scene {
     }
 }
 
-/// Overlapping strokes have strictly increasing orders here. Within
-/// each order, put strokes that use the same depth and blend passes
-/// together. Compare compact keys to avoid moving paints during the sort.
-fn sort_independent_strokes(strokes: &mut [PaintedPath]) {
-    let key = |stroke: &PaintedPath| (stroke.order, stroke.is_opaque());
+/// The bounds tree assigns overlapping strokes increasing orders, except
+/// within layers. Keep each layer's local order and never cross a tile.
+/// Otherwise group strokes that use the same depth and blend passes.
+fn sort_independent_strokes(strokes: &mut [PaintedPath], layered: &[DrawOrder]) {
+    let key = |stroke: &PaintedPath| {
+        let opaque = layered.binary_search(&stroke.order).is_err() && stroke.is_opaque();
+        (stroke.order, stroke.path_group, opaque)
+    };
     if !strokes.is_sorted_by_key(key) {
         strokes.sort_by_cached_key(key);
     }
@@ -2560,6 +2560,51 @@ mod tests {
                 assert_eq!(stack, [col % 2 != 0, col % 2 == 0]);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_layer_with_tiles_does_not_split_independent_strokes_elsewhere() -> anyhow::Result<()> {
+        use crate::{PathBuilder, black, px};
+        let path = |mut builder: PathBuilder, x: f32, alpha: f32| -> anyhow::Result<_> {
+            builder.move_to(point(px(x), px(10.)));
+            builder.line_to(point(px(x), px(40.)));
+            builder.line_to(point(px(x + 5.), px(40.)));
+            Ok(PaintedPath::with_stroke_segments(
+                builder.build()?,
+                1.,
+                ContentMask {
+                    bounds: Bounds::new(Point::default(), size(px(3000.), px(50.))),
+                },
+                black().opacity(alpha).into(),
+            ))
+        };
+        let mut scene = Scene::default();
+        for col in 0..128 {
+            if col == 64 {
+                scene.push_layer();
+                scene.insert_primitive(path(PathBuilder::stroke(px(2.)), 2700., 1.)?);
+                scene.insert_primitive(path(PathBuilder::fill(), 2700., 0.5)?);
+                scene.pop_layer();
+            }
+            let alpha = if col % 2 == 0 { 1. } else { 0.5 };
+            scene.insert_primitive(path(
+                PathBuilder::stroke(px(2.)),
+                10. + col as f32 * 20.,
+                alpha,
+            )?);
+        }
+        scene.finish();
+        let groups = scene.stroke_points(
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert_eq!(groups.len(), 4);
+        assert!(matches!(scene.batches().collect::<Vec<_>>().as_slice(),
+            [PrimitiveBatch::Strokes(before), PrimitiveBatch::Paths(_), PrimitiveBatch::Strokes(after)]
+            if before.len() == 65 && after.len() == 64));
         Ok(())
     }
 
