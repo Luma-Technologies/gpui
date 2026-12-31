@@ -335,19 +335,12 @@ impl PathBuilder {
                     }
                     // What tiny-skia would make of the path, without building one.
                     None => {
-                        let mut drawable = stroke::Drawable::default();
-                        stroke::center_line(
-                            path.iter()
-                                .filter_map(stroke::LineStep::from_event)
-                                .inspect(|step| drawable.add(step)),
-                            options.line_width,
+                        Path::undashed_line(
+                            options,
+                            path.iter().filter_map(stroke::LineStep::from_event),
                             line,
                             contours,
                         );
-                        if !drawable.is_drawable() {
-                            line.clear();
-                            contours.clear();
-                        }
                     }
                 }
                 PathShape::Stroke {
@@ -622,6 +615,55 @@ enum CenterCurve {
 }
 
 impl Path {
+    /// Strokes an open sequence of points with the default butt caps and miter joins.
+    /// This is equivalent to a single move followed by line commands on
+    /// [`PathBuilder::stroke`], without allocating an intermediate command buffer.
+    pub fn polyline(width: Pixels, points: impl IntoIterator<Item = Point<Pixels>>) -> Self {
+        let steps = points.into_iter().enumerate().map(|(i, p)| {
+            let p = p.map(|v| v.0);
+            if i == 0 {
+                stroke::LineStep::MoveTo(p)
+            } else {
+                stroke::LineStep::LineTo(p)
+            }
+        });
+        let options = StrokeOptions {
+            line_width: width.0,
+            ..Default::default()
+        };
+        // The point iterator may itself build paths. Don't hold a borrow
+        // on the per-thread scratch buffers while running caller code.
+        let (mut line, mut contours) = LINE_SCRATCH.take();
+        Self::undashed_line(options, steps, &mut line, &mut contours);
+        let shape = PathShape::Stroke {
+            line: line.as_slice().into(),
+            contours: contours.as_slice().into(),
+            bounds: OnceLock::new(),
+            options,
+        };
+        LINE_SCRATCH.set((line, contours));
+        Self { shape }
+    }
+
+    fn undashed_line(
+        options: StrokeOptions,
+        steps: impl Iterator<Item = stroke::LineStep>,
+        line: &mut Vec<CenterCurve>,
+        contours: &mut Vec<Contour>,
+    ) {
+        let mut drawable = stroke::Drawable::default();
+        stroke::center_line(
+            steps.inspect(|step| drawable.add(step)),
+            options.line_width,
+            line,
+            contours,
+        );
+        if !drawable.is_drawable() {
+            line.clear();
+            contours.clear();
+        }
+    }
+
     /// Scales the path around the zero point, then moves it by `offset`.
     pub(crate) fn scaled(&self, scale: f32, offset: Point<Pixels>) -> Self {
         let offset = offset.map(|offset| offset.0);

@@ -2047,6 +2047,48 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn polylines_match_open_stroke_paths() -> anyhow::Result<()> {
+        let a = at(-1.25, 3.);
+        let b = at(0., 0.);
+        let c = at(5., 0.25);
+        for points in [
+            &[][..],
+            &[a],
+            &[a, a],
+            &[a, a, b, b, a, c, c],
+            &[at(-f32::MAX, 0.), at(f32::MAX, 0.)],
+        ] {
+            for width in [px(0.), px(0.5), px(12.)] {
+                let mut builder = PathBuilder::stroke(width);
+                if let Some((&first, rest)) = points.split_first() {
+                    builder.move_to(first);
+                    for &p in rest {
+                        builder.line_to(p);
+                    }
+                }
+                let fields = |path: crate::Path| match path.shape {
+                    PathShape::Stroke {
+                        line,
+                        contours,
+                        options,
+                        bounds: _,
+                    } => (line, contours, options),
+                    PathShape::Fill { .. } => panic!("expected a stroke"),
+                };
+                let path = crate::Path::polyline(width, points.iter().copied());
+                assert_eq!(fields(path), fields(builder.build()?));
+            }
+        }
+        // Lyon asserts on non-finite coordinates in debug builds.
+        let invalid = crate::Path::polyline(px(2.), [a, at(f32::INFINITY, 3.)]);
+        let PathShape::Stroke { line, contours, .. } = invalid.shape else {
+            panic!("expected a stroke")
+        };
+        assert!(line.is_empty() && contours.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn center_line_keeps_dots_and_returning_curves_separate() {
         let a = point(0., 0.);
         let b = point(32., 0.);
