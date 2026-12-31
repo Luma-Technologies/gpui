@@ -2315,6 +2315,44 @@ fn translucent_edges_survive_many_intervening_groups() -> Result<()> {
 }
 
 #[test]
+fn mixed_opacities_preserve_both_paint_orders_in_one_batch() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        for layered in [false, true] {
+            let mut scene = Scene::default();
+            if layered {
+                scene.push_layer();
+            }
+            for col in 0..64 {
+                let x = 5. + (col % 8) as f32 * 10.;
+                let y = 10. + (col / 8) as f32 * 20.;
+                let mut colors = [gpui::red(), gpui::blue().opacity(0.5)];
+                if col % 2 != 0 {
+                    colors.reverse();
+                }
+                for color in colors {
+                    scene.insert_primitive(round_stroke(4., &[(x, y - 6.), (x, y + 6.)], color)?);
+                }
+            }
+            if layered {
+                scene.pop_layer();
+            }
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(80, 160))?;
+            for col in 0..64 {
+                let pixel = rgba_pixel(&image, 5 + 10 * (col % 8), 10 + 20 * (col / 8));
+                if col % 2 == 0 {
+                    assert!(pixel[0] > 100 && pixel[2] > 100, "{col} {pixel:?}");
+                } else {
+                    assert!(colors_match(pixel, RED), "{col}");
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn large_translucent_layers_preserve_colored_overlap_chains() -> Result<()> {
     for_each_stroke_route(|| {
         let mut renderer = headless_renderer()?;

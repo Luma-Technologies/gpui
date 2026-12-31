@@ -307,17 +307,15 @@ impl Scene {
             self.push_primitive(primitive, order);
         }
         if self.strokes.len() - first_stroke > 1 {
-            // A layer gives all its strokes the same order. In a long run of
-            // translucent strokes, even a single overlap ends a draw group.
-            // Use the same overlap ordering as outside layers to bring
-            // independent strokes together. Keep tiles and opaque runs in
-            // place, and leave the recorded layer primitives untouched.
+            // The strokes in a layer share a draw order, even where they
+            // overlap. Find independent strokes within each tile and clip
+            // boundary before grouping by opacity. An all-opaque run can
+            // already draw together. Leave the recorded primitives intact.
             let strokes = &mut self.strokes[first_stroke..];
             for run in strokes.chunk_by_mut(|a, b| {
-                a.path_group == b.path_group && !a.is_opaque() && !b.is_opaque()
+                a.path_group == b.path_group && a.paint.content_mask == b.paint.content_mask
             }) {
-                // Amortize the spatial index and sort over a substantial run.
-                if run.len() < 64 {
+                if run.len() < 64 || run.iter().all(PaintedPath::is_opaque) {
                     continue;
                 }
                 let mut tree = BoundsTree::default();
@@ -325,9 +323,7 @@ impl Scene {
                 for stroke in run.iter_mut() {
                     stroke.order = tree.insert(stroke.bounds, kind, kind.max_shared_kind());
                 }
-                if !run.is_sorted_by_key(|stroke| stroke.order) {
-                    run.sort_by_cached_key(|stroke| stroke.order);
-                }
+                sort_independent_strokes(run);
                 for stroke in run {
                     stroke.order = order;
                 }
@@ -515,8 +511,12 @@ impl Scene {
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
         self.paths.sort_by_key(|path| path.order);
-        // Compare compact keys so sorting doesn't repeatedly move the stroke paints.
-        if !self.strokes.is_sorted_by_key(|stroke| stroke.order) {
+        // A layer can introduce tile boundaries even with just one
+        // stroke. Preserve its local ordering when merging layers.
+        if self.path_group == 0 && self.layered_stroke_orders.is_empty() && self.strokes.len() >= 64
+        {
+            sort_independent_strokes(&mut self.strokes);
+        } else if !self.strokes.is_sorted_by_key(|stroke| stroke.order) {
             self.strokes.sort_by_cached_key(|stroke| stroke.order);
         }
         self.layered_stroke_orders.sort_unstable();
@@ -598,6 +598,16 @@ impl Scene {
             composites_start: 0,
             composites_iter: self.composites.iter().peekable(),
         }
+    }
+}
+
+/// Overlapping strokes have strictly increasing orders here. Within
+/// each order, put strokes that use the same depth and blend passes
+/// together. Compare compact keys to avoid moving paints during the sort.
+fn sort_independent_strokes(strokes: &mut [PaintedPath]) {
+    let key = |stroke: &PaintedPath| (stroke.order, stroke.is_opaque());
+    if !strokes.is_sorted_by_key(key) {
+        strokes.sort_by_cached_key(key);
     }
 }
 
@@ -2495,6 +2505,60 @@ mod tests {
             assert_eq!(groups[0].strokes, 0..2);
             assert!(!groups[0].wide_uncut, "{join:?}");
             assert!(groups[1].wide_uncut, "{join:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_stacks_batch_by_opacity_without_reversing_overlaps() -> anyhow::Result<()> {
+        use crate::{PathBuilder, black, px};
+        for layered in [false, true] {
+            let mut scene = Scene::default();
+            if layered {
+                scene.push_layer();
+            }
+            for col in 0..64 {
+                let x = px(10. + col as f32 * 20.);
+                for top in [false, true] {
+                    let mut path = PathBuilder::stroke(px(2.));
+                    path.move_to(point(x, px(10.)));
+                    path.line_to(point(x, px(40.)));
+                    let alpha = if top == (col % 2 == 0) { 1. } else { 0.5 };
+                    scene.insert_primitive(PaintedPath::with_stroke_segments(
+                        path.build()?,
+                        1.,
+                        ContentMask {
+                            bounds: Bounds::new(Point::default(), size(px(1280.), px(50.))),
+                        },
+                        black().opacity(alpha).into(),
+                    ));
+                }
+            }
+            if layered {
+                scene.pop_layer();
+            }
+            scene.finish();
+            let groups = scene.stroke_points(
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            assert!(
+                groups.len() <= 4,
+                "layered={layered}, groups={}",
+                groups.len()
+            );
+            for col in 0..64 {
+                let x = ScaledPixels(10. + col as f32 * 20.);
+                let stack = scene
+                    .strokes
+                    .iter()
+                    .filter(|stroke| stroke.bounds.left() < x && x < stroke.bounds.right())
+                    .map(PaintedPath::is_opaque)
+                    .collect::<Vec<_>>();
+                assert_eq!(stack, [col % 2 != 0, col % 2 == 0]);
+            }
         }
         Ok(())
     }
