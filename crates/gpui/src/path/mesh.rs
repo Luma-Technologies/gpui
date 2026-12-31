@@ -457,7 +457,8 @@ fn needs_round_tip(sine: f32, cosine: f32, radius: f32) -> bool {
 fn finish(points: &mut [MeshPoint], options: &StrokeOptions, radius: f32) -> Option<EdgeFlags> {
     let mut simple_edges = true;
     // Match STROKE_WIDEST_EXACT_CAP in Metal. Check actual joins because
-    // a miter can turn into a bevel at its limit. The fast path is round.
+    // a miter can turn into a bevel at its limit. The fast path has only
+    // round or unclipped miter joins.
     let mut wide_uncut = radius >= 2.5;
     let narrow = radius < StrokePaint::NARROW;
     // Fixed-size groups let the compiler normalize four directions at once.
@@ -1587,6 +1588,39 @@ impl Mesher<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gentle_miters_match_the_general_join_path() {
+        // Both limits admit the same tips up to 60 degrees, but only
+        // the higher one enables the shortcut.
+        for radius in [0.75, 1.875, 15.] {
+            for length in [1., 6., 80.] {
+                for rise in [0.05, 0.25, 0.55] {
+                    let contour = |limit| {
+                        let mut points = (0..7)
+                            .map(|i| MeshPoint {
+                                position: point(length * i as f32, length * rise * (i % 2) as f32),
+                                direction: point(1., 0.),
+                                length: 0.,
+                                kind: match i {
+                                    0 => CAP,
+                                    6 => CAP | SKIPPED,
+                                    _ => JOIN,
+                                },
+                            })
+                            .collect::<Vec<_>>();
+                        let options = StrokeOptions {
+                            miter_limit: limit,
+                            ..Default::default()
+                        };
+                        let flags = finish(&mut points, &options, radius).expect("valid contour");
+                        (points, flags)
+                    };
+                    assert_eq!(contour(2.), contour(1.99));
+                }
+            }
+        }
+    }
 
     #[test]
     fn round_fan_parts_match_the_angle_at_subdivision_boundaries() {

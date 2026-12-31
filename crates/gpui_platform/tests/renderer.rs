@@ -2314,6 +2314,88 @@ fn translucent_edges_survive_many_intervening_groups() -> Result<()> {
     })
 }
 
+/// Keep both opacities in one batch so a scissor change or a depth reset
+/// alone has to prevent the early draw of opaque interiors.
+fn mixed_stroke_scene(quads: usize, opaque_clip_width: f32) -> Result<Scene> {
+    let mut scene = Scene::default();
+    for _ in 0..quads {
+        scene.insert_primitive(solid_quad(0., 0., 1., 1., gpui::black()));
+    }
+    scene.insert_primitive(solid_quad(0., 0., 96., 64., gpui::white()));
+    for i in 0..32 {
+        let opaque = i % 3 == 1;
+        let y = 12.25 + i as f32;
+        let mut path = round_stroke_path(9.);
+        path.move_to(point(px(8.), px(y)));
+        path.line_to(point(px(88.), px(y + 2.5)));
+        let width = if opaque { opaque_clip_width } else { 96. };
+        let mask = ContentMask {
+            bounds: Bounds::new(Point::default(), Size::new(px(width), px(64.))),
+        };
+        let ink = if opaque {
+            gpui::red()
+        } else {
+            gpui::blue().opacity(0.4)
+        };
+        scene.insert_primitive(painted(path.build()?, 1., mask, ink.into()));
+    }
+    scene.finish();
+    if STROKES.get() == Strokes::Segments {
+        let groups = scene.stroke_points(
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            groups.iter().any(|group| !group.resets.is_empty()),
+            quads > 0
+        );
+    }
+    Ok(scene)
+}
+
+#[test]
+fn mixed_strokes_respect_depth_resets() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let size = device_size(96, 64);
+        let full = renderer.render_scene_to_image(&mixed_stroke_scene(0, 96.)?, size)?;
+        let reset = renderer.render_scene_to_image(&mixed_stroke_scene(6000, 96.)?, size)?;
+        for y in 0..64 {
+            for x in 0..96 {
+                assert_pixel(&reset, x, y, rgba_pixel(&full, x, y));
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn mixed_strokes_respect_opaque_clip() -> Result<()> {
+    for_each_stroke_route(|| {
+        let mut renderer = headless_renderer()?;
+        let size = device_size(96, 64);
+        let full = renderer.render_scene_to_image(&mixed_stroke_scene(0, 96.)?, size)?;
+        let clipped = renderer.render_scene_to_image(&mixed_stroke_scene(0, 48.)?, size)?;
+        for y in 0..64 {
+            for x in 0..96 {
+                if x < 48 {
+                    assert_pixel(&clipped, x, y, rgba_pixel(&full, x, y));
+                } else {
+                    // Only blue ink over white. No red interior may escape.
+                    let [r, g, b, _] = rgba_pixel(&clipped, x, y);
+                    assert!(
+                        r.abs_diff(g) <= TOLERANCE && b >= 252,
+                        "{x} {y}: {r} {g} {b}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn mixed_opacities_preserve_both_paint_orders_in_one_batch() -> Result<()> {
     for_each_stroke_route(|| {

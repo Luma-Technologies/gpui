@@ -1,5 +1,5 @@
 //! Indexed triangles generated from the scene's center lines. See gpui::StrokeGroupKind
-//! for the drawing order and depth tests shared with Metal.
+//! for depth and blending rules. WGPU can draw opaque interiors ahead of other groups.
 
 use super::{
     InstanceBinding, InstanceData, WgpuBindGroupLayouts, WgpuRendererCore, instance_range,
