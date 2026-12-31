@@ -1949,12 +1949,7 @@ impl WgpuRendererCore {
                 &mut pass,
             );
 
-            let mut stroke_groups = instance_bindings
-                .strokes
-                .iter()
-                .flat_map(|bindings| &bindings.groups)
-                .enumerate()
-                .peekable();
+            let mut stroke_group_cursor = 0;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
             for batch in scene.batches() {
@@ -2003,12 +1998,18 @@ impl WgpuRendererCore {
                             .strokes
                             .as_ref()
                             .context("missing stroke data")?;
+                        let start = stroke_group_cursor;
+                        while bindings
+                            .groups
+                            .get(stroke_group_cursor)
+                            .is_some_and(|group| group.strokes.start < range.end)
+                        {
+                            stroke_group_cursor += 1;
+                        }
                         strokes.draw(
                             &mut pass,
                             bindings,
-                            std::iter::from_fn(|| {
-                                stroke_groups.next_if(|(_, group)| group.strokes.start < range.end)
-                            }),
+                            start..stroke_group_cursor,
                             size,
                             self.adapter_info.device_type,
                         );

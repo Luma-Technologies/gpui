@@ -400,11 +400,11 @@ impl Pipelines {
         }
     }
 
-    pub(super) fn draw<'a>(
+    pub(super) fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         bindings: &Bindings,
-        groups: impl Iterator<Item = (usize, &'a StrokeGroup)>,
+        range: Range<usize>,
         size: Size<DevicePixels>,
         device_type: wgpu::DeviceType,
     ) {
@@ -413,7 +413,41 @@ impl Pipelines {
         let full = [0, 0, size.width.0 as u32, size.height.0 as u32];
         let mut clip = full;
         let mut bound = false;
-        for (index, group) in groups {
+        let groups = &bindings.groups[range.clone()];
+        // Within a single depth range later opaque interiors hide everything
+        // behind them. Draw those interiors front to back so hidden edges
+        // and translucent fragments fail depth before running their shaders.
+        // Keep all blending in paint order. Never cross a batch boundary,
+        // depth reset, fallback group or scissor change.
+        let mut drew_opaque = false;
+        if bindings.resets.is_none()
+            && let [first, _, ..] = groups
+            && groups
+                .iter()
+                .all(|g| g.mask == first.mask && g.kind != StrokeGroupKind::Blended)
+            && groups
+                .iter()
+                .any(|g| g.kind == StrokeGroupKind::Translucent)
+            && groups
+                .iter()
+                .any(|g| g.kind == StrokeGroupKind::Opaque && !g.middles.is_empty())
+            && let Some(rect) = first.scissor(size)
+        {
+            if rect != full {
+                pass.set_scissor_rect(rect[0], rect[1], rect[2], rect[3]);
+                clip = rect;
+            }
+            pass.set_bind_group(1, &bindings.data, &[]);
+            bound = true;
+            pass.set_pipeline(&self.opaque_middle);
+            for group in groups.iter().rev() {
+                if group.kind == StrokeGroupKind::Opaque {
+                    self.front_to_back.draw(pass, &group.middles, 0);
+                }
+            }
+            drew_opaque = true;
+        }
+        for (index, group) in range.zip(groups) {
             // Reset before clipping. Earlier depths can extend beyond both
             // the previous mask and this group's mask.
             if !group.resets.is_empty() {
@@ -440,10 +474,27 @@ impl Pipelines {
                 pass.set_bind_group(1, &bindings.data, &[]);
                 bound = true;
             }
-            self.draw_group(pass, group, index, bindings.resets.is_some(), device_type);
+            if drew_opaque && group.kind == StrokeGroupKind::Opaque {
+                self.draw_flat_edges(pass, group);
+            } else {
+                self.draw_group(pass, group, index, bindings.resets.is_some(), device_type);
+            }
         }
         if clip != full {
             pass.set_scissor_rect(0, 0, full[2], full[3]);
+        }
+    }
+
+    fn draw_flat_edges(&self, pass: &mut wgpu::RenderPass<'_>, group: &StrokeGroup) {
+        debug_assert!(group.joints.is_empty() && group.middle_joints.is_empty());
+        if group.simple_edges {
+            // Both inner vertices coincide at each end of a simple
+            // hairline. Drop the two degenerate triangles.
+            pass.set_pipeline(&self.narrow_edge);
+            self.narrow.draw(pass, &group.points, 0);
+        } else {
+            pass.set_pipeline(&self.edge);
+            self.edges.draw(pass, &group.points, 0);
         }
     }
 
@@ -496,16 +547,7 @@ impl Pipelines {
         }
         match group.kind {
             StrokeGroupKind::Opaque | StrokeGroupKind::Blended => {
-                debug_assert!(group.joints.is_empty() && group.middle_joints.is_empty());
-                if group.simple_edges {
-                    // Both inner vertices coincide at each end of a simple
-                    // hairline. Drop the two degenerate triangles.
-                    pass.set_pipeline(&self.narrow_edge);
-                    self.narrow.draw(pass, &group.points, 0);
-                } else {
-                    pass.set_pipeline(&self.edge);
-                    self.edges.draw(pass, &group.points, 0);
-                }
+                self.draw_flat_edges(pass, group);
             }
             StrokeGroupKind::Translucent => {
                 let color = if !group.simple_edges {
