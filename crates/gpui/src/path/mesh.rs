@@ -877,6 +877,13 @@ impl Mesher<'_> {
         if !self.shows_joins {
             return JOIN;
         }
+        // Two straight segments need no search for a non-coincident
+        // control point. A zero vector still gives a non-positive dot.
+        if let (CenterCurve::Line { from: a, to: b }, CenterCurve::Line { from: c, to: d }) =
+            (*before, *after)
+        {
+            return self.join_kind((b - a).map(f64::from), (d - c).map(f64::from));
+        }
         let direction = |lines: [Point<f32>; 3]| {
             lines
                 .into_iter()
@@ -911,6 +918,10 @@ impl Mesher<'_> {
             return JOIN;
         };
 
+        self.join_kind(before, after)
+    }
+
+    fn join_kind(&self, before: Point<f64>, after: Point<f64>) -> u32 {
         let (sine, cosine) = (cross(before, after), dot(before, after));
         if cosine <= 0. {
             return JOIN;
