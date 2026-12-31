@@ -521,8 +521,11 @@ fn finish(points: &mut [MeshPoint], options: &StrokeOptions, radius: f32) -> Opt
         let is_far_around = cosine < widest_unfanned;
         let is_reversed = cosine <= WIDEST_SHARED_TURN;
         // The interior of a gently bending curve has no caps, clipping
-        // planes or reversals to check.
-        if (kind == SMOOTH || (kind == JOIN && options.line_join == LineJoin::Round))
+        // planes or reversals to check. With cosine >= 0.5 the miter
+        // ratio is at most 1 / cos(30°), well inside a limit of two.
+        let round = kind == SMOOTH || (kind == JOIN && options.line_join == LineJoin::Round);
+        let miter = kind == JOIN && options.line_join == LineJoin::Miter && limit >= 2.;
+        if (round || miter)
             && cosine >= 0.5
             && !narrow
             && (fits
@@ -532,23 +535,28 @@ fn finish(points: &mut [MeshPoint], options: &StrokeOptions, radius: f32) -> Opt
                     && index + 1 < points.len()
                     && points[index + 1].kind & KIND_MASK >= JOIN))
         {
-            points[index].kind = StrokePoint::END_JOIN_ROUND
-                | StrokePoint::SHARED
-                | if is_far_around && index < 1 << StrokePoint::FAN_PART_SHIFT {
-                    StrokePoint::FANNED
-                } else {
-                    0
-                }
+            let shared = StrokePoint::SHARED
                 | if fits {
                     StrokePoint::SMOOTH
                 } else {
                     StrokePoint::TIGHT
-                }
-                | if needs_round_tip(sine, cosine, radius) {
-                    StrokePoint::ROUNDED
-                } else {
-                    0
                 };
+            points[index].kind = if miter {
+                shared | StrokePoint::END_JOIN_MITER
+            } else {
+                shared
+                    | StrokePoint::END_JOIN_ROUND
+                    | if is_far_around && index < 1 << StrokePoint::FAN_PART_SHIFT {
+                        StrokePoint::FANNED
+                    } else {
+                        0
+                    }
+                    | if needs_round_tip(sine, cosine, radius) {
+                        StrokePoint::ROUNDED
+                    } else {
+                        0
+                    }
+            };
             before = after;
             length_before = length;
             continue;
